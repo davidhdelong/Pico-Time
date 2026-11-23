@@ -1,0 +1,909 @@
+use crate::{
+    message_phase::MessagePhase,
+    servo::{Accuracy, Servo},
+    timing::{
+        self, Continuity, FrequencyFilter, Holdover, Observation, PhaseFilter, Quality, Recovery,
+        SelectedTime,
+    },
+    uncertainty::{self, EdgeBracket, Uncertainty},
+    NS,
+};
+
+#[derive(Clone, Copy)]
+struct Calendar {
+    valid: bool,
+    epoch: i64,
+    sampled_ns: u64,
+}
+impl Calendar {
+    const fn new() -> Self {
+        Self {
+            valid: false,
+            epoch: 0,
+            sampled_ns: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingPps {
+    edge_ns: u64,
+    epoch_s: i64,
+    period_ns: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtcReject {
+    None,
+    PhaseRange,
+    PhaseOutlier,
+    SqwPeriod,
+    SqwTimeout,
+    SqwCapture,
+}
+impl RtcReject {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::PhaseRange => "PHASE_RANGE",
+            Self::PhaseOutlier => "PHASE_OUTLIER",
+            Self::SqwPeriod => "SQW_PERIOD",
+            Self::SqwTimeout => "SQW_TIMEOUT",
+            Self::SqwCapture => "SQW_CAPTURE",
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub struct RtcDiagnostics {
+    pub calendar_valid: bool,
+    pub phase_error_ns: i64,
+    pub phase_rejects: u32,
+    pub last_reject: RtcReject,
+    pub phase_known: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Clock {
+    pub last_pps: u64,
+    pub last_fix_pps: u64,
+    pub pulses: u64,
+    pub fixes: u64,
+    pub rejected: u64,
+    pub samples: u32,
+    pub phase_ns: i64,
+    pub frequency_ppb: f64,
+    pub servo: Servo,
+    pub message_phase: MessagePhase,
+    pub accuracy: Accuracy,
+    pub last_utc_message_ns: u64,
+    pub pps_timing_ticks: u32,
+    last_fix_pulse_count: u64,
+    pub trusted_pps: u64,
+    trusted_epoch: i64,
+    trusted_period: u32,
+    pending_pps: Option<PendingPps>,
+    pub pps_bound_deferrals: u64,
+    utc_anchor_valid: bool,
+    raw_epoch: i64,
+    raw_epoch_known: bool,
+    previous_epoch: i64,
+    pub rtc_mono: u64,
+    pub rtc_samples: u32,
+    pub rtc_period_ns: f64,
+    pub rtc_jitter_ns: i64,
+    pub rtc_frequency_ppb: f64,
+    pub holdover_since: u64,
+    pub holdover_started: bool,
+    pub rtc_phase: PhaseFilter,
+    pub rtc_frequency: FrequencyFilter,
+    pub holdover: Holdover,
+    pub continuity: Continuity,
+    pub recovery: Recovery,
+    rtc_epoch: i64,
+    rtc_phase_ns: i64,
+    rtc_qualified_ns: u64,
+    rtc_reference_error_ns: u64,
+    rtc_reference_epoch: i64,
+    rtc_fast_ppm: f64,
+    rtc_uncertainty_ppm: f64,
+    rtc_last_gnss_ns: u64,
+    rtc_last_reference_pps: u64,
+    rtc_polarity: Option<bool>,
+    rtc_bad_phase: u8,
+    rtc_period_valid: bool,
+    rtc_calendar: Calendar,
+    gps_calendar: Calendar,
+    signal_period_ns: f64,
+    signal_last_ns: u64,
+    signal_valid: bool,
+    pub source_changes: u32,
+    previous_quality: Quality,
+    pub pps_brackets: [EdgeBracket; 2],
+    pub physical_bounds_required: bool,
+    pub last_aging_adjust_ns: u64,
+    rtc_phase_error_ns: i64,
+    rtc_phase_reject_total: u32,
+    rtc_last_reject: RtcReject,
+    rtc_holdover_frequency_valid: bool,
+    rtc_last_observed_ns: u64,
+}
+impl Default for Clock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Clock {
+    pub const fn new() -> Self {
+        Self {
+            last_pps: 0,
+            last_fix_pps: 0,
+            pulses: 0,
+            fixes: 0,
+            rejected: 0,
+            samples: 0,
+            phase_ns: 0,
+            frequency_ppb: 0.,
+            servo: Servo::new(),
+            message_phase: MessagePhase::new(),
+            accuracy: Accuracy::inactive(),
+            last_utc_message_ns: 0,
+            pps_timing_ticks: 0,
+            last_fix_pulse_count: 0,
+            trusted_pps: 0,
+            trusted_epoch: 0,
+            trusted_period: 1_000_000_000,
+            pending_pps: None,
+            pps_bound_deferrals: 0,
+            utc_anchor_valid: false,
+            raw_epoch: 0,
+            raw_epoch_known: false,
+            previous_epoch: 0,
+            rtc_mono: 0,
+            rtc_samples: 0,
+            rtc_period_ns: NS as f64,
+            rtc_jitter_ns: 0,
+            rtc_frequency_ppb: 0.,
+            holdover_since: 0,
+            holdover_started: false,
+            rtc_phase: PhaseFilter::new(),
+            rtc_frequency: FrequencyFilter::new(),
+            holdover: Holdover {
+                active: false,
+                start_ns: 0,
+                initial_error_ns: 0,
+                frequency_uncertainty_ppm: 0.,
+            },
+            continuity: Continuity {
+                initialized: false,
+                counter_ns: 0,
+                utc_ns: 0,
+                residual_ns: 0,
+                rate: 1.,
+            },
+            recovery: Recovery {
+                last_edge_ns: 0,
+                good_pulses: 0,
+                locked: false,
+            },
+            rtc_epoch: 0,
+            rtc_phase_ns: 0,
+            rtc_qualified_ns: 0,
+            rtc_reference_error_ns: 0,
+            rtc_reference_epoch: 0,
+            rtc_fast_ppm: 0.,
+            rtc_uncertainty_ppm: 5.,
+            rtc_last_gnss_ns: 0,
+            rtc_last_reference_pps: 0,
+            rtc_polarity: None,
+            rtc_bad_phase: 0,
+            rtc_period_valid: false,
+            rtc_calendar: Calendar::new(),
+            gps_calendar: Calendar::new(),
+            signal_period_ns: 0.,
+            signal_last_ns: 0,
+            signal_valid: false,
+            source_changes: 0,
+            previous_quality: Quality::None,
+            pps_brackets: [EdgeBracket {
+                low_ns: 0,
+                high_ns: 0,
+            }; 2],
+            physical_bounds_required: false,
+            last_aging_adjust_ns: 0,
+            rtc_phase_error_ns: 0,
+            rtc_phase_reject_total: 0,
+            rtc_last_reject: RtcReject::None,
+            rtc_holdover_frequency_valid: false,
+            rtc_last_observed_ns: 0,
+        }
+    }
+
+    pub fn invalidate_rtc(&mut self) {
+        self.rtc_phase = PhaseFilter::new();
+        self.rtc_frequency = FrequencyFilter::new();
+        self.rtc_samples = 0;
+        self.rtc_mono = 0;
+        self.rtc_polarity = None;
+        self.rtc_bad_phase = 0;
+        self.rtc_qualified_ns = 0;
+        self.rtc_last_gnss_ns = 0;
+        self.rtc_last_reference_pps = 0;
+        self.rtc_period_valid = false;
+        self.rtc_period_ns = NS as f64;
+        self.rtc_fast_ppm = 0.;
+        self.rtc_uncertainty_ppm = 5.;
+        self.signal_valid = false;
+        self.rtc_holdover_frequency_valid = false;
+    }
+    pub fn rtc_diagnostics(&self) -> RtcDiagnostics {
+        RtcDiagnostics {
+            calendar_valid: self.rtc_calendar.valid,
+            phase_error_ns: self.rtc_phase_error_ns,
+            phase_rejects: self.rtc_phase_reject_total,
+            last_reject: self.rtc_last_reject,
+            phase_known: self.rtc_polarity.is_some(),
+        }
+    }
+    pub fn rtc_capture_fault(&mut self) {
+        self.rtc_last_reject = RtcReject::SqwCapture;
+        self.invalidate_rtc();
+    }
+    pub fn rtc_observed(&mut self, now: u64) {
+        self.rtc_last_observed_ns = self.rtc_last_observed_ns.max(now);
+    }
+    pub fn rtc_frequency_report(&self) -> (bool, f64, f64) {
+        if self.holdover.active {
+            (
+                self.rtc_holdover_frequency_valid,
+                self.rtc_fast_ppm,
+                self.holdover.frequency_uncertainty_ppm,
+            )
+        } else {
+            (
+                self.rtc_frequency.valid,
+                self.rtc_frequency.frequency_error_ppm,
+                self.rtc_frequency.uncertainty_ppm,
+            )
+        }
+    }
+    pub fn capture_fault(&mut self) {
+        self.samples = 0;
+        self.last_pps = 0;
+        self.recovery = Recovery::default();
+        self.servo.recover();
+        self.message_phase.reset();
+        self.accuracy = Accuracy::inactive();
+        self.trusted_pps = 0;
+        self.pending_pps = None;
+        self.utc_anchor_valid = false;
+        self.raw_epoch_known = false;
+        self.pps_timing_ticks = 0;
+        self.rejected += 1;
+        // RTC mapping uses the independent monotonic counter and survives GNSS
+        // capture faults. Discarding it here would defeat holdover on PPS loss.
+    }
+    pub fn message_fault(&mut self) {
+        self.pending_pps = None;
+        self.samples = 0;
+        self.message_phase.reset();
+        self.utc_anchor_valid = false;
+        self.last_utc_message_ns = 0;
+        self.pps_timing_ticks = 0;
+        self.accuracy = Accuracy::inactive();
+        self.recovery = Recovery::default();
+        self.rejected = self.rejected.saturating_add(1);
+        // Physical PPS/counter and RTC mapping remain intact. The last trusted
+        // edge expires normally; new UART data must requalify its association.
+    }
+    pub fn pulse(&mut self, mono: u64) {
+        self.pulse_at(mono, mono);
+    }
+    pub fn pulse_at(&mut self, mono: u64, observed: u64) {
+        // Finish the previous source/rate segment before changing its period.
+        self.tick(observed);
+        self.pending_pps = None;
+        let previous = self.last_pps;
+        let valid_interval = self.last_pps == 0
+            || (995_000_000..=1_005_000_000).contains(&mono.saturating_sub(self.last_pps));
+        if !valid_interval {
+            self.samples = 0;
+            self.message_phase.reset();
+            self.accuracy = Accuracy::inactive();
+            self.utc_anchor_valid = false;
+        }
+        self.last_pps = mono;
+        self.pulses += 1;
+        if valid_interval
+            && self.last_utc_message_ns > 0
+            && mono >= self.last_utc_message_ns
+            && mono - self.last_utc_message_ns <= 10_000_000_000
+        {
+            self.pps_timing_ticks = self.pps_timing_ticks.saturating_add(1);
+        } else {
+            self.pps_timing_ticks = 0;
+        }
+        if self.raw_epoch_known {
+            self.raw_epoch =
+                self.previous_epoch + self.pulses.saturating_sub(self.last_fix_pulse_count) as i64;
+        }
+        if self.samples > 0 && self.message_phase.consecutive >= 2 {
+            self.utc_anchor_valid = true;
+        }
+        let servo_accepted = valid_interval
+            && previous != 0
+            && self.last_fix_pps != 0
+            && self.servo.update(mono.saturating_sub(previous));
+        if servo_accepted {
+            self.frequency_ppb = self.servo.frequency_ppb();
+        }
+        let accepted = servo_accepted && self.raw_pps_locked(mono);
+        if self.recovery.observe(mono, accepted) {
+            if self.physical_bounds_required
+                && (mono > observed || !uncertainty::placement(mono, &self.pps_brackets).valid)
+            {
+                self.pps_bound_deferrals = self.pps_bound_deferrals.saturating_add(1);
+            }
+            self.pending_pps = Some(PendingPps {
+                edge_ns: mono,
+                epoch_s: self.pps_epoch().unwrap_or(0),
+                period_ns: self.pps_period_ns(),
+            });
+        }
+        if self.pps_timing_ticks & 3 == 0 {
+            self.accuracy = self.servo.accuracy(self.raw_pps_locked(mono));
+        }
+        self.tick(observed);
+    }
+
+    pub fn gps_calendar_sample(&mut self, seconds: i64, now: u64) {
+        if (946_684_800..4_102_444_800).contains(&seconds) {
+            self.gps_calendar = Calendar {
+                valid: true,
+                epoch: seconds,
+                sampled_ns: now,
+            };
+        }
+        self.tick(now);
+    }
+    pub fn fresh_gps_calendar(&self, now: u64) -> Option<i64> {
+        (self.gps_calendar.valid
+            && now >= self.gps_calendar.sampled_ns
+            && now - self.gps_calendar.sampled_ns <= 3_000_000_000)
+            .then_some(self.gps_calendar.epoch)
+    }
+    pub fn rtc_calendar_sample(&mut self, seconds: Option<i64>, now: u64) {
+        self.rtc_calendar = Calendar {
+            valid: seconds.is_some(),
+            epoch: seconds.unwrap_or(0),
+            sampled_ns: now,
+        };
+        if seconds.is_none() {
+            self.invalidate_rtc();
+        }
+        self.tick(now);
+    }
+    /// Called after checksum and UTC/calendar validity, independently of position.
+    pub fn fix(&mut self, seconds: i64, message_start: u64, now: u64) -> bool {
+        if !(946_684_800..4_102_444_800).contains(&seconds)
+            || message_start > now
+            || now - message_start > 500_000_000
+        {
+            self.rejected += 1;
+            return false;
+        }
+        // Commit the old served segment at the real update instant before any
+        // newly learned rate/epoch can affect it. Historical RX queries remain
+        // read-only, exactly as the original continuity helper requires.
+        self.tick(now);
+        self.gps_calendar_sample(seconds, message_start);
+        self.last_utc_message_ns = now;
+        let p = self.last_pps;
+        if p == 0 || p == self.last_fix_pps || message_start < p || message_start - p > 900_000_000
+        {
+            self.rejected += 1;
+            return false;
+        }
+        if !self
+            .message_phase
+            .observe(p, message_start, self.accuracy.active, self.accuracy.rms_us)
+        {
+            self.rejected += 1;
+            return false;
+        }
+        let contiguous = self.last_fix_pps != 0 && self.pps_epoch() == Some(seconds);
+        if !contiguous || self.samples == 0 {
+            self.samples = 1;
+            self.phase_ns = 0;
+            self.recovery.observe(p, false);
+        } else {
+            // C anchors the raw PPS model to its integer UTC label; bounded
+            // continuity slew, rather than a second phase servo, serves UTC.
+            self.phase_ns = 0;
+            self.samples = self.samples.saturating_add(1);
+        }
+        self.last_fix_pps = p;
+        self.last_fix_pulse_count = self.pulses;
+        self.previous_epoch = seconds;
+        // Initialize calendar metadata once; later UART corrections are
+        // consumed by the next physical edge, never another mid-second blink.
+        if !self.raw_epoch_known {
+            self.raw_epoch = seconds;
+            self.raw_epoch_known = true;
+        }
+        self.fixes += 1;
+        self.tick(now);
+        true
+    }
+    pub fn gps_locked(&self, now: u64) -> bool {
+        self.raw_pps_locked(now) && self.recovery.locked
+    }
+    pub fn raw_pps_locked(&self, now: u64) -> bool {
+        self.samples > 0
+            && self.utc_anchor_valid
+            && self.servo.valid
+            && self.phase_ns.abs() < 1_000_000
+            && timing::edge_fresh(now, self.last_pps, 1_500_000_000)
+            && self.last_utc_message_ns > 0
+            && now >= self.last_utc_message_ns
+            && now - self.last_utc_message_ns <= 10_000_000_000
+    }
+    pub fn pps_epoch(&self) -> Option<i64> {
+        if !self.raw_epoch_known || self.last_fix_pps == 0 || self.last_pps < self.last_fix_pps {
+            return None;
+        }
+        Some(self.raw_epoch)
+    }
+    pub fn pps_period_ns(&self) -> u32 {
+        self.servo.period_ns as u32
+    }
+
+    /// Both polarities are observed, as in C. Discovery selects one consistent
+    /// edge within 450 ms of UTC PPS; the other polarity never advances epoch.
+    pub fn rtc_edge_level(&mut self, now: u64, high: bool) {
+        self.rtc_observed(now);
+        if self.rtc_polarity.is_some_and(|p| p != high) {
+            return;
+        }
+        // Never map two SQW seconds to one PPS label during its 1.5 s freshness
+        // grace. A missing PPS must coast the RTC epoch, not repeat its second.
+        let settled = self.gps_locked(now)
+            && self.pps_timing_ticks >= 60
+            && self.last_pps != self.rtc_last_reference_pps;
+        let mut phase = None;
+        if settled {
+            let pps = self.last_pps;
+            if now < pps || now - pps >= 1_500_000_000 {
+                return;
+            }
+            let mut raw = (now - pps) as i64;
+            if raw > 500_000_000 {
+                raw -= NS;
+            }
+            let scaled = (raw as f64 * 1e9 / self.pps_period_ns() as f64) as i64;
+            if self.rtc_polarity.is_none() && scaled.abs() > 450_000_000 {
+                return;
+            }
+            self.rtc_phase_error_ns = scaled;
+            if self.rtc_phase.observe(scaled) {
+                self.rtc_bad_phase = 0;
+                self.rtc_polarity = Some(high);
+                phase = Some(scaled);
+            } else {
+                self.rtc_phase_reject_total = self.rtc_phase_reject_total.saturating_add(1);
+                self.rtc_last_reject = if scaled.unsigned_abs() > 450_000_000 {
+                    RtcReject::PhaseRange
+                } else {
+                    RtcReject::PhaseOutlier
+                };
+                self.rtc_bad_phase = self.rtc_bad_phase.saturating_add(1);
+                if self.rtc_bad_phase >= 3 {
+                    self.invalidate_rtc();
+                }
+                return;
+            }
+        } else if self.rtc_polarity.is_none() || !self.rtc_phase.qualified {
+            return;
+        }
+        if self.rtc_mono > 0 {
+            let period = now.saturating_sub(self.rtc_mono);
+            if !(995_000_000..=1_005_000_000).contains(&period) {
+                self.rtc_last_reject = RtcReject::SqwPeriod;
+                self.invalidate_rtc();
+                return;
+            }
+            self.rtc_period_ns = if self.rtc_period_valid {
+                (self.rtc_period_ns as i64 + ((period as i64 - self.rtc_period_ns as i64) >> 6))
+                    as f64
+            } else {
+                period as f64
+            };
+            self.rtc_period_valid = true;
+        }
+        if let Some(phase_ns) = phase {
+            self.rtc_last_reference_pps = self.last_pps;
+            if self.rtc_last_gnss_ns > 0
+                && now.saturating_sub(self.rtc_last_gnss_ns) > 2_500_000_000
+            {
+                self.rtc_frequency = FrequencyFilter::new();
+            }
+            self.rtc_last_gnss_ns = now;
+            self.rtc_frequency.observe(now, phase_ns);
+            self.rtc_epoch =
+                self.pps_epoch().unwrap_or(self.previous_epoch) + i64::from(phase_ns < 0);
+            self.rtc_samples = self.rtc_phase.sample_count;
+            self.rtc_jitter_ns = self.rtc_phase.jitter_ns as i64;
+            if self.rtc_phase.qualified {
+                self.rtc_holdover_frequency_valid = self.rtc_frequency.valid;
+                self.rtc_reference_epoch = self.rtc_epoch;
+                self.rtc_qualified_ns = now;
+                self.rtc_phase_ns = self.rtc_phase.offset_ns;
+                self.rtc_reference_error_ns = self.gps_uncertainty_ns(now);
+                self.rtc_fast_ppm = if self.rtc_frequency.valid {
+                    self.rtc_frequency.frequency_error_ppm
+                } else {
+                    0.
+                };
+                self.rtc_frequency_ppb = -self.rtc_fast_ppm * 1000.;
+                self.rtc_uncertainty_ppm = 5.
+                    + if self.rtc_frequency.valid {
+                        self.rtc_frequency.uncertainty_ppm
+                    } else {
+                        0.
+                    };
+            }
+        } else {
+            self.rtc_epoch += 1;
+        }
+        self.rtc_mono = now;
+        self.tick(now);
+    }
+    pub fn rtc_edge(&mut self, now: u64) {
+        self.rtc_edge_level(now, true);
+    }
+    pub fn rtc_qualified(&self, now: u64) -> bool {
+        self.rtc_phase.qualified && timing::edge_fresh(now, self.rtc_mono, 2_500_000_000)
+    }
+    /// Diagnostic RTC epoch; does not select or change the served UTC source.
+    pub fn rtc_epoch_at(&self, now: u64) -> Option<i64> {
+        if self.rtc_qualified(now) && self.rtc_period_ns > 0. && now >= self.rtc_mono {
+            Some(self.rtc_epoch + ((now - self.rtc_mono) as f64 / self.rtc_period_ns) as i64)
+        } else if self.rtc_calendar.valid
+            && now >= self.rtc_calendar.sampled_ns
+            && now - self.rtc_calendar.sampled_ns <= 2_000_000_000
+        {
+            Some(self.rtc_calendar.epoch)
+        } else {
+            None
+        }
+    }
+    pub fn signal_32k_sample(&mut self, last_ns: u64, period_ns: f64, valid: bool) {
+        self.signal_last_ns = last_ns;
+        self.signal_period_ns = period_ns;
+        self.signal_valid = valid;
+    }
+
+    fn observation(&self, now: u64) -> Observation {
+        let rtc_cache = self.rtc_calendar.valid
+            && now >= self.rtc_calendar.sampled_ns
+            && now - self.rtc_calendar.sampled_ns <= 2_000_000_000;
+        let coarse = if rtc_cache {
+            self.rtc_calendar
+        } else {
+            self.gps_calendar
+        };
+        let mut period = self.rtc_period_ns;
+        if self.signal_valid
+            && timing::edge_fresh(now, self.signal_last_ns, 2_500_000_000)
+            && (self.signal_period_ns - period).abs() < 10_000.
+        {
+            period = self.signal_period_ns;
+        }
+        Observation {
+            now_ns: now,
+            pps_ns: self.trusted_pps,
+            pps_timeout_ns: 1_500_000_000,
+            pps_epoch_s: self.trusted_epoch,
+            pps_period_ns: self.trusted_period,
+            rtc_valid: self.rtc_phase.qualified,
+            rtc_edge_ns: self.rtc_mono,
+            rtc_timeout_ns: 2_500_000_000,
+            rtc_qualified_ns: self.rtc_qualified_ns,
+            rtc_epoch_s: self.rtc_epoch,
+            rtc_phase_ns: self.rtc_phase_ns,
+            rtc_period_ns: period as u32,
+            rtc_jitter_ns: self.rtc_phase.jitter_ns,
+            rtc_reference_error_ns: self.rtc_reference_error_ns,
+            rtc_fast_ppm: self.rtc_fast_ppm,
+            rtc_uncertainty_ppm: self.rtc_uncertainty_ppm,
+            coarse_valid: coarse.valid,
+            coarse_rtc: rtc_cache,
+            coarse_epoch_s: coarse.epoch,
+        }
+    }
+    pub fn tick(&mut self, now: u64) {
+        if self.message_phase.samples > 0
+            && ((self.last_pps > 0 && now.saturating_sub(self.last_pps) > 1_500_000_000)
+                || (self.last_utc_message_ns > 0
+                    && now.saturating_sub(self.last_utc_message_ns) > 10_000_000_000))
+        {
+            self.message_phase.reset();
+            self.utc_anchor_valid = false;
+        }
+        // Signal presence follows physical edges of either polarity, as in C.
+        // An outlier is still an observed edge, although it cannot refresh the
+        // accepted mapping used by rtc_qualified()/UTC source selection.
+        if self.rtc_last_observed_ns > 0
+            && now >= self.rtc_last_observed_ns
+            && now - self.rtc_last_observed_ns >= 2_500_000_000
+        {
+            self.rtc_last_reject = RtcReject::SqwTimeout;
+            self.rtc_last_observed_ns = 0;
+            self.invalidate_rtc();
+        }
+        let observation = self.observation(now);
+        let mut selected = timing::select(&observation, &mut self.holdover, &mut self.continuity);
+        // Commit the previous served segment first. Independent GPIO and PIO
+        // notifications can arrive in either order: don't replace a bounded
+        // reference with an edge whose physical bound has not arrived yet.
+        if let Some(pending) = self.pending_pps {
+            if pending.edge_ns != self.last_pps || !self.recovery.locked {
+                self.pending_pps = None;
+            } else if now >= pending.edge_ns
+                && self.raw_pps_locked(now)
+                && (!self.physical_bounds_required
+                    || uncertainty::placement(pending.edge_ns, &self.pps_brackets).valid)
+            {
+                self.trusted_pps = pending.edge_ns;
+                self.trusted_epoch = pending.epoch_s;
+                self.trusted_period = pending.period_ns;
+                self.pending_pps = None;
+                selected = timing::select(
+                    &self.observation(now),
+                    &mut self.holdover,
+                    &mut self.continuity,
+                );
+            } else if now.saturating_sub(pending.edge_ns) >= 1_500_000_000 {
+                self.pending_pps = None;
+            }
+        }
+        self.holdover_since = self.holdover.start_ns;
+        self.holdover_started = self.holdover.active;
+        if selected.quality != self.previous_quality {
+            self.source_changes = self.source_changes.saturating_add(1);
+            self.previous_quality = selected.quality;
+        }
+    }
+    pub fn selected(&self, now: u64) -> SelectedTime {
+        self.selection_state(now).0
+    }
+    fn selection_state(&self, now: u64) -> (SelectedTime, Holdover, Continuity) {
+        let mut h = self.holdover;
+        let mut c = self.continuity;
+        let selected = timing::select(&self.observation(now), &mut h, &mut c);
+        (selected, h, c)
+    }
+    pub fn stratum(&self, now: u64) -> u8 {
+        if self.uncertainty_ns(now) == u64::MAX {
+            16
+        } else {
+            self.selected(now).quality.stratum()
+        }
+    }
+    pub fn utc_ns(&self, now: u64) -> Option<i64> {
+        self.selected(now).ns()
+    }
+    pub fn source_quality(&self, now: u64) -> Quality {
+        self.selected(now).quality
+    }
+    /// NTP references identify the last trusted integer source epoch. They
+    /// are not historical samples of the currently slewed clock segment.
+    pub fn reference_epoch(&self, quality: Quality) -> Option<i64> {
+        match quality {
+            Quality::Pps => Some(self.trusted_epoch),
+            Quality::RtcSqw => Some(self.rtc_reference_epoch),
+            _ => None,
+        }
+    }
+    fn gps_uncertainty_ns(&self, now: u64) -> u64 {
+        let p = uncertainty::placement(self.trusted_pps, &self.pps_brackets);
+        let bound = if self.physical_bounds_required {
+            p.bound_ns
+        } else {
+            100_000
+        };
+        uncertainty::pps(
+            now.saturating_sub(self.trusted_pps),
+            bound,
+            self.servo.jitter_rms_ns(),
+            self.servo.mad_ns(),
+            self.servo.innovation_ns,
+            self.servo.jitter_count,
+            0,
+        )
+        .total_ns
+    }
+    pub fn pps_bracket(&mut self, low: u64, high: u64) {
+        self.pps_bracket_at(low, high, high);
+    }
+    pub fn pps_bound_pending(&self) -> bool {
+        self.pending_pps.is_some()
+    }
+    pub fn pps_bracket_at(&mut self, low: u64, high: u64, observed: u64) {
+        self.pps_brackets[1] = self.pps_brackets[0];
+        self.pps_brackets[0] = EdgeBracket {
+            low_ns: low,
+            high_ns: high,
+        };
+        self.tick(observed);
+    }
+    pub fn aging_target(&self, now: u64, current: i8) -> Option<i8> {
+        self.aging_target_with_config(now, current, crate::aging::Config::DEFAULT)
+    }
+    pub fn aging_target_with_config(
+        &self,
+        now: u64,
+        current: i8,
+        config: crate::aging::Config,
+    ) -> Option<i8> {
+        let window = config.window_ns();
+        if !config.enabled
+            || !config.valid()
+            || !self.gps_locked(now)
+            || !self.rtc_phase.qualified
+            || !self.rtc_frequency.valid
+            || self.rtc_frequency.duration_ns < window
+            || self.rtc_frequency.count < config.min_samples
+            || !self.rtc_frequency.uncertainty_ppm.is_finite()
+            || !(0.0..=config.max_uncertainty_ppm).contains(&self.rtc_frequency.uncertainty_ppm)
+            || !self.rtc_frequency.frequency_error_ppm.is_finite()
+            || now < self.rtc_last_gnss_ns
+            || now - self.rtc_last_gnss_ns >= 1_500_000_000
+            || now < self.last_aging_adjust_ns
+            || now.saturating_sub(self.last_aging_adjust_ns) < window
+            || self.rtc_frequency.frequency_error_ppm.abs()
+                < 3. * self.rtc_frequency.uncertainty_ppm
+        {
+            return None;
+        }
+        let fast = self.rtc_frequency.frequency_error_ppm * if config.invert { -1. } else { 1. };
+        let delta = timing::aging_delta(fast, config.ppm_per_lsb, config.max_step, current);
+        (delta != 0).then_some((current as i32 + delta) as i8)
+    }
+    pub fn calibration_status(
+        &self,
+        now: u64,
+        config: crate::aging::Config,
+        conversion_pending: bool,
+        conversion_failed: bool,
+    ) -> &'static str {
+        if !config.enabled {
+            "Disabled"
+        } else if !config.valid() {
+            "Invalid configuration"
+        } else if conversion_failed {
+            "Paused / conversion fault"
+        } else if conversion_pending {
+            "Applying trim"
+        } else if !self.gps_locked(now)
+            || now < self.rtc_last_gnss_ns
+            || now - self.rtc_last_gnss_ns >= 1_500_000_000
+        {
+            "Paused / no GPS reference"
+        } else if !self.rtc_phase.qualified
+            || !self.rtc_frequency.valid
+            || self.rtc_frequency.duration_ns < config.window_ns()
+            || self.rtc_frequency.count < config.min_samples
+        {
+            "Learning"
+        } else if !self.rtc_frequency.frequency_error_ppm.is_finite()
+            || !self.rtc_frequency.uncertainty_ppm.is_finite()
+            || !(0.0..=config.max_uncertainty_ppm).contains(&self.rtc_frequency.uncertainty_ppm)
+        {
+            "Learning / uncertainty"
+        } else if now < self.last_aging_adjust_ns
+            || now.saturating_sub(self.last_aging_adjust_ns) < config.window_ns()
+        {
+            "Waiting / trim interval"
+        } else {
+            "Qualified"
+        }
+    }
+    pub fn aging_applied(&mut self, now: u64) {
+        self.last_aging_adjust_ns = now;
+        self.invalidate_rtc();
+    }
+    pub fn uncertainty_ns(&self, now: u64) -> u64 {
+        self.uncertainty_detail(now).total_ns
+    }
+    pub fn uncertainty_detail(&self, now: u64) -> Uncertainty {
+        let (selected, h, c) = self.selection_state(now);
+        let mut result = match selected.quality {
+            Quality::Pps => {
+                let p = uncertainty::placement(self.trusted_pps, &self.pps_brackets);
+                let mut u = uncertainty::pps(
+                    now.saturating_sub(self.trusted_pps),
+                    if self.physical_bounds_required {
+                        p.bound_ns
+                    } else {
+                        100_000
+                    },
+                    self.servo.jitter_rms_ns(),
+                    self.servo.mad_ns(),
+                    self.servo.innovation_ns,
+                    self.servo.jitter_count,
+                    c.residual_ns,
+                );
+                u.placement_window_ns = p.window_ns;
+                u.placement_offset_ns = p.offset_ns;
+                u.placement_valid = p.valid;
+                u
+            }
+            Quality::RtcSqw => Uncertainty {
+                age_ns: now.saturating_sub(h.start_ns),
+                capture_ns: h.initial_error_ns,
+                margin_ns: timing::HOLDOVER_MARGIN_NS,
+                growth_ns: h.error_ns(now).saturating_sub(
+                    h.initial_error_ns
+                        .saturating_add(timing::HOLDOVER_MARGIN_NS),
+                ),
+                slew_ns: c.residual_ns.unsigned_abs(),
+                total_ns: h.error_ns(now).saturating_add(c.residual_ns.unsigned_abs()),
+                frequency_uncertainty_ppm: h.frequency_uncertainty_ppm,
+                ..Default::default()
+            },
+            Quality::CoarseGps => uncertainty::coarse(
+                now.saturating_sub(self.gps_calendar.sampled_ns),
+                self.gps_calendar.valid,
+                c.residual_ns,
+            ),
+            Quality::CoarseRtc => {
+                let mut u = uncertainty::coarse(
+                    now.saturating_sub(self.rtc_calendar.sampled_ns),
+                    self.rtc_calendar.valid,
+                    c.residual_ns,
+                );
+                if h.active {
+                    let expired = h.error_ns(now).saturating_add(u.slew_ns);
+                    if expired > u.total_ns {
+                        u.capture_ns = expired - u.total_ns;
+                        u.total_ns = expired;
+                    }
+                }
+                u
+            }
+            Quality::None => Uncertainty {
+                total_ns: u64::MAX,
+                ..Default::default()
+            },
+        };
+        // Historical RX timestamps cannot mutate live continuity state. Allow
+        // for an unknown earlier slew direction, bounded by +/-500 ppm in C.
+        if self.continuity.initialized && self.continuity.counter_ns > now {
+            let readback = self.continuity.counter_ns - now;
+            let history_error = libm::ceil(readback as f64 * 0.001) as u64;
+            result.slew_ns = result.slew_ns.saturating_add(history_error);
+            result.total_ns = result.total_ns.saturating_add(history_error);
+        }
+        result
+    }
+}
+
+/// PIO counter math shared by firmware and host regression tests.
+pub fn pio_first(current: u32, start_ns: u64, observed_ns: u64) -> Option<(u64, u64)> {
+    let age = observed_ns.checked_sub(start_ns)?;
+    let estimated = age / 10;
+    let mut clocks = 2 + 2 * (u32::MAX - current) as u64;
+    const WRAP: u64 = 8_589_934_593;
+    if estimated > clocks {
+        clocks += ((estimated - clocks + WRAP / 2) / WRAP) * WRAP;
+    }
+    let timestamp = start_ns.checked_add(clocks.checked_mul(10)?)?;
+    if timestamp > observed_ns + 10_000 || observed_ns.saturating_sub(timestamp) > 1_500_000_000 {
+        return None;
+    }
+    Some((timestamp, 0))
+}
+
+pub fn pio_elapsed(previous: u32, current: u32) -> u64 {
+    (2 * previous.wrapping_sub(current) as u64 + 6 + u64::from(current > previous)) * 10
+}

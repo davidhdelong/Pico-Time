@@ -1,0 +1,103 @@
+use std::{env, fs, path::PathBuf};
+
+fn main() {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let rustc = std::process::Command::new(env::var_os("RUSTC").unwrap())
+        .arg("--version")
+        .output()
+        .expect("read rustc version");
+    assert!(rustc.status.success());
+    let version = String::from_utf8(rustc.stdout).unwrap();
+    println!("cargo:rustc-env=PICO_RUSTC_VERSION={}", version.trim());
+    fs::write(out.join("memory.x"), include_bytes!("memory.x")).unwrap();
+    for key in [
+        "PICO_TIMEZONE_MODE",
+        "PICO_TIMEZONE_MANUAL_NAME",
+        "PICO_DISPLAY_TIME_MODE",
+        "PICO_TIMEZONE_MOVE_THRESHOLD_KM",
+        "PICO_TIMEZONE_CANDIDATE_COUNT",
+        "PICO_TM1637_BRIGHTNESS",
+        "PICO_HEALTH_BROADCAST_ENABLE",
+        "PICO_HEALTH_BROADCAST_PORT",
+        "PICO_HEALTH_BROADCAST_CRC",
+        "PICO_WIFI_RSSI_ENABLE",
+        "PICO_DEBUG_LOG",
+        "PICO_TM1637_ENABLE",
+        "PICO_HTTP_SERVER_ENABLE",
+        "PICO_HTTP_SERVER_PORT",
+        "PICO_SNTP_MAX_REQUESTS_PER_SECOND",
+        "PICO_RTC_AGING_ENABLE",
+        "PICO_RTC_AGING_INVERT",
+        "PICO_RTC_AGING_WINDOW_SEC",
+        "PICO_RTC_AGING_MIN_SAMPLES",
+        "PICO_RTC_AGING_MAX_STEP",
+        "PICO_RTC_AGING_PPM_PER_LSB",
+        "PICO_RTC_AGING_MAX_UNCERTAINTY_PPM",
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    println!("cargo:rerun-if-changed=../tools/presentation_config.py");
+    println!("cargo:rerun-if-changed=../tools/runtime_config.py");
+    println!("cargo:rerun-if-changed=../../generated/timezone_data.c");
+    let settings = std::process::Command::new("python3")
+        .args([
+            "../tools/presentation_config.py",
+            "../../generated/timezone_data.c",
+        ])
+        .arg(out.join("presentation.rs"))
+        .status()
+        .expect("generate presentation build settings");
+    assert!(
+        settings.success(),
+        "invalid presentation build configuration"
+    );
+    println!("cargo:rerun-if-changed=../tools/export_dashboard.py");
+    println!("cargo:rerun-if-changed=../../main.c");
+    let variant = if env::var_os("CARGO_FEATURE_UBX").is_some() {
+        "ubx"
+    } else {
+        "l76k"
+    };
+    let dashboard = std::process::Command::new("python3")
+        .args(["../tools/export_dashboard.py", "../../main.c", variant])
+        .arg(out.join("dashboard.html"))
+        .status()
+        .expect("export C dashboard");
+    assert!(dashboard.success(), "dashboard extraction failed");
+    println!("cargo:rustc-link-search={}", out.display());
+    println!("cargo:rustc-link-arg-bins=--nmagic");
+    println!("cargo:rustc-link-arg-bins=-Tlink.x");
+    println!("cargo:rustc-link-arg-bins=--wrap=IO_IRQ_BANK0");
+    println!("cargo:rerun-if-changed=memory.x");
+    for key in ["PICO_WIFI_SSID", "PICO_WIFI_PASSWORD", "PICO_CYW43_ASSETS"] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    let ssid = env::var("PICO_WIFI_SSID").expect("Set PICO_WIFI_SSID (see README)");
+    let pass = env::var("PICO_WIFI_PASSWORD").expect("Set PICO_WIFI_PASSWORD (see README)");
+    println!("cargo:rerun-if-env-changed=PICO_WIFI_HOSTNAME");
+    let hostname = env::var("PICO_WIFI_HOSTNAME").unwrap_or_else(|_| "ntp1".into());
+    assert!(
+        !hostname.is_empty()
+            && hostname.len() <= 32
+            && hostname
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "invalid Wi-Fi hostname"
+    );
+    assert!(
+        !ssid.is_empty() && ssid.len() <= 32 && pass.len() <= 64,
+        "invalid Wi-Fi settings"
+    );
+    fs::write(
+        out.join("wifi.rs"),
+        format!("const WIFI_SSID: &str = {ssid:?};\nconst WIFI_PASSWORD: &str = {pass:?};\nconst WIFI_HOSTNAME: &str = {hostname:?};\n"),
+    )
+    .unwrap();
+    let assets = PathBuf::from(
+        env::var_os("PICO_CYW43_ASSETS")
+            .expect("Run tools/build.py to obtain licensed CYW43 firmware"),
+    );
+    for name in ["43439A0.bin", "43439A0_clm.bin", "nvram_rp2040.bin"] {
+        fs::copy(assets.join(name), out.join(name)).expect("missing CYW43 asset");
+    }
+}

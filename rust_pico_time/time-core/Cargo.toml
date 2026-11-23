@@ -1,0 +1,20 @@
+[package]
+name = "pico-time-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+build = "build.rs"
+
+[dependencies]
+libm = "0.2"
+heapless = "0.9.1"
+
+[build-dependencies]
+cc = "=1.11.3"
+
+[dev-dependencies]
+embedded-io-async = "=0.7.0"
+critical-section = { version = "=1.2.0", features = ["std"] }
+embassy-usb = { version = "=0.6.0", default-features = false }
+pio = "=0.3.0"
+rp-pac = { version = "=7.0.0", features = ["rp235x"] }

@@ -1,0 +1,372 @@
+# Experimental Pico 2 W Rust NTP firmware
+
+This is a separate native Rust test firmware for the existing **RP2350 Pico 2 W**
+appliances. The root C firmware remains the production implementation. It is not
+an ESP32 image and does not call the C timing implementation through FFI.
+
+Build status: both L76K and UBX images cross-compile for
+`thumbv8m.main-none-eabihf`. Host regression tests and UF2/ELF consistency checks
+pass. **The L76K image has undergone initial hardware tests; UBX remains
+cross-build only. These are experimental images, not production releases.**
+
+## Current compatibility build
+
+The newest build is **0.3.0-rust-test**, built with Rust **1.100.0**. Timing,
+GNSS, RTC and the display now run on core 0; Wi-Fi, HTTP, NTP and radio LED
+commands run on core 1. Owned timing snapshots cross a nonblocking three-buffer
+exchange; network counters return separately. PPS snapshots are published before
+waking the LED task. USB, streaming HTTP, the C dashboard/API and configurable
+service/aging behavior from the preceding builds are retained.
+Both variants pass 163 Rust / 25 Python tests, Clippy and image checks.
+
+**0.3.0 is now flashed on L76K.** It reports GNSS/PPS lock at stratum 1,
+core-0 timing/core-1 networking, qualified RTC and 32 kHz near 32767.9996 Hz.
+The user confirmed the onboard LED and display colon blink together and align
+with the original appliance. All eleven HTTP compatibility cases passed,
+including the old large-header failure. Concurrent load passed 600/600 NTP and
+60/60 byte-identical C dashboard requests with no error-counter or source-change
+increase. USB CDC/reset descriptors and the expected chip serial enumerated;
+no serial port or reset command was used. One initial Wi-Fi join timed out
+before the second attempt succeeded; one startup UART error remains, with no
+increase in the monitored run. UBX remains cross-build only. See
+[VALIDATION.md](VALIDATION.md) for evidence and limits.
+
+Version 0.2.12 restored Wi-Fi by separating PPS and CYW43 PIO wake-up slots.
+Its ten-minute monitor retained GPS stratum 1 with zero new UART errors or DMA
+faults. The LED and colon were visually confirmed aligned. Concurrent tests
+passed 60/60 HTTP and 339/340 NTP requests; a follow-up passed 100/100 NTP.
+Intermittent RTC qualification still needs investigation. See
+[VALIDATION.md](VALIDATION.md) for exact evidence and limitations.
+The broader C compatibility migration is tracked in
+[COMPATIBILITY.md](COMPATIBILITY.md); it is not complete.
+
+- Hardware PPS capture wakes the onboard LED and TM1637 display directly.
+  Both use UTC odd/even phase (on for odd seconds), matching the original C
+  firmware. Later UART epoch corrections are consumed at the next physical
+  edge so a calendar message cannot create a second mid-second LED transition. They stay solid in qualified RTC fallback, and off / 00:00 when
+  no trusted time is available. The 500 ms free-running colon timer is removed.
+  The L76K user confirmed visual alignment with the C appliance. The CYW43 LED
+  command still has bus/scheduler latency; this is not a direct PIO-driven LED.
+- TM1637 acknowledgements are checked and errors counted. Health JSON exposes
+  `led_mode`, `indicator_phase`, `led_command_on`, `led_updates`,
+  `led_pps_latency_us`, `tm1637_errors`, `display_updates`, and
+  `display_pps_latency_us` for verification.
+
+- CYW43439 Wi-Fi with DHCP hostname `ntp1`, WPA2/AES matching the C default,
+  30-second join timeout, 30–600-second retry backoff, and radio power saving
+  disabled. LED events are serviced while waiting between connection retries.
+  `PICO_WIFI_HOSTNAME` can override the hostname at build time.
+- L76K checksum-validated RMC UTC and GGA navigation input at 115200 baud, with the 9600-baud
+  startup configuration used by the existing appliance.
+- UBX checksum-validated NAV-PVT input at **38400 baud**, matching the existing
+  UBX Pico build. Requests NAV-PVT, NAV-SAT and TIM-TP output using CFG-MSG,
+  retaining the NAV-PVT CFG-VALSET fallback. Satellite constellation totals/used,
+  PDOP, altitude, time accuracy and TIM-TP metadata appear in health JSON. TIM-TP
+  is diagnostic; the physical PPS remains authoritative, matching C. Keep the
+  receiver's existing **UTC-aligned 1 Hz time pulse** configuration.
+- UTC acceptance is independent of navigation coordinates/thresholds. Invalid
+  position metadata cannot move the timezone position or discard resolved UTC.
+  NMEA fractional seconds and UBX nano metadata do not replace PPS phase.
+- Rising-edge PPS captured by PIO1 SM0 at 100 MHz, including counter wrap and
+  pulse-path overhead correction. FIFO stalls/backlogs invalidate the clock.
+- The C integer alpha-beta PPS interval servo, with a five-sample median/MAD
+  outlier gate, 60-sample jitter diagnostics and bounded served-clock phase slew.
+  GPS lock requires qualified recovery pulses, fresh UTC/PPS pairs and less than
+  1 ms residual phase error. Invalid or missing input advertises NTP unsynchronized.
+- UART0 RX timestamps each byte in its interrupt, with FIFO disabled as in C.
+  A bounded queue of 4096 byte entries retains timestamps and stream generations. The
+  first-byte age check rejects stale frames without substituting task read time.
+  Hardware errors or overflow purge partial/queued data before requalification;
+  trusted PPS ages out normally and the RTC mapping/rate is retained. TX yields
+  while waiting for UART capacity and uses bounded timeouts. Health reports
+  received bytes, errors, overflows and task-consumption lag.
+- C message/PPS phase learning: eight bootstrap samples within 250 ms,
+  integer EWMA delay/variance, residual windows around the learned delay,
+  accuracy-mode cap and interruption reset. RMC/NAV-PVT UTC pairing requires
+  consistent phase. A UART interruption uses the C 10-second availability
+  policy while fresh PPS continues; NTP references remain on the last qualified
+  edge until its 1.5-second freshness window expires. Raw LED validity and NTP
+  recovery qualification are separate, as in C.
+- A qualified PPS waits for independent GPIO proof before replacing the prior
+  bounded NTP reference. Missing proof expires normally; publication supports
+  either notification order. `pps_bound_pending` / `pps_bound_deferrals` expose
+  this state without logging. The 0.2.6 network tests passed, but recurring source transitions remain under investigation.
+- NMEA GSA/GSV navigation statistics restore per-constellation view/used counts,
+  fix types and PDOP/HDOP/VDOP, including NMEA 4 GSV signal-ID extensions. These
+  are presentation data and never gate UTC. Default output trimming is retained;
+  GSV is decoded when provided by the receiver.
+- NTP v3/v4 server on UDP/123, with originate, receive, transmit and reference
+  timestamps, root dispersion and the C default 20 requests/second global limit. Malformed requests
+  do not consume the quota; larger requests can carry extension bytes.
+- DS3231 calendar/cache validation, temperature/aging readout and 1 Hz SQW.
+  RTC phase qualification matches the C nine-sample median/MAD filter and
+  32-sample requirement after GNSS settles. Drift uses the C 192-point regression
+  with at least 120 seconds between samples. Holdover is limited to 24 hours
+  and 100 ms estimated uncertainty, then demotes to unsynchronized calendar
+  time. A cold battery-backed calendar is available for display but is stratum 16.
+- RTC aging is retained and now adjusts only after at least six hours of
+  qualified regression, sufficient signal and low uncertainty. Steps are bounded
+  to four register counts, with verified writes and forced conversion; an
+  uncertain write/conversion pauses precision RTC use until reboot. The calendar
+  is set for invalid/oscillator-stop or at least five-second disagreement,
+  synchronized to a predicted PPS when GNSS is locked. Routine operation does
+  not rephase the RTC every second.
+- RTC 32.768 kHz enabled on GP22 and counted independently by PIO1 SM2.
+  The C block/sequence/outlier rules qualify four valid 64-second blocks and
+  feed SI rate correction to holdover when fresh and consistent with SQW.
+  Allow roughly 4–6 minutes after lock. GNSS loss pauses new calibration while
+  retaining the valid frequency estimate, as in C.
+- NTP uncertainty and source-policy helpers match C host regression vectors.
+  Independent GPIO observations bracket PPS reconstruction; precision replies
+  demote if that physical bound is unavailable. Hardware validation of the new
+  pad-observation path and RTC changes is still required.
+- `/api/health` JSON, a local dashboard at `/`, and TM1637 local time display.
+  A missing display does not prevent clock/network operation.
+- The same offline geographic timezone database as C: IANA **2026e**, boundaries
+  **2026f**, years **2020–2050**, 301 zones, 73617 points, 1374 rings and 6723
+  transitions. Rust tables are translated from the existing generated const
+  data during the host build and remain in flash/XIP. Only the HTTP/display
+  presentation code calls timezone lookup. There is no runtime download or TLS.
+
+## Deliberate test limits
+
+This is not feature parity with the C appliance. All Rust tasks currently run
+on core 0 using Embassy; State is thread-mode/core-0 only, with independent
+IRQ ingress locks. PIO captures PPS independently of task scheduling.
+SQW and 32 kHz report arrival timestamps have software scheduling latency.
+The servo and RTC/uncertainty helpers are native ports with C differential
+coverage. Message acceptance windows and hardware integration still require
+soak/comparison testing. Reported
+uncertainty is a conservative engineering budget, not a measured accuracy result.
+The 32 kHz measurement is not a certified frequency counter.
+
+The 0.1.2 hardware image serves one HTTP connection at a time and can refuse
+connections while busy. Version 0.2.5 uses eight listeners and serves both `/`
+and `/index.html`; the L76K repeat test passed 60/60 HTTP requests. Broader soak testing remains. An earlier three-listener trial failed startup before explicit
+WPA2/AES selection was restored. The cause of that failure is not established.
+
+The public C health keys and original dashboard are ported. Remaining build
+settings and core-1 isolation are still open; the new HTTP streaming path
+requires hardware verification.
+USB and the newest SQW IRQ paths require hardware startup/load/fault checks.
+The original C firmware decodes TIM-TP but does not apply quantization correction.
+The LED and display follow captured PPS rather than Wi-Fi link state.
+Timezone names/offsets are presentation only; UTC remains the clock/NTP/RTC basis.
+
+## Existing wiring
+
+| Signal | Pico GPIO | Physical header pin |
+| --- | --- | --- |
+| GPS RX | GP0 (Pico TX) | 1 |
+| GPS TX | GP1 (Pico RX) | 2 |
+| DS3231 SDA | GP4 | 6 |
+| DS3231 SCL | GP5 | 7 |
+| TM1637 CLK | GP14 | 19 |
+| TM1637 DIO | GP15 | 20 |
+| GPS PPS / u-blox TIMEPULSE | GP16 | 21 |
+| DS3231 SQW | GP17 | 22 |
+| DS3231 32 kHz | GP22 | 29 |
+
+Use the existing common ground and 3.3 V signal levels. CYW43 uses PIO0 SM0
+and DMA0; timing uses PIO1, so the hardware capture programs do not share the
+radio state machine. The default 150 MHz RP2350 clock yields the exact 1.5 PIO
+divider required for the 100 MHz PPS program.
+
+## Build on the host
+
+Install Rust **1.100.0**, the `thumbv8m.main-none-eabihf` target, Python 3, and
+`picotool` with UF2 conversion support. The toolchain pin and `Cargo.lock` are
+tracked. The current workstation's isolated installation under
+`build/rust-tools/` is reused automatically; otherwise the script uses `cargo`
+from PATH and `picotool` from PATH or the existing Pico SDK build.
+
+Provide `PICO_WIFI_SSID` and `PICO_WIFI_PASSWORD` through your private environment.
+If unset, the script reuses the already-private values from
+`build-l76k-webfix/CMakeCache.txt`. It never prints these values. Credentials are
+compiled into the images; treat build outputs as private. Source/lockfiles do
+not contain credentials.
+
+From the repository root:
+
+```sh
+python3 rust_pico_time/tools/build.py
+# Optional single variant:
+python3 rust_pico_time/tools/build.py --variant ubx
+# Portable clock/parser/NTP/timezone tests without private Wi-Fi settings:
+python3 rust_pico_time/tools/build.py --tests-only
+```
+
+The script checks upstream timezone boundary releases and the host IANA version
+before compilation. If a newer source exists, it stops for regeneration under
+the root `AGENTS.md` policy. It does not silently compile outdated data. The
+CYW43 binary firmware is downloaded **on the host only**, from a pinned Embassy
+revision, and SHA-256 checked. Assets, generated Rust tables, credentials,
+compiler outputs, manifest and images are under ignored `build/` directories.
+
+Outputs:
+
+```text
+build/rust-pico-time/pico-time-rust-l76k.uf2
+build/rust-pico-time/pico-time-rust-ubx.uf2
+build/rust-pico-time/pico-time-rust-l76k.elf
+build/rust-pico-time/pico-time-rust-ubx.elf
+build/rust-pico-time/manifest.json
+```
+
+Each UF2 is checked block-by-block: RP2350 ARM Secure family ID, block counts,
+flash address range, non-overlap, and every ELF load byte. No build command
+accesses an attached device.
+
+## First hardware test and rollback
+
+Only flash the matching receiver image, after the Pico is visibly in BOOTSEL.
+Physical BOOTSEL remains the required recovery/update workflow for this project.
+0.2.16 adds SDK-compatible reset interfaces, but they have not been hardware-tested;
+do not use host reset commands in place of the AGENTS.md BOOTSEL requirement. The Wi-Fi radio uses its hardware MAC, so an existing DHCP
+reservation should still apply (`10.254.0.10` L76K, `.11` UBX); confirm the lease.
+
+1. Open `/api/health` and confirm `firmware: 0.3.0-rust-test` and the receiver.
+2. Wait for `pps_present`, `gps_fix`, `clock_state: LOCKED` and `stratum: 1`.
+   Confirm local zone and timezone database versions in the dashboard.
+3. Query UDP/123 from the existing chrony host. Confirm replies show the GPS
+   reference and the same UTC second as the other appliance; compare offset,
+   jitter and reachability over several hours, not a single Wi-Fi exchange.
+4. Confirm `rtc_present`, no oscillator-stop flag, the previously retained aging
+   value, SQW qualification, and fresh 32 kHz reports/qualification. Repeat HTTP
+   requests while NTP runs and confirm `http_errors` and `ntp_errors` stay stable.
+5. For holdover testing, remove the GPS input only after RTC qualification;
+   verify stratum 2 and increasing uncertainty, followed by recovery when GNSS
+   returns. Never disconnect the common ground while signal lines are attached.
+
+To roll back, use physical BOOTSEL and the original C UF2:
+`build-l76k-webfix/pico_gps_l76k.uf2` or
+`build-ubx-webfix/pico_gps_l76k.uf2`. This port does not change their sources,
+private configuration, or images.
+
+## Validation record
+
+See [VALIDATION.md](VALIDATION.md) for the completed host/cross-build checks and
+memory sizes and initial L76K results. Extended timing, reconnection and soak
+tests remain outstanding.
+The L76K has been flashed for initial tests; the UBX has not been flashed.
+
+The redistributed CYW43 firmware license is reproduced in
+[CYW43-LICENSE.txt](CYW43-LICENSE.txt); retain it with image distributions.
+
+## Presentation build settings
+
+Set these environment variables before running `tools/build.py`. They affect
+only the display and dashboard; clock discipline, RTC and NTP remain UTC.
+Timezone rules remain entirely offline and stored in flash.
+
+| Setting | Default | Values |
+| --- | --- | --- |
+| `PICO_TIMEZONE_MODE` | `AUTO` | `AUTO`, `MANUAL`, `UTC` |
+| `PICO_TIMEZONE_MANUAL_NAME` | `UTC` | Canonical name present in the embedded table, e.g. `America/Chicago` |
+| `PICO_DISPLAY_TIME_MODE` | `LOCAL` | `LOCAL`, `UTC` |
+| `PICO_TIMEZONE_MOVE_THRESHOLD_KM` | `15` | Integer 0–20000; 0 evaluates every distinct fresh position |
+| `PICO_TIMEZONE_CANDIDATE_COUNT` | `3` | Integer 1–255 |
+| `PICO_TM1637_BRIGHTNESS` | `7` | Integer 0–7; 0 is the dimmest enabled setting |
+
+AUTO accepts its first valid fresh navigation position immediately. A later
+zone change requires the configured number of distinct fresh observations.
+Pending candidates continue to be checked after movement stops; re-rendering
+one retained observation does not count. The previous zone survives GNSS loss,
+while offsets/DST continue to follow UTC. UTC is used for display offset when
+non-UTC rules are outside the supported year range, with an explicit health
+flag. The movement gate uses the documented kilometer scale; this corrects the
+original C factor-of-ten error. All dashboard/display consumers share one zone
+selection. Brightness and local/UTC display choice do not change LED/colon phase.
+
+## Optional UDP health broadcast
+
+The C-compatible broadcast is disabled by default. Set
+`PICO_HEALTH_BROADCAST_ENABLE=1` when building to send a health datagram once
+per second to the current IPv4 subnet's broadcast address. The source port is
+ephemeral. `PICO_HEALTH_BROADCAST_PORT` defaults to 4040 (valid range 1–65535).
+Set `PICO_HEALTH_BROADCAST_CRC=1` to append the C-compatible CRC field; the CRC
+covers the JSON prefix before `,"crc":...}`, rather than the complete JSON.
+Both flags accept only 0 or 1. Configurations and checksums are recorded in the
+private build manifest; credentials are excluded from its configuration list.
+
+The full C field set and compact fallback are supported with fixed buffers.
+Broadcasts do not read the RTC bus or affect UTC discipline. Formatting/send
+failures are counted and never send truncated JSON. No backlog is replayed
+when connectivity returns. New health fields include `health_broadcast_sent`,
+`health_fmt_drop_count`, `health_send_err_count`, `wifi_rssi` and its age,
+`gps_line_drops`, and `pps_capture_faults`. Allocation/RTC-busy counters stay
+zero because this path uses neither dynamic allocation nor the RTC bus.
+Rust capture uses the DMA1 PPS ring from 0.2.12 onward. The broadcast
+`pps_dma_overruns` field reports its actual overrun counter; other capture
+fault reasons and SQW IRQ diagnostics are available over HTTP.
+
+Broadcast/CRC-enabled builds are host-validated and archived separately from
+the default images. Packet reception and timing/load behavior have not yet
+been verified on hardware. See [VALIDATION.md](VALIDATION.md) for exact evidence.
+
+## USB CDC and reset interfaces
+
+0.2.16 enables CDC and the SDK vendor reset interface, with RP2350 VID/PID
+`2e8a:0009` and the existing chip serial number. No GNSS UART bridge or input
+command parser is provided. USB diagnostics remain silent unless a build
+explicitly sets `PICO_DEBUG_LOG=1`; only `0` and `1` are accepted. Enabled
+logging writes bounded status lines every five seconds while DTR is asserted.
+Do not enable logging solely to verify a flash; use HTTP/NTP as AGENTS.md directs.
+
+The control protocol recognizes SDK 1200-baud BOOTSEL, vendor BOOTSEL and flash
+reset requests. Native tests verify descriptors and requests, including the
+WinUSB interface GUID, but device enumeration, Windows installation and resets
+have not yet been hardware-tested. This does not change the physical BOOTSEL
+requirement for project device updates.
+
+## HTTP compatibility checks
+
+The 0.2.17 server streams headers up to C's boundary, retaining only the request
+line. A header ending at byte 4095 is accepted; at byte 4096 it receives HTTP
+400. The existing three-second absolute read deadline remains. Empty/unfinished
+EOF closes quietly. Transport errors and response failures remain errors.
+
+After flashing the L76K, run:
+
+```sh
+python3 rust_pico_time/tools/check_http.py 10.254.0.10 \
+  --expect-version 0.3.0-rust-test \
+  --output build/rust-pico-time/l76k-http-compatibility.json
+```
+
+This host-only check makes normal GET requests, including deliberately over-limit
+requests, and checks expected 200/400/404/EOF responses and error-counter growth.
+It never opens serial or triggers a reboot. UDP NTP, source qualification and
+USB hardware checks remain separate.
+
+## Service and aging build controls
+
+Set these environment variables when running `tools/build.py`; they map to the
+same C option name without the `PICO_` prefix. The normal packaged images use
+the defaults below. Settings are host-only: no runtime configuration download.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `PICO_TM1637_ENABLE` | `1` | `0` skips display task and pin setup; the onboard LED remains independent |
+| `PICO_HTTP_SERVER_ENABLE` | `1` | `0` omits HTTP listeners; NTP remains separate |
+| `PICO_HTTP_SERVER_PORT` | `80` | TCP port 1–65535 |
+| `PICO_SNTP_MAX_REQUESTS_PER_SECOND` | `20` | Unsigned 32-bit per-second quota; zero blocks all, as in C |
+| `PICO_RTC_AGING_ENABLE` | `1` | Automatic trim enable, 0/1; disabling retains measurements and the existing hardware trim |
+| `PICO_RTC_AGING_INVERT` | `0` | Invert calibration direction, 0/1 |
+| `PICO_RTC_AGING_WINDOW_SEC` | `21600` | Observation duration and minimum interval between trim attempts, unsigned seconds |
+| `PICO_RTC_AGING_MIN_SAMPLES` | `6` | Minimum frequency-filter sample count |
+| `PICO_RTC_AGING_MAX_STEP` | `4` | Maximum register change, 0–255; hardware register bounds still apply |
+| `PICO_RTC_AGING_PPM_PER_LSB` | `0.1` | Finite positive trim sensitivity |
+| `PICO_RTC_AGING_MAX_UNCERTAINTY_PPM` | `0.05` | Finite nonnegative calibration uncertainty limit |
+
+Clock/frequency qualification, reference freshness, conversion verification,
+register limits and the three-sigma decision remain in force. Turning aging
+off suppresses aging-register adjustments; it does not suppress necessary RTC
+calendar repair or overwrite the retained trim. Health JSON reports the actual
+configured policy. New calibration labels follow C (Disabled, Learning,
+Qualified, Paused / no GPS reference, and Waiting / trim interval).
+
+Use `tools/check_http.py HOST --port PORT` for a configured HTTP port. Headless
+or display-disabled profiles have native/configuration checks; the normal
+default-enabled images remain the device-update candidates. Other C wiring and
+tuning overrides are not all exposed yet; see COMPATIBILITY.md.

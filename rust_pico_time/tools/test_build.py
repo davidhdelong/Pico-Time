@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Private configuration import regression tests; use synthetic values only."""
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import build
+import presentation_config
+import runtime_config
+import verify_memory
+import verify_gpio_irq
+import export_dashboard
+import health_schema
+import subprocess
+
+
+class RuntimeConfigurationTests(unittest.TestCase):
+    def test_defaults_match_actual_c_definitions(self):
+        source=(build.ROOT/'main.c').read_text()+'\n'+(build.ROOT/'rtc_holdover.h').read_text()
+        defines=[]
+        for key in runtime_config.DEFAULTS:
+            name=key.removeprefix('PICO_')
+            defines.append(next(line for line in source.splitlines() if line.startswith(f'#define {name} ')))
+        program='#include <stdio.h>\n'+'\n'.join(defines)+'\nint main(void) {\n'
+        for key in runtime_config.DEFAULTS:
+            program+=f'printf("{key}=%.17g\\n",(double){key.removeprefix("PICO_")});\n'
+        program+='return 0; }\n'
+        with tempfile.TemporaryDirectory() as directory:
+            executable=Path(directory)/'defaults'
+            subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-x','c','-',
+                            '-o',str(executable)],input=program,text=True,check=True)
+            actual=dict(line.split('=',1) for line in subprocess.check_output([str(executable)],text=True).splitlines())
+        for key,value in runtime_config.DEFAULTS.items():
+            self.assertEqual(float(value),float(actual[key]),key)
+
+    def test_service_overrides_and_integer_bounds(self):
+        output=runtime_config.settings({'PICO_HTTP_SERVER_ENABLE':'0','PICO_HTTP_SERVER_PORT':'65535',
+            'PICO_TM1637_ENABLE':'0','PICO_SNTP_MAX_REQUESTS_PER_SECOND':'0'})
+        for fragment in ['TM1637_ENABLE: bool = false','HTTP_SERVER_ENABLE: bool = false',
+                         'HTTP_SERVER_PORT: u16 = 65535','SNTP_MAX_REQUESTS_PER_SECOND: u32 = 0']:
+            self.assertIn(fragment,output)
+        for key,values in {
+            'PICO_HTTP_SERVER_ENABLE':['2','true','-1'], 'PICO_TM1637_ENABLE':['2','yes'],
+            'PICO_HTTP_SERVER_PORT':['0','65536'],
+            'PICO_SNTP_MAX_REQUESTS_PER_SECOND':['-1','4294967296'],
+            'PICO_RTC_AGING_ENABLE':['2'], 'PICO_RTC_AGING_INVERT':['2'],
+            'PICO_RTC_AGING_WINDOW_SEC':['-1','4294967296'],
+            'PICO_RTC_AGING_MIN_SAMPLES':['-1','4294967296'],
+            'PICO_RTC_AGING_MAX_STEP':['256','1; panic!()'],
+        }.items():
+            for value in values:
+                with self.subTest(key=key,value=value),self.assertRaises(ValueError):runtime_config.settings({key:value})
+
+    def test_gain_and_uncertainty_are_finite_and_emitted_as_numbers(self):
+        output=runtime_config.settings({'PICO_RTC_AGING_ENABLE':'0','PICO_RTC_AGING_INVERT':'1',
+            'PICO_RTC_AGING_WINDOW_SEC':'600','PICO_RTC_AGING_MIN_SAMPLES':'8',
+            'PICO_RTC_AGING_MAX_STEP':'1','PICO_RTC_AGING_PPM_PER_LSB':'2.5e-1',
+            'PICO_RTC_AGING_MAX_UNCERTAINTY_PPM':'0.01'})
+        for fragment in ['enabled: false, invert: true','window_seconds: 600, min_samples: 8, max_step: 1',
+                         'ppm_per_lsb: 0.25, max_uncertainty_ppm: 0.01']:
+            self.assertIn(fragment,output)
+        for key,values in {
+            'PICO_RTC_AGING_PPM_PER_LSB':['0','-0.1','nan','inf','1; panic!()'],
+            'PICO_RTC_AGING_MAX_UNCERTAINTY_PPM':['-1','nan','Infinity','1e999'],
+        }.items():
+            for value in values:
+                with self.subTest(key=key,value=value),self.assertRaises(ValueError):runtime_config.settings({key:value})
+
+    def test_custom_profile_compiles_with_actual_aging_type(self):
+        values={'PICO_HTTP_SERVER_ENABLE':'0','PICO_HTTP_SERVER_PORT':'8080','PICO_TM1637_ENABLE':'0',
+            'PICO_SNTP_MAX_REQUESTS_PER_SECOND':'4294967295','PICO_RTC_AGING_ENABLE':'0',
+            'PICO_RTC_AGING_INVERT':'1','PICO_RTC_AGING_WINDOW_SEC':'4294967295',
+            'PICO_RTC_AGING_MIN_SAMPLES':'4294967295','PICO_RTC_AGING_MAX_STEP':'255',
+            'PICO_RTC_AGING_PPM_PER_LSB':'0.25','PICO_RTC_AGING_MAX_UNCERTAINTY_PPM':'0.01'}
+        program='extern crate self as pico_time_core;\n'
+        program+=f'#[path="{build.WORK}/time-core/src/aging.rs"] pub mod aging;\n'
+        program+=runtime_config.settings(values)+'''\nfn main() {
+            assert!(!TM1637_ENABLE && !HTTP_SERVER_ENABLE);
+            assert_eq!(HTTP_SERVER_PORT,8080); assert_eq!(SNTP_MAX_REQUESTS_PER_SECOND,u32::MAX);
+            assert!(!AGING_CONFIG.enabled && AGING_CONFIG.invert && AGING_CONFIG.valid());
+            assert_eq!(AGING_CONFIG.window_ns(),4_294_967_295_000_000_000);
+            assert_eq!(AGING_CONFIG.min_samples,u32::MAX); assert_eq!(AGING_CONFIG.max_step,255);
+            assert_eq!(AGING_CONFIG.ppm_per_lsb,0.25); assert_eq!(AGING_CONFIG.max_uncertainty_ppm,0.01);
+        }\n'''
+        with tempfile.TemporaryDirectory() as directory:
+            source=Path(directory)/'profile.rs';source.write_text(program)
+            executable=Path(directory)/'profile'
+            subprocess.run(['rustc','--edition=2021','-D','warnings',str(source),'-o',str(executable)],
+                           cwd=build.WORK,env=build.environment(),check=True)
+            subprocess.run([str(executable)],check=True)
+
+
+class HealthSchemaTests(unittest.TestCase):
+    def test_c_keys_and_types_are_extracted_for_both_receivers(self):
+        source=(build.ROOT/'main.c').read_text()
+        for ubx in [False,True]:
+            fields=health_schema.required(source,ubx)
+            self.assertGreater(len(fields),120)
+            for name,kind in [('version','string'),('rtc_trust','string'),
+                ('synced','boolean'),('rtc_32k_valid','boolean'),('fixq','number'),
+                ('ntp_root_dispersion_ntp16_16','number')]:
+                self.assertEqual(fields[name],kind)
+            self.assertEqual('ubx_sat_total' in fields,ubx)
+        fields={'a':'number','b':'boolean','c':'string'}
+        health_schema.validate({'a':1,'b':True,'c':'ok'},fields)
+        for bad in [{'a':True,'b':True,'c':'ok'},{'a':1,'b':1,'c':'ok'},{}]:
+            with self.assertRaises(ValueError):health_schema.validate(bad,fields)
+
+
+class GpioVectorTests(unittest.TestCase):
+    def test_wrapper_is_the_vector_and_forwards_to_existing_hal(self):
+        symbols = {'__INTERRUPTS': 0x10000040, '__wrap_IO_IRQ_BANK0': 0x10001000,
+                   'IO_IRQ_BANK0': 0x10002000}
+        assembly = '10001100: f001 f000 bl 10002000 <IO_IRQ_BANK0>'
+        verify_gpio_irq.validate(symbols, 0x10001001, assembly)
+        for vector in [0x10002001, 0x10001000]:
+            with self.assertRaises(ValueError):
+                verify_gpio_irq.validate(symbols, vector, assembly)
+        with self.assertRaises(ValueError):
+            verify_gpio_irq.validate(symbols, 0x10001001, '')
+        with self.assertRaises(ValueError):
+            verify_gpio_irq.validate({}, 0x10001001, assembly)
+
+
+class DashboardExportTests(unittest.TestCase):
+    def test_both_variants_match_the_actual_compiled_c_literal(self):
+        source=(build.ROOT/'main.c').read_text()
+        for ubx in [False,True]:
+            with self.subTest(ubx=ubx),tempfile.TemporaryDirectory() as tmp:
+                program='#include <stdio.h>\n'+export_dashboard.declaration(source)+'\nint main(void) { return fwrite(http_dashboard,1,sizeof(http_dashboard)-1,stdout)!=sizeof(http_dashboard)-1; }\n'
+                executable=Path(tmp)/'dashboard'
+                subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror',
+                                f'-DGPS_PROTOCOL_UBX={int(ubx)}','-x','c','-','-o',str(executable)],
+                               input=program,text=True,check=True)
+                expected=subprocess.check_output([str(executable)])
+                actual=export_dashboard.render(source,ubx)
+                self.assertEqual(actual.encode(),expected)
+                self.assertEqual('UBX Satellites' in actual,ubx)
+                self.assertNotIn('<script src=',actual)
+
+
+class MemoryLayoutTests(unittest.TestCase):
+    def good(self):
+        return dict(zip(verify_memory.REQUIRED,
+                        [0x2002d074,0x2002d074,0x2002d078,0x2002d078,0x20080000]))
+
+    def test_valid_ram_layout(self):
+        verify_memory.validate(self.good())
+
+    def test_observed_flash_stack_limit_is_rejected(self):
+        symbols=self.good()
+        symbols['__sheap']=symbols['_stack_end']=0x10114a60
+        with self.assertRaises(ValueError):
+            verify_memory.validate(symbols)
+
+    def test_bad_order_alignment_missing_symbols_and_out_of_ram_top_fail(self):
+        for changes in [{'__euninit':0x2002d080},{'_stack_end':0x2002d07c,'__sheap':0x2002d07c},
+                        {'_stack_start':0x20080008},{'__sheap':0x2002d080}]:
+            symbols=self.good();symbols.update(changes)
+            with self.subTest(changes=changes),self.assertRaises(ValueError):
+                verify_memory.validate(symbols)
+        symbols=self.good();del symbols['_stack_end']
+        with self.assertRaises(ValueError):verify_memory.validate(symbols)
+
+
+class PresentationConfigurationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.source = (build.ROOT / 'generated/timezone_data.c').read_text()
+
+    def render(self, **values):
+        return presentation_config.settings(values, self.source)
+
+    def test_defaults(self):
+        text = self.render()
+        for expected in ['Mode::Auto', 'movement_km: 15', 'confirmations: 3',
+                         'DISPLAY_LOCAL: bool = true', 'TM1637_BRIGHTNESS: u8 = 7']:
+            self.assertIn(expected, text)
+
+    def test_manual_embedded_zone_and_display_override(self):
+        text = self.render(PICO_TIMEZONE_MODE='MANUAL',
+                           PICO_TIMEZONE_MANUAL_NAME='America/Chicago',
+                           PICO_DISPLAY_TIME_MODE='UTC', PICO_TM1637_BRIGHTNESS='0')
+        self.assertIn('Mode::Manual(47)', text)
+        self.assertIn('DISPLAY_LOCAL: bool = false', text)
+        self.assertIn('TM1637_BRIGHTNESS: u8 = 0', text)
+
+    def test_utc_mode(self):
+        self.assertIn('Mode::Utc', self.render(PICO_TIMEZONE_MODE='UTC'))
+
+    def test_invalid_modes_and_zone_fail(self):
+        for key, value in [('PICO_TIMEZONE_MODE', 'manual'),
+                           ('PICO_DISPLAY_TIME_MODE', 'AUTO'),
+                           ('PICO_TIMEZONE_MANUAL_NAME', 'Not/AZone')]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.render(**{key: value})
+
+    def test_numeric_ranges_and_injection_fail(self):
+        for key, values in [('PICO_TM1637_BRIGHTNESS', ['8', '-1', '1; panic!()']),
+                            ('PICO_TIMEZONE_MOVE_THRESHOLD_KM', ['20001', '-1', '1.5']),
+                            ('PICO_TIMEZONE_CANDIDATE_COUNT', ['0', '256', ''])]:
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    self.render(**{key: value})
+
+    def test_numeric_extremes(self):
+        self.assertIn('movement_km: 0', self.render(PICO_TIMEZONE_MOVE_THRESHOLD_KM='0'))
+        self.assertIn('movement_km: 20000', self.render(PICO_TIMEZONE_MOVE_THRESHOLD_KM='20000'))
+        self.assertIn('confirmations: 255', self.render(PICO_TIMEZONE_CANDIDATE_COUNT='255'))
+
+    def test_only_configuration_affects_output(self):
+        self.assertEqual(self.render(), self.render(PICO_WIFI_PASSWORD='synthetic-secret'))
+        public = presentation_config.configuration({'PICO_WIFI_PASSWORD': 'synthetic-secret'})
+        self.assertNotIn('PICO_WIFI_PASSWORD', public)
+        self.assertNotIn('synthetic-secret', str(public))
+
+    def test_usb_debug_stays_disabled_unless_explicitly_configured(self):
+        self.assertIn('DEBUG_LOG: bool = false', self.render())
+        self.assertIn('DEBUG_LOG: bool = true', self.render(PICO_DEBUG_LOG='1'))
+        for value in ['2','true','-1','1; panic!()']:
+            with self.assertRaises(ValueError):self.render(PICO_DEBUG_LOG=value)
+
+    def test_broadcast_defaults_and_overrides(self):
+        text = self.render()
+        self.assertIn('HEALTH_BROADCAST_ENABLE: bool = false', text)
+        self.assertIn('HEALTH_BROADCAST_PORT: u16 = 4040', text)
+        self.assertIn('HEALTH_BROADCAST_CRC: bool = false', text)
+        text = self.render(PICO_HEALTH_BROADCAST_ENABLE='1',PICO_HEALTH_BROADCAST_PORT='65535',PICO_HEALTH_BROADCAST_CRC='1')
+        self.assertIn('HEALTH_BROADCAST_ENABLE: bool = true', text)
+        self.assertIn('HEALTH_BROADCAST_PORT: u16 = 65535', text)
+        self.assertIn('HEALTH_BROADCAST_CRC: bool = true', text)
+
+    def test_rssi_is_enabled_and_can_be_disabled_for_network_isolation(self):
+        self.assertIn('WIFI_RSSI_ENABLE: bool = true', self.render())
+        self.assertIn('WIFI_RSSI_ENABLE: bool = false', self.render(PICO_WIFI_RSSI_ENABLE='0'))
+        with self.assertRaises(ValueError):
+            self.render(PICO_WIFI_RSSI_ENABLE='2')
+
+    def test_bad_broadcast_settings_fail(self):
+        for key,value in [('PICO_HEALTH_BROADCAST_ENABLE','2'),('PICO_HEALTH_BROADCAST_CRC','-1'),
+                          ('PICO_HEALTH_BROADCAST_PORT','0'),('PICO_HEALTH_BROADCAST_PORT','65536')]:
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                self.render(**{key:value})
+
+class WifiConfigurationTests(unittest.TestCase):
+    def test_quoted_cmake_string_decodes_one_layer(self):
+        self.assertEqual(build.cmake_string('"test network"'), 'test network')
+        self.assertEqual(build.cmake_string(r'"path\\name \"quote\""'), 'path\\name "quote"')
+
+    def test_unquoted_value_is_preserved(self):
+        self.assertEqual(build.cmake_string('test network'), 'test network')
+        self.assertEqual(build.cmake_string(' test network '), ' test network ')
+
+    def test_invalid_quotes_fail_without_showing_credentials(self):
+        private = '"synthetic-secret-with-no-ending-quote'
+        with self.assertRaises(SystemExit) as error:
+            build.cmake_string(private)
+        self.assertNotIn(private, str(error.exception))
+
+    def test_environment_values_override_cache_without_quote_stripping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / 'build-l76k-webfix/CMakeCache.txt'
+            cache.parent.mkdir()
+            cache.write_text('WIFI_SSID:STRING="cache-network"\nWIFI_PASSWORD:STRING="cache-password"\n')
+            with patch.object(build, 'ROOT', root), patch.dict(os.environ, {}, clear=True):
+                imported = build.environment()
+                self.assertEqual(imported['PICO_WIFI_SSID'], 'cache-network')
+                self.assertEqual(imported['PICO_WIFI_PASSWORD'], 'cache-password')
+            overrides = {'PICO_WIFI_SSID': '"literal-quotes"', 'PICO_WIFI_PASSWORD': 'explicit-password'}
+            with patch.object(build, 'ROOT', root), patch.dict(os.environ, overrides, clear=True):
+                imported = build.environment()
+                self.assertEqual(imported['PICO_WIFI_SSID'], overrides['PICO_WIFI_SSID'])
+                self.assertEqual(imported['PICO_WIFI_PASSWORD'], overrides['PICO_WIFI_PASSWORD'])
+
+if __name__ == '__main__':
+    unittest.main()

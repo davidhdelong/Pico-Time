@@ -1,5 +1,9 @@
 # L76K GPS (Waveshare Pico) reader for Pico 2 W
 
+A separate [experimental Rust Pico 2 W firmware](rust_pico_time/README.md)
+is available for L76K and UBX testing. The C firmware remains the production
+implementation; review the Rust test limits before flashing.
+
 An initial **ESP32-P4 PoE Ethernet NTP server** port, with separate L76K and
 UBX receiver builds, is available in [esp32_p4_ntp](esp32_p4_ntp/README.md).
 It includes a local dashboard and hardware PPS capture; consult its wiring,
