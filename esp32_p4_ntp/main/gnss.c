@@ -1,4 +1,6 @@
 #include "gnss.h"
+#include "board.h"
+#include <stdio.h>
 #include "../../gps_validation.h"
 #include <string.h>
 #include <ctype.h>
@@ -71,6 +73,16 @@ bool p4_gnss_ubx(const ubx_frame_t *f, p4_gnss_t *o) {
     o->position_valid = o->fix && p.latitude_1e7 >= -900000000 && p.latitude_1e7 <= 900000000 &&
         p.longitude_1e7 >= -1800000000 && p.longitude_1e7 <= 1800000000;
     return true;
+}
+/* NMEA-PUBX-CONFIG can reopen UBX input/output on a NMEA-only UART.
+ * It retains the current baud and does not issue a save or reset command. */
+size_t p4_gnss_ubx_uart_config(char *out, size_t capacity) {
+    if (!out || !capacity) return 0;
+    char body[80];int n=snprintf(body,sizeof(body),"PUBX,41,1,0003,0003,%u,0",(unsigned)P4_UBX_BAUD);
+    if (n<0 || n>=(int)sizeof(body)) return 0;
+    unsigned ck=0;for (int i=0;i<n;++i) ck^=(unsigned char)body[i];
+    n=snprintf(out,capacity,"$%s*%02X\r\n",body,ck);
+    return n>0 && (size_t)n<capacity ? (size_t)n : 0;
 }
 size_t p4_gnss_ubx_config(uint8_t *out, size_t capacity) {
     /* UBX-CFG-VALSET, RAM layer only. F10 configuration keys are also listed

@@ -4,10 +4,12 @@ A separate [experimental Rust Pico 2 W firmware](rust_pico_time/README.md)
 is available for L76K and UBX testing. The C firmware remains the production
 implementation; review the Rust test limits before flashing.
 
-An initial **ESP32-P4 PoE Ethernet NTP server** port, with separate L76K and
+An **ESP32-P4 PoE Ethernet NTP server** port, with separate L76K and
 UBX receiver builds, is available in [esp32_p4_ntp](esp32_p4_ntp/README.md).
-It includes a local dashboard and hardware PPS capture; consult its wiring,
-silicon revision selection and feature limits before flashing.
+It includes a local dashboard, hardware PPS capture, optional DS3231 holdover,
+and authenticated Ethernet firmware uploads with rollback (0.3.0+, one USB
+migration required). Consult its wiring, silicon revision selection and
+feature limits before flashing.
 
 Reads NMEA sentences from the Waveshare L76K GPS module over UART and prints
 parsed GPS stats (fix, satellites, HDOP, altitude, lat/lon, speed, time/date)

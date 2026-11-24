@@ -3,7 +3,12 @@
  * These expansion pins avoid RMII, flash, console, USB and boot straps. */
 #define P4_GPS_RX 5
 #define P4_GPS_TX 4
-#define P4_GPS_PPS 6
+#define P4_GPS_PPS 14
+#define P4_UBX_BAUD 38400
+#define P4_RTC_SDA 7
+#define P4_RTC_SCL 8
+#define P4_RTC_SQW 9
+#define P4_RTC_32K 10
 #define P4_ETH_PHY_RESET 51
 #define P4_ETH_MDC 31
 #define P4_ETH_MDIO 52

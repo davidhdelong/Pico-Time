@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define TZDB_VERSION "2026e"
+#define TZDB_VERSION "2026f"
 #define TZ_BOUNDARY_VERSION "2026f"
 #define TZ_DATA_START_YEAR 2020
 #define TZ_DATA_END_YEAR 2050

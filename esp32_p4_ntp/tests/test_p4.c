@@ -70,6 +70,9 @@ int main(void) {
     frame.payload[11]=7;frame.payload[20]=3;frame.payload[21]=1;frame.payload[23]=12;
     assert(p4_gnss_ubx(&frame,&msg)&&msg.time_valid&&msg.epoch_s==1709164800);
     frame.payload[11]=0;assert(p4_gnss_ubx(&frame,&msg)&&!msg.time_valid);
+    char port_cfg[96];const char expected_port[]="$PUBX,41,1,0003,0003,38400,0*24\r\n";
+    assert(p4_gnss_ubx_uart_config(port_cfg,sizeof(port_cfg))==sizeof(expected_port)-1);
+    assert(!strcmp(port_cfg,expected_port));assert(!p4_gnss_ubx_uart_config(port_cfg,8));
     uint8_t cfg[160];size_t n=p4_gnss_ubx_config(cfg,sizeof(cfg));assert(n>0);
     assert(!p4_gnss_ubx_config(cfg,8));
     ubx_parser_t parser;ubx_parser_init(&parser);bool decoded=false;

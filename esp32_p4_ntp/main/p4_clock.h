@@ -2,7 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
-#include "../../rtc_holdover.h"
+#include "p4_rtc.h"
 #include "../../ntp_uncertainty.h"
 #define P4_INTERVALS 17u
 typedef struct {
@@ -14,6 +14,7 @@ typedef struct {
     gnss_recovery_t recovery;
     utc_continuity_t continuity;
     rtc_holdover_t holdover;
+    p4_rtc_t rtc;
 } p4_clock_t;
 typedef struct {
     selected_time_t time;

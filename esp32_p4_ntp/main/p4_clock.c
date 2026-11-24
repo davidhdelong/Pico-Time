@@ -1,6 +1,7 @@
 #include "p4_clock.h"
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
 
 static uint32_t median(const uint32_t *v, uint32_t n) {
     uint32_t a[P4_INTERVALS];
@@ -34,6 +35,7 @@ bool p4_clock_utc(p4_clock_t *c, int64_t epoch, uint64_t message_ns) {
         return false;
     if (c->epoch_known && epoch != c->epoch_s) {
         c->trusted_ns = 0;
+        p4_rtc_invalidate(&c->rtc);
         memset(&c->recovery, 0, sizeof(c->recovery));
     }
     c->epoch_s = epoch; c->epoch_known = true; c->message_ns = message_ns;
@@ -87,6 +89,20 @@ p4_sample_t p4_clock_sample(p4_clock_t *c, uint64_t now) {
     s.message_fresh = timing_edge_fresh(now, c->message_ns, 3000000000ULL);
     timing_observation_t o = {.now_ns = now, .pps_ns = s.message_fresh ? c->trusted_ns : 0,
         .pps_timeout_ns = 2500000000ULL, .pps_epoch_s = c->trusted_epoch_s, .pps_period_ns = c->period_ns};
+    p4_rtc_t *r = &c->rtc;
+    if (r->signal.last_ns && now>=r->signal.last_ns && !timing_edge_fresh(now,r->signal.last_ns,2500000000ULL)) {
+        r->signal.valid=false;r->signal.good_blocks=0;r->signal.base_ns=0;
+    }
+    if (r->edge_ns && !timing_edge_fresh(now,r->raw_edge_ns,2500000000ULL) && now>=r->raw_edge_ns)
+        p4_rtc_invalidate(r);
+    o.rtc_valid=p4_rtc_qualified(r,now);o.rtc_edge_ns=r->edge_ns;o.rtc_timeout_ns=2500000000ULL;
+    o.rtc_qualified_ns=r->reference_ns;o.rtc_epoch_s=r->epoch_s;o.rtc_phase_ns=r->phase.offset_ns;
+    o.rtc_period_ns=r->period_ns;o.rtc_jitter_ns=r->phase.jitter_ns+r->capture_bound_ns;
+    o.rtc_reference_error_ns=r->reference_error_ns;
+    o.rtc_fast_ppm=r->frequency.valid ? r->frequency.frequency_error_ppm : 0;
+    o.rtc_uncertainty_ppm=r->frequency.valid ? fmax(5.0,r->frequency.uncertainty_ppm) : 5.0;
+    o.coarse_valid=r->calendar_valid && timing_edge_fresh(now,r->calendar_ns,2500000000ULL);
+    o.coarse_rtc=true;o.coarse_epoch_s=r->calendar_s;
     s.time = timing_select(&o, &c->holdover, &c->continuity);
     s.locked = s.time.valid && s.time.quality == SNTP_QUALITY_PPS;
     if (s.locked) {
@@ -98,6 +114,11 @@ p4_sample_t p4_clock_sample(p4_clock_t *c, uint64_t now) {
         s.uncertainty = ntp_pps_uncertainty(now - c->trusted_ns, c->capture_bound_ns,
             c->count ? (uint64_t)sqrt(square / c->count) : 0,
             c->count ? mad(c, center) : 0, c->innovation_ns, c->samples, c->continuity.residual_ns);
+    } else if (s.time.quality==SNTP_QUALITY_RTC_SQW) {
+        s.uncertainty.age_ns=now>=r->reference_ns ? now-r->reference_ns : 0;
+        s.uncertainty.frequency_uncertainty_ppm=c->holdover.frequency_uncertainty_ppm;
+        s.uncertainty.total_ns=ntp_saturating_add(rtc_holdover_error_ns(&c->holdover,now),
+            (uint64_t)llabs(c->continuity.residual_ns));
     } else s.uncertainty.total_ns = UINT64_MAX;
     return s;
 }
@@ -113,8 +134,10 @@ bool p4_ntp_reply(p4_clock_t *c, const uint8_t *req, size_t len,
     p4_sample_t a = p4_clock_sample(c, rx), b = p4_clock_sample(c, tx);
     memset(out, 0, 48); memcpy(out + 24, req + 40, 8);
     stamp(out + 32, a.time); stamp(out + 40, b.time);
-    if (b.locked) ntp_write_u32(out + 16, (uint32_t)(c->trusted_epoch_s + 2208988800LL));
-    ntp_response_header(out, a.time.quality, b.time.quality, a.locked, b.locked, 0,
+    bool ap=a.time.valid && timing_stratum(a.time.quality)<16;
+    bool bp=b.time.valid && timing_stratum(b.time.quality)<16;
+    if (ap) ntp_write_u32(out + 16, (uint32_t)((a.locked ? c->trusted_epoch_s : c->rtc.reference_s) + 2208988800LL));
+    ntp_response_header(out, a.time.quality, b.time.quality, ap, bp, 0,
                         a.uncertainty.total_ns, b.uncertainty.total_ns);
     return true;
 }
