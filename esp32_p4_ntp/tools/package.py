@@ -11,6 +11,8 @@ manifest = json.loads((folder / "flasher_args.json").read_text())
 app = (folder / "pico_time_p4.bin").read_bytes()
 config = json.loads((folder / "config/sdkconfig.json").read_text())
 assert config.get("BOOTLOADER_APP_ROLLBACK_ENABLE"), "Rollback must be enabled"
+assert config.get("ETH_TRANSMIT_MUTEX"), "Raw and IP-stack Ethernet transmissions must be serialized"
+assert config.get("UART_ISR_IN_IRAM"), "UART RX must remain active during flash operations"
 assert config.get("ESPTOOLPY_FLASHSIZE") == "4MB"
 magic, schema, receiver, layout, reserved = struct.unpack_from("<16sIIII", app, 288)
 assert (magic, schema, layout, reserved) == (b"PICO_TIME_P4_OTA", 1, 1, 0)

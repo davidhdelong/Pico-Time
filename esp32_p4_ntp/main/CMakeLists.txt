@@ -1,5 +1,5 @@
 set(ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
-idf_component_register(SRCS "main.c" "p4_clock.c" "gnss.c" "p4_rtc.c" "p4_update.c" "p4_ota.c"
+idf_component_register(SRCS "main.c" "p4_clock.c" "p4_learning.c" "gnss.c" "p4_rtc.c" "p4_update.c" "p4_ota.c" "p4_net_time.c" "p4_interleave.c" "p4_hwntp.c"
     "${ROOT}/rtc_32k.c" "${ROOT}/ubx.c" "${ROOT}/rtc_holdover.c" "${ROOT}/ntp_uncertainty.c"
     "${ROOT}/timezone_lookup.c" "${ROOT}/generated/timezone_data.c"
     INCLUDE_DIRS "."

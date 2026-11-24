@@ -1,6 +1,6 @@
 # ESP32-P4 PoE Ethernet NTP server
 
-ESP-IDF port (application 0.3.0) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
+ESP-IDF port (application 0.6.0) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
 The internal RMII MAC uses the onboard IP101 PHY, GPIO31 MDC, GPIO52 MDIO,
@@ -19,7 +19,10 @@ monitor. No existing device needs an update to use the P4 server.
   reads, so software cannot overwrite the PPS capture latch. Its start mapping
   is bracketed; that bound contributes to uncertainty.
 - Validated UTC date/time from NMEA RMC or UBX NAV-PVT. A frame must associate
-  with the preceding PPS within 900 ms. Four good consecutive intervals qualify
+  with the preceding PPS within 900 ms during bootstrap. After eight distinct
+  PPS-associated messages, a median/MAD filter learns UART latency and tightens
+  the residual window to 25–50 ms. Rejected samples cannot widen the window;
+  a three-second UTC-message interruption or PPS fault/gap restarts learning. Four good consecutive intervals qualify
   the reference. Robust interval rejection and alpha-beta frequency tracking
   discipline the clock; the existing UTC continuity/slew logic is reused.
 - IPv4 Ethernet DHCP, UDP/123 NTP v3/v4 clients, stratum 1 / `GPS ` when locked,
@@ -59,11 +62,82 @@ provides coarse UTC, not immediate stratum-2 qualification after power-up.
 The RTC is optional: an absent device leaves normal GNSS/NTP operation intact.
 The P4 still has no TM1637 display driver; no display is required.
 
-NTP RX/TX timestamps are software timestamps around socket handling. This
-initial server does not use Ethernet PTP/IEEE1588 hardware packet timestamps
-and is not a PTP grandmaster. The 100 ns capture tick is resolution, not a UTC
-accuracy certification. The engineering uncertainty allowance is retained;
-real packet latency and client accuracy require measurements on the board.
+Since 0.4.0, NTP uses MAC RX/TX packet timestamps when the MAC-to-UTC mapping
+is qualified, with interleaved NTP and software fallback. It is not a PTP
+grandmaster. The 100 ns PPS capture tick is resolution, not a UTC accuracy
+certification. The engineering uncertainty allowance is retained; real packet
+latency and client accuracy require measurements on the board.
+
+## Dashboard and GNSS diagnostics (0.5.0+)
+
+The dashboard now groups served UTC, reception, local time, RTC/holdover,
+satellites, PPS/association, calibration, UTC uncertainty components, Ethernet
+packet timing, and system counters. Details expand on demand. It keeps one
+request in flight, pauses polling in hidden tabs, marks retained readings stale
+on failure and backs off to 30 seconds. Text is inserted with `textContent`.
+
+UBX NAV-SAT supplies visible/used constellation counts. TIM-TP reports week,
+TOW, signed quantization error in picoseconds, flags and reference metadata;
+these values are diagnostic and do not correct PPS or qualify UTC. NAV-PVT
+supplies PDOP, not HDOP. L76K GSA supplies DOP and complete, ordered GSV cycles
+supply visible satellite totals. Incomplete/stale cycles are excluded; mixed GN
+totals take precedence over overlapping individual talkers. NMEA talker counts
+are not per-satellite deduplication across signal bands; GP may include SBAS.
+The used count per constellation is available only from UBX NAV-SAT.
+
+Metadata has its own freshness checks (DOP/TIM-TP three seconds, satellite
+summaries ten seconds). Metadata never refreshes a fix or UTC. `/api/health`
+retains existing fields and adds association learning/rejections, satellite/DOP,
+TIM-TP, RTC phase/frequency history, and UTC uncertainty components. The health
+and serial status responses use separate bounded 8 KiB static buffers rather
+than increasing task-stack use. Independent GPIO low/high placement brackets
+are still unavailable on P4 and are labelled as such. Automatic aging trim,
+RTC SQW/32k pin remapping and the optional physical display remain separate work.
+
+See [the 0.5.0 implementation and verification handoff](../docs/esp32-p4-parity-update.md).
+
+## Bounded learning time discipline (0.6.0+)
+
+The original alpha-beta servo remains the baseline, with the Pico's gains
+(alpha 1/8, beta 1/64), median/MAD interval rejection, UTC continuity and shared
+GNSS recovery/RTC holdover policy. A separate **online supervised linear
+regression** learns slow PPS-frequency drift; it is not a neural network or a
+new UTC reference. Training uses accepted intervals only while GNSS UTC/PPS is
+qualified. It uses neither NMEA arrival latency nor network/client offsets as
+clock-frequency training targets.
+
+Every 16 accepted intervals form an averaged training block. A rolling window
+of up to 32 blocks fits frequency versus elapsed sample time. After at least
+eight blocks, each one-second forecast is scored against the next PPS interval
+**before** that interval enters training, alongside the actual alpha-beta
+one-step forecast. Sixty-four fresh validation samples and at least 10% lower
+mean squared prediction error are required before a learned contribution is
+allowed. This normally takes at least about 3¼ minutes of qualified observations;
+training restarts after source loss or a clock fault. It may remain on the
+baseline indefinitely when learning does not help.
+
+Only 25% of the learned prediction difference is applied, limited to ±2 ppm
+(2,000 ns per nominal second), and its ramp toward an active correction is limited to 25 ns per accepted
+interval. Returning to the baseline removes the model contribution immediately;
+the existing UTC continuity/slew logic still protects served time. An implausible model, excessive drift, poor validation, a large
+prediction miss or source loss removes the contribution. GPS still determines
+phase and epoch; the model cannot promote stratum, replace missing PPS, extend
+RTC holdover or lower uncertainty. Any difference from the baseline period is
+added to the conservative frequency/age uncertainty allowance. RTC SQW/32k
+calibration continues to use the baseline PPS servo to avoid feedback.
+
+The **Time Discipline** panel and `/api/health` expose the baseline period,
+median/MAD, gains, innovation/rate, served period, learning state, block and
+validation progress, forecast errors, learned correction and drift. Learning
+state is `TRAINING`, `VALIDATING`, `ACTIVE`, or `BASELINE`. Guard counts and
+training history belong to the current learning session and reset with it.
+
+All training data and coefficients stay in bounded RAM, without periodic flash
+writes or network training services. No temperature predictor is enabled: the
+DS3231 sensor is not treated as the P4 oscillator's temperature. Synthetic
+100 ns-quantized PPS tests demonstrate a benefit for the tested slow-drift/noise
+profiles; board accuracy and improvement require hardware measurement after
+flashing. See [the implementation/build handoff](../docs/esp32-p4-learning-discipline.md).
 
 ## Wiring
 
@@ -113,12 +187,12 @@ UTC only, repair invalid/OSF calendars or errors of at least five seconds, verif
 readback before clearing OSF, preserve alarm flags and do not alter aging trim.
 
 L76K startup sends its baud command at 9600, switches to 115200, and enables
-1 Hz GGA/GSA/RMC output using the Pico project's existing PCAS commands. A
+1 Hz GGA/GSA/GSV/RMC output using the Pico project's existing PCAS commands. A
 receiver already at 115200 can accept the subsequent configuration there.
 
 UBX startup expects **UART1 at 38400 baud**, matching the current Pico UBX
 appliance, and sends a RAM-only UBX-CFG-VALSET:
-NAV-PVT at 1 Hz, UART1 UBX output, and a positive 1 Hz / 100 ms TIMEPULSE on
+NAV-PVT, NAV-SAT and TIM-TP at 1 Hz, UART1 UBX output, and a positive 1 Hz / 100 ms TIMEPULSE on
 the UTC grid. It does not overwrite flash configuration or antenna/user delay
 calibration. Older receivers that lack VALSET need separate configuration.
 The UBX build requires the receiver's matching configuration ACK before
@@ -182,8 +256,10 @@ bash esp32_p4_ntp/tools/build.sh ubx rev3
 silicon versions, not PCB version labels. ESP-IDF 6 requires distinct binaries
 for the two families. Check the chip revision before choosing a flash image.
 The previously tested board is silicon **3.2**, which uses `rev3`.
-Version 0.3.0 is built and host-tested; USB boot/GPS/PPS/RTC checks pass on
-that rev3.2 board. Ethernet upload and actual rollback tests remain pending. [Espressif chip revision configuration](https://github.com/espressif/esp-idf/blob/v6.0.1/components/esp_hw_support/port/esp32p4/Kconfig.hw_support).
+Version 0.4.0 has passed host tests and authenticated OTA installation on
+that rev3.2 board, including live GPS/PPS/RTC, MAC RX/TX capture and chrony 4.8
+interleaved NTP. Load/independent accuracy and failed-boot rollback tests
+remain pending; see the 0.4.0 verification notes. [Espressif chip revision configuration](https://github.com/espressif/esp-idf/blob/v6.0.1/components/esp_hw_support/port/esp32p4/Kconfig.hw_support).
 
 Outputs live under `build-p4-<receiver>-<silicon>/`. Defaults use DIO, 40 MHz,
 a conservative 4 MB flash layout, no PSRAM, and no credential files. The
@@ -193,8 +269,82 @@ Each directory contains `pico_time_p4.bin` (application, USB offset **0x20000**)
 `pico_time_p4.factory.bin` (merged bootloader/partition/application image for
 offset 0x0). The factory image is generated from the exact IDF flash manifest.
 `pico_time_p4.release.json` records the receiver, supported silicon range,
-layout, image sizes and SHA-256 hashes. The build uses `sdkconfig.ota` to avoid
-retaining the old factory-only bootloader configuration from an existing build.
+layout, image sizes and SHA-256 hashes. The build uses `sdkconfig.hwntp` to enable the required Ethernet transmit
+mutex as well as OTA rollback when upgrading an existing build directory.
+Packaging rejects a build without transmit serialization, cache-safe UART RX or rollback.
+UART RX interrupts run from IRAM so flash operations such as OTA boot
+confirmation do not mask reception. The build script also updates these
+required settings in an existing build configuration.
+
+## Hardware packet timestamps and interleaved NTP (0.4.0+)
+
+P4 firmware 0.4.0 configures the Ethernet MAC's experimental IEEE1588 timestamp
+API for all receive frames and hardware transmit capture. **It does not serve
+PTP**, and requires no additional GPS/RTC wires. IPv4 unicast NTP requests use
+a bounded Ethernet-to-NTP queue, preserving the driver receive timestamp.
+DHCP, ARP, HTTP and other traffic retain the normal esp-netif/lwIP path.
+The standard UDP/123 listener remains as fallback for packets that are not
+intercepted, including IP options/fragments processed by the stack. IPv6 NTP
+service is not added by this feature. Raw and lwIP transmissions share IDF's
+Ethernet transmit mutex.
+
+The MAC clock is initialized once to a free-running epoch, not stepped to UTC.
+The NTP worker brackets eight MAC-clock reads with GPTimer reads every 250 ms
+and selects the narrowest bracket. Two recent observations form an affine
+MAC-to-GPTimer mapping. Excessively wide samples, resets, implausible ratios,
+stale mappings and excessive estimated error disable hardware use. Packet
+conversion then uses a current immutable snapshot of the GPS/RTC-disciplined
+UTC clock. Queued timestamps never rewind shared discipline/holdover state.
+The mapping error is estimated; it is not a hardware cross-capture guarantee.
+
+For ordinary NTP, the response contains the current request's receive time and
+an estimated current transmit time. For clients negotiating **RFC 9769
+interleaved NTP**, a response carries the previously captured actual transmit
+time. The server retains at most 64 timestamp pairs, separated by client IP,
+not port, with a one-hour lifetime. Cookies are consumed once. Clock-generation
+or time-quality changes invalidate saved pairs. Missing timestamps, cache
+expiry/eviction and insufficient clock quality fall back to basic NTP rather
+than inventing a hardware timestamp. NTPv3 clients receive basic v3 replies;
+NTPv4 clients negotiate interleaving implicitly.
+
+Chrony client example, after installing 0.4.0:
+
+```conf
+server 10.254.0.11 iburst xleave
+```
+
+If the client's own NIC supports hardware timestamps (`ethtool -T eth0`), it
+can additionally use `hwtimestamp eth0` with its actual interface name. That
+controls the **client's** packet timestamps; it does not enable the P4 feature.
+Check `chronyc -n ntpdata 10.254.0.11` for `Interleaved: Yes` after several
+exchanges. The P4 health endpoint supplies the server-side capture counters.
+
+| Health field | Meaning |
+|---|---|
+| `ntp_hw_supported` / `ntp_hw_enabled` | Capability / successful MAC setup |
+| `ntp_clock_map_valid` | A recent clock mapping passes the acceptance checks |
+| `ntp_clock_map_bound_ns` | Estimated additional error at the latest mapping anchor; individual packets can have larger age-dependent error |
+| `ntp_hw_rx` / `ntp_hw_tx` | Hardware timestamps captured and successfully mapped, including TX captures from basic replies |
+| `ntp_basic` / `ntp_interleaved` | Successfully sent response modes |
+| `ntp_timestamp_fallbacks` | Requests lacking usable hardware RX and/or TX timestamps |
+| `ntp_timestamp_faults` / `ntp_raw_queue_drops` | Missing TX capture / queue-pressure diagnostics |
+
+The displayed clock uncertainty still describes UTC discipline. NTP root
+dispersion additionally includes mapping error and the retained transmit
+stamp's uncertainty. MAC timestamps remove software packet-processing jitter;
+they do not remove GPS/clock-model error, uncalibrated PHY latency, switches,
+network asymmetry or client-side timestamp error. No nanosecond absolute
+accuracy or measured improvement is claimed before device/load tests.
+
+Host tests cover frame checksums and malformed inputs, affine mapping,
+immutable UTC conversion, cookie matching/replay/expiry/eviction/collisions,
+receiver/quality/failure cases, Ethernet callback buffer ownership and a real
+isolated `chronyd -x` client. Run the optional chrony interoperability test with
+`python3 esp32_p4_ntp/tests/test_chrony.py`; it uses loopback/private runtime
+files and does not set the host clock. Live MAC RX/TX capture and real-client interleaving have been verified on
+the UBX rev3.2 board after OTA installation. Independent accuracy and load
+benchmarks remain pending. See
+[the 0.4.0 build handoff](../docs/esp32-p4-hwntp-build.md).
 
 ## Ethernet firmware updates (0.3.0+)
 

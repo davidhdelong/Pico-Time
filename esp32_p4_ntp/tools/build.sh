@@ -8,7 +8,19 @@ case "$silicon" in rev1|rev3) ;; *) echo 'Silicon must be rev1 (0.x/1.x) or rev3
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 build_dir="$project_root/build-p4-$receiver-$silicon"
 mkdir -p "$build_dir"
+# Required on existing build trees as well: SDK defaults do not override a
+# cached disabled value. Flash erase/OTA confirmation must not mask UART RX.
+python3 - "$build_dir/sdkconfig.hwntp" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+if p.exists():
+    required = {"CONFIG_UART_ISR_IN_IRAM", "CONFIG_ETH_TRANSMIT_MUTEX"}
+    lines = [line for line in p.read_text().splitlines()
+             if not any(line.startswith(key + "=") or line == "# " + key + " is not set" for key in required)]
+    p.write_text("\n".join(lines + [key + "=y" for key in sorted(required)]) + "\n")
+PY
 idf.py -C "$project_root/esp32_p4_ntp" -B "$build_dir" \
-    -DIDF_TARGET=esp32p4 -DP4_GNSS_UBX="$protocol" -DSDKCONFIG="$build_dir/sdkconfig.ota" \
+    -DIDF_TARGET=esp32p4 -DP4_GNSS_UBX="$protocol" -DSDKCONFIG="$build_dir/sdkconfig.hwntp" \
     "-DSDKCONFIG_DEFAULTS=$project_root/esp32_p4_ntp/sdkconfig.defaults;$project_root/esp32_p4_ntp/sdkconfig.$silicon" build
 python "$project_root/esp32_p4_ntp/tools/package.py" "$build_dir"

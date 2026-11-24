@@ -43,7 +43,7 @@ int main(void) {
     s=p4_clock_sample(&c,98100000000ULL);assert(s.locked);
     p4_clock_pps(&c,100000000000ULL);assert(!p4_clock_sample(&c,100100000000ULL).locked);
     train(&c,101,108,base);assert(p4_clock_sample(&c,108200000000ULL).locked);
-    assert(p4_clock_utc(&c,base+108+86400,108300000000ULL));
+    assert(p4_clock_utc(&c,base+108+86400,108100000000ULL));
     assert(!p4_clock_sample(&c,108400000000ULL).locked);
     assert(!p4_clock_utc(&c,base,108950000000ULL)); /* ambiguous UART phase */
     assert(!p4_ntp_reply(&c,request,47,1,2,reply));

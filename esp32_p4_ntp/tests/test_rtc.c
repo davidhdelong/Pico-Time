@@ -90,7 +90,7 @@ static void holdover_and_faults(void) {
     }
     assert(!c.rtc.phase.qualified); /* Three outliers invalidate the learned map. */
     p4_clock_init(&c,1000);train(&c,1,120);
-    assert(p4_clock_utc(&c,BASE+120+86400,120800000000ULL));assert(!c.rtc.phase.qualified);
+    assert(p4_clock_utc(&c,BASE+120+86400,120101000000ULL));assert(!c.rtc.phase.qualified);
 }
 /* A +10 ppm RTC must not accumulate its raw drift into served holdover UTC. */
 static void learned_frequency_holdover(void) {

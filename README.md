@@ -7,8 +7,11 @@ implementation; review the Rust test limits before flashing.
 An **ESP32-P4 PoE Ethernet NTP server** port, with separate L76K and
 UBX receiver builds, is available in [esp32_p4_ntp](esp32_p4_ntp/README.md).
 It includes a local dashboard, hardware PPS capture, optional DS3231 holdover,
-and authenticated Ethernet firmware uploads with rollback (0.3.0+, one USB
-migration required). Consult its wiring, silicon revision selection and
+authenticated Ethernet firmware uploads with rollback (0.3.0+, one USB
+migration required), and MAC hardware/interleaved NTP support (0.4.0+,
+hardware accuracy tests pending), plus expanded receiver/dashboard diagnostics
+and adaptive GNSS/PPS association (0.5.0+). Version 0.6.0 adds a bounded,
+validation-gated online frequency learner over the existing UTC/PPS servo. Consult its wiring, silicon revision selection and
 feature limits before flashing.
 
 Reads NMEA sentences from the Waveshare L76K GPS module over UART and prints

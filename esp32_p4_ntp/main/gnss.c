@@ -90,6 +90,8 @@ size_t p4_gnss_ubx_config(uint8_t *out, size_t capacity) {
     static const struct {uint32_t key, value; unsigned size;} settings[] = {
         {0x10740001,1,1}, /* UART1 UBX output */
         {0x20910007,1,1}, /* NAV-PVT every navigation epoch */
+        {0x20910016,1,1}, /* NAV-SAT UART1 */
+        {0x2091017e,1,1}, /* TIM-TP UART1; metadata only */
         {0x30210001,1000,2}, {0x30210002,1,2}, /* 1 Hz navigation */
         {0x20050023,0,1}, {0x20050030,1,1}, /* period and length units */
         {0x40050002,1000000,4}, {0x40050003,1000000,4},
@@ -116,4 +118,106 @@ bool p4_gnss_config_ack(const ubx_frame_t *f, bool *accepted) {
         f->payload[0] != 6 || f->payload[1] != 0x8a) return false;
     *accepted = f->id == 1;
     return true;
+}
+
+bool p4_gnss_diagnostics_ubx(p4_gnss_diagnostics_t *d, const ubx_frame_t *f, uint64_t now) {
+    ubx_nav_sat_summary_t satellites;
+    ubx_tim_tp_t pulse;
+    ubx_nav_pvt_t p;
+    if (ubx_decode_nav_sat(f,&satellites)) {
+        d->satellites=satellites;d->satellite_ns=now;d->satellite_valid=true;++d->nav_sat_messages;
+        return true;
+    }
+    if (ubx_decode_tim_tp(f,&pulse)) {
+        d->pulse=pulse;d->pulse_ns=now;d->pulse_valid=true;++d->tim_tp_messages;
+        return true;
+    }
+    if (ubx_decode_nav_pvt(f,&p)) {
+        d->pdop=p.pdop_100/100.0;d->dop_ns=now;
+        d->dop_valid=(p.flags&1u) && p.fix_type>=2 && p.pdop_100>0;
+        d->hdop_valid=false; /* NAV-PVT supplies PDOP, not HDOP. */
+        return true;
+    }
+    return false;
+}
+static bool number(const char *s, double maximum, double *value) {
+    if (!s || !*s) return false;
+    char *end;double v=strtod(s,&end);
+    if (*end || !isfinite(v) || v<0 || v>maximum) return false;
+    *value=v;return true;
+}
+static bool integer(const char *s, unsigned maximum, unsigned *out) {
+    if (!s || !*s) return false;
+    unsigned v=0;
+    for (;*s;++s) {
+        if (*s<'0' || *s>'9' || v>maximum/10) return false;
+        v=v*10+(unsigned)(*s-'0');if(v>maximum)return false;
+    }
+    *out=v;return true;
+}
+bool p4_gnss_diagnostics_nmea(p4_gnss_diagnostics_t *d, const char *line, uint64_t now) {
+    char copy[192];size_t len=strlen(line);
+    if (len>=sizeof(copy) || len<9 || line[0]!='$') return false;
+    memcpy(copy,line,len+1);
+    char *star=strchr(copy,'*');
+    if (!star || strlen(star)!=3 || hex(star[1])<0 || hex(star[2])<0) return false;
+    unsigned sum=0;for(char *p=copy+1;p<star;++p)sum^=(unsigned char)*p;
+    if(sum!=(unsigned)(hex(star[1])*16+hex(star[2])))return false;
+    *star=0;char *f[32]={copy};unsigned n=1;
+    for(char *p=copy;*p && n<32;++p)if(*p==','){*p=0;f[n++]=p+1;}
+    if(strlen(f[0])!=6)return false;
+    if(!strcmp(f[0]+3,"GSA") && n>=18) {
+        double pdop,hdop,vdop;unsigned mode;
+        if(!integer(f[2],3,&mode) || mode<1)return false;
+        ++d->gsa_messages;d->dop_ns=now;
+        d->dop_valid=mode>=2 && number(f[15],999,&pdop) && pdop>0 &&
+            number(f[16],999,&hdop) && hdop>0 && number(f[17],999,&vdop) && vdop>0;
+        d->hdop_valid=d->dop_valid;
+        if(d->dop_valid){d->pdop=pdop;d->hdop=hdop;d->vdop=vdop;}
+        return true;
+    }
+    if(!strcmp(f[0]+3,"GSV") && n>=4) {
+        unsigned parts,part,total;
+        if(!integer(f[1],32,&parts) || !parts || !integer(f[2],32,&part) || !part || part>parts ||
+            !integer(f[3],255,&total) || parts!=(total ? (total+3)/4 : 1))return false;
+        const char *talkers[]={"GP","GL","GA","GB","GQ","GN","GI"};int index=-1;
+        for(unsigned i=0;i<7;++i)if(!strncmp(f[0]+1,talkers[i],2))index=(int)i;
+        if(!strncmp(f[0]+1,"BD",2))index=3;
+        if(index<0)return false;
+        p4_gsv_t *g=&d->gsv[index];
+        unsigned in_part=total>(part-1)*4 ? total-(part-1)*4 : 0;
+        if(in_part>4)in_part=4;
+        if(n<4+in_part*4)return false;
+        ++d->gsv_messages;
+        if(part==1){g->parts=parts;g->next=1;g->pending_total=total;g->started_ns=now;}
+        if(now<g->started_ns || now-g->started_ns>=3000000000ULL){g->next=0;return false;}
+        if(g->next!=part || g->parts!=parts || g->pending_total!=total){g->next=0;return false;}
+        ++g->next;
+        if(part==parts){g->total=total;g->updated_ns=now;g->complete=true;g->next=0;}
+        return true;
+    }
+    return false;
+}
+bool p4_gnss_gsv_summary(const p4_gnss_diagnostics_t *d, uint64_t now, ubx_nav_sat_summary_t *out) {
+    memset(out,0,sizeof(*out));bool valid=false;
+    /* Mixed GN and individual talker totals overlap. Prefer a fresh mixed
+     * total; never add it to the individual constellation totals. */
+    const p4_gsv_t *mixed=&d->gsv[5];
+    if(mixed->complete && now>=mixed->updated_ns && now-mixed->updated_ns<10000000000ULL) {
+        out->total=(uint8_t)mixed->total;return true;
+    }
+    for(unsigned i=0;i<7;++i) {
+        const p4_gsv_t *g=&d->gsv[i];
+        if(i==5 || !g->complete || now<g->updated_ns || now-g->updated_ns>=10000000000ULL)continue;
+        valid=true;unsigned total=out->total+g->total;out->total=total>255 ? 255 : (uint8_t)total;
+        switch(i){
+        case 0:out->gps_total=(uint8_t)g->total;break;
+        case 1:out->glonass_total=(uint8_t)g->total;break;
+        case 2:out->galileo_total=(uint8_t)g->total;break;
+        case 3:out->beidou_total=(uint8_t)g->total;break;
+        case 4:out->qzss_total=(uint8_t)g->total;break;
+        default:break;
+        }
+    }
+    return valid;
 }

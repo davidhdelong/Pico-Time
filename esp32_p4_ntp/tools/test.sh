@@ -7,9 +7,9 @@ trap 'rm -rf "$test_dir"' EXIT
 for mode in normal sanitized; do
     flags=()
     if [ "$mode" = sanitized ]; then flags=(-fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all); fi
-    for source in esp32_p4_ntp/tests/test_p4.c esp32_p4_ntp/tests/test_rtc.c esp32_p4_ntp/tests/test_update.c; do
+    for source in esp32_p4_ntp/tests/test_learning.c esp32_p4_ntp/tests/test_diagnostics.c esp32_p4_ntp/tests/test_p4.c esp32_p4_ntp/tests/test_rtc.c esp32_p4_ntp/tests/test_update.c esp32_p4_ntp/tests/test_net_time.c; do
         cc -DRTC_32K_HOST_TEST=1 -DRTC_32KHZ_GPIO=10 -std=c11 -Wall -Wextra -Werror -I. -Iesp32_p4_ntp/main "${flags[@]}" \
-        "$source" esp32_p4_ntp/main/p4_clock.c esp32_p4_ntp/main/gnss.c esp32_p4_ntp/main/p4_rtc.c esp32_p4_ntp/main/p4_update.c rtc_32k.c \
+        "$source" esp32_p4_ntp/main/p4_clock.c esp32_p4_ntp/main/p4_learning.c esp32_p4_ntp/main/gnss.c esp32_p4_ntp/main/p4_rtc.c esp32_p4_ntp/main/p4_update.c esp32_p4_ntp/main/p4_net_time.c esp32_p4_ntp/main/p4_interleave.c rtc_32k.c \
         ubx.c rtc_holdover.c ntp_uncertainty.c -lm -o "$test_dir/test"
         "$test_dir/test"
     done
@@ -20,3 +20,4 @@ python3 esp32_p4_ntp/tests/test_update_handler.py
 python3 esp32_p4_ntp/tests/test_update_startup.py
 python3 esp32_p4_ntp/tests/test_update_dashboard.py
 python3 esp32_p4_ntp/tests/test_upload_tool.py
+python3 esp32_p4_ntp/tests/test_hwntp_adapter.py

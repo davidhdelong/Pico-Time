@@ -13,3 +13,22 @@ bool p4_gnss_ubx(const ubx_frame_t *frame, p4_gnss_t *out);
 size_t p4_gnss_ubx_uart_config(char *out, size_t capacity);
 size_t p4_gnss_ubx_config(uint8_t *out, size_t capacity);
 bool p4_gnss_config_ack(const ubx_frame_t *frame, bool *accepted);
+
+/* Navigation diagnostics never qualify UTC or change navigation fix state. */
+typedef struct {
+    uint64_t updated_ns, started_ns;
+    unsigned total, parts, next, pending_total;
+    bool complete;
+} p4_gsv_t;
+typedef struct {
+    ubx_nav_sat_summary_t satellites;
+    ubx_tim_tp_t pulse;
+    uint64_t satellite_ns, pulse_ns, dop_ns;
+    uint32_t nav_sat_messages, tim_tp_messages, gsa_messages, gsv_messages;
+    double hdop, pdop, vdop;
+    bool dop_valid, hdop_valid, satellite_valid, pulse_valid;
+    p4_gsv_t gsv[7]; /* GP, GL, GA, GB/BD, GQ, GN, GI */
+} p4_gnss_diagnostics_t;
+bool p4_gnss_diagnostics_ubx(p4_gnss_diagnostics_t *d, const ubx_frame_t *frame, uint64_t now);
+bool p4_gnss_diagnostics_nmea(p4_gnss_diagnostics_t *d, const char *line, uint64_t now);
+bool p4_gnss_gsv_summary(const p4_gnss_diagnostics_t *d, uint64_t now, ubx_nav_sat_summary_t *out);
