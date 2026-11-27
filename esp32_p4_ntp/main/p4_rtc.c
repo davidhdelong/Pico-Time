@@ -1,6 +1,7 @@
 #include "p4_rtc.h"
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #define NS 1000000000ULL
 static unsigned days(unsigned y, unsigned m) {
     static const unsigned n[] = {31,28,31,30,31,30,31,31,30,31,30,31};
@@ -45,10 +46,11 @@ bool p4_rtc_read(const p4_rtc_bus_t *b, p4_rtc_registers_t *out) {
 }
 bool p4_rtc_configure(const p4_rtc_bus_t *b) {
     uint8_t v[2],check[2]; if (!b->read(b->ctx,14,v,2)) return false;
-    /* Enable oscillator/battery SQW, 1 Hz, no alarm IRQ; preserve CONV. */
-    v[0]=(uint8_t)((v[0]&0x20)|0x40);v[1]=rtc_status_output_bits(v[1],true);
+    /* Oscillator on, INTCN=1 with both alarms disabled: no SQW output.
+     * Enable the independent 32k output; preserve CONV and status flags. */
+    v[0]=(uint8_t)((v[0]&0x20)|0x04);v[1]=rtc_status_output_bits(v[1],true);
     return b->write(b->ctx,14,v,2) && b->read(b->ctx,14,check,2) &&
-        (check[0]&0xdf)==0x40 && (check[1]&8)!=0;
+        (check[0]&0xdf)==0x04 && (check[1]&8)!=0;
 }
 bool p4_rtc_set_calendar(const p4_rtc_bus_t *b, int64_t epoch) {
     uint8_t v[7];p4_rtc_registers_t check;
@@ -58,10 +60,13 @@ bool p4_rtc_set_calendar(const p4_rtc_bus_t *b, int64_t epoch) {
     uint8_t status=(check.status & 0x0c)|3;
     return b->write(b->ctx,15,&status,1) && b->read(b->ctx,15,&status,1) && !(status&0x80);
 }
+static void reset_alignment(p4_rtc_t *r) {
+    memset(&r->alignment,0,sizeof(r->alignment));r->epoch_valid=false;
+    r->reference_ns=r->reference_pps_ns=0;r->gps_report_ns=r->gps_pps_ns=0;
+}
 void p4_rtc_invalidate(p4_rtc_t *r) {
-    memset(&r->phase,0,sizeof(r->phase));memset(&r->frequency,0,sizeof(r->frequency));
-    r->polarity_known=false;r->edge_ns=r->reference_ns=r->reference_pps_ns=0;
-    r->bad_phase=0;r->period_ns=0;
+    reset_alignment(r);memset(&r->signal,0,sizeof(r->signal));
+    r->edge_ns=r->raw_edge_ns=0;r->period_ns=0;r->fraction_ns=0;
 }
 void p4_rtc_update(p4_rtc_t *r, const p4_rtc_registers_t *v, bool ok, uint64_t now) {
     r->present=ok;
@@ -69,40 +74,57 @@ void p4_rtc_update(p4_rtc_t *r, const p4_rtc_registers_t *v, bool ok, uint64_t n
     r->osf=(v->status&0x80)!=0;r->aging=v->aging;r->temperature=v->temperature;
     r->calendar_valid=v->calendar_valid && !r->osf && !(v->control&0x80);
     r->calendar_s=v->epoch_s;r->calendar_ns=now;
-    if (!r->calendar_valid || (v->control&0x9c)) p4_rtc_invalidate(r);
+    if (!r->calendar_valid || (v->control&0xdf)!=0x04 || !(v->status&8))p4_rtc_invalidate(r);
 }
 bool p4_rtc_qualified(const p4_rtc_t *r, uint64_t now) {
-    return r->present && r->calendar_valid && !r->osf && r->phase.qualified &&
+    return r->present && r->calendar_valid && !r->osf && r->epoch_valid &&
+        r->alignment.qualified && r->signal.valid && r->reference_ns &&
         timing_edge_fresh(now,r->edge_ns,2500000000ULL) &&
         timing_edge_fresh(now,r->calendar_ns,2500000000ULL) && r->period_ns;
 }
-void p4_rtc_edge(p4_rtc_t *r,uint64_t ns,bool high,bool locked,uint64_t pps,
-                 int64_t epoch,uint32_t period,uint32_t samples,uint64_t error) {
-    r->raw_edge_ns=ns;
-    if (!r->present || !r->calendar_valid || r->osf || (r->polarity_known && r->polarity!=high)) return;
-    bool reference=locked && samples>=60 && pps!=r->reference_pps_ns && ns>=pps && ns-pps<1500000000ULL;
-    if (!reference && !r->phase.qualified) return;
-    int64_t phase=0;
-    if (reference) {
-        int64_t raw=(int64_t)(ns-pps);if (raw>500000000LL) raw-=1000000000LL;
-        phase=(int64_t)((double)raw*1e9/period);
-        if (!r->polarity_known && llabs(phase)>RTC_PHASE_DISCOVERY_NS) return;
-        if (!rtc_phase_observe(&r->phase,phase)) {
-            if (++r->bad_phase>=3) p4_rtc_invalidate(r);
-            return;
+void p4_rtc_counter(p4_rtc_t *r,uint64_t ns,uint32_t sequence,uint64_t bound,
+                   bool locked,uint64_t pps,int64_t epoch,uint32_t period,
+                   uint32_t samples,uint64_t error) {
+    bool continuous=!r->signal.last_ns || (ns>r->signal.last_ns &&
+        sequence-r->signal.sequence==1 && ns-r->signal.last_ns>=995000000ULL &&
+        ns-r->signal.last_ns<=1005000000ULL);
+    if(continuous && r->signal.last_ns && r->signal.valid &&
+       fabs((double)(ns-r->signal.last_ns)-r->signal.pico_period_ns)>100000.0)continuous=false;
+    if(!continuous || !bound || bound>P4_RTC_CAPTURE_LIMIT_NS) {
+        ++r->capture_faults;p4_rtc_invalidate(r);return;
+    }
+    r->raw_edge_ns=ns;r->capture_bound_ns=bound;
+    bool reference=locked && samples>=60 && pps && pps!=r->gps_pps_ns && ns>=pps &&
+        ns-pps<1500000000ULL && period>=995000000 && period<=1005000000 &&
+        epoch>=946684800LL && epoch<4102444800LL;
+    if(reference && r->gps_report_ns && ns>r->gps_report_ns && ns-r->gps_report_ns>=2500000000ULL) {
+        /* Retain calibration through the outage, but require a fresh GPS
+         * calibration after recovery instead of reusing an old rate model. */
+        reset_alignment(r);r->signal.valid=false;r->signal.good_blocks=0;r->signal.base_ns=0;
+    }
+    rtc_32k_observe(&r->signal,ns,sequence,reference,period);
+    if(!r->signal.valid)reset_alignment(r);
+    if(r->epoch_valid)++r->epoch_s; /* Exactly one nominal RTC second per report. */
+    r->sequence=sequence;r->edge_ns=ns;
+    if(r->signal.pico_period_ns>0 && r->signal.pico_period_ns<=UINT32_MAX)
+        r->period_ns=(uint32_t)llround(r->signal.pico_period_ns);
+    if(!r->present || !r->calendar_valid || r->osf || !reference)return;
+    int64_t utc=epoch*(int64_t)NS+(int64_t)llround((double)(ns-pps)*1e9/period);
+    if(r->signal.valid) {
+        uint32_t reports=sequence-r->gps_sequence;
+        bool aligned=r->gps_report_ns && ns>r->gps_report_ns && ns-r->gps_report_ns<2500000000ULL &&
+            reports>=1 && reports<=2;
+        if(!aligned)reset_alignment(r);
+        else {
+            double elapsed=(double)reports*1e9/(1.0+r->signal.frequency_error_ppm/1e6);
+            int64_t residual=utc-r->gps_report_utc_ns-(int64_t)llround(elapsed);
+            if(llabs(residual)>1000000LL || !rtc_phase_observe(&r->alignment,residual))reset_alignment(r);
         }
-        r->bad_phase=0;r->polarity=high;r->polarity_known=true;
+        if(r->alignment.qualified) {
+            r->epoch_s=utc/(int64_t)NS;r->fraction_ns=utc%(int64_t)NS;r->epoch_valid=true;
+            r->reference_ns=ns;r->reference_s=epoch;r->reference_pps_ns=pps;
+            r->reference_error_ns=error>UINT64_MAX-bound ? UINT64_MAX : error+bound;
+        }
     }
-    if (r->edge_ns) {
-        uint64_t delta=ns-r->edge_ns;
-        if (ns<=r->edge_ns || delta<995000000ULL || delta>1005000000ULL) {p4_rtc_invalidate(r);return;}
-        r->period_ns=r->period_ns ? (uint32_t)((int64_t)r->period_ns+((int64_t)delta-r->period_ns)/64) : (uint32_t)delta;
-    }
-    if (reference) {
-        if (r->reference_ns && ns-r->reference_ns>2500000000ULL) memset(&r->frequency,0,sizeof(r->frequency));
-        rtc_frequency_observe(&r->frequency,ns,phase);
-        r->reference_pps_ns=pps;r->epoch_s=epoch+(phase<0);
-        if (r->phase.qualified) {r->reference_ns=ns;r->reference_s=epoch;r->reference_error_ns=error;}
-    } else ++r->epoch_s;
-    r->edge_ns=ns;
+    r->gps_report_ns=ns;r->gps_report_utc_ns=utc;r->gps_sequence=sequence;r->gps_pps_ns=pps;
 }

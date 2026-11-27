@@ -1,6 +1,7 @@
 #include "p4_net_time.h"
 #include "p4_interleave.h"
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,42 @@ static void test_map(void){
     assert(!p4_clock_map_observe(&m,1700000000,10700000000,10700100000)); /* Wide bracket ignored. */
     assert(!p4_clock_map_observe(&m,1,10800000000,10800001000)&&!m.valid); /* MAC reset. */
     assert(!p4_clock_map_observe(&m,500000001,12000000000,12000001000)&&!m.valid); /* Bad clock ratio. */
+}
+static void test_regression(void) {
+    p4_clock_map_t m={0};double old_square=0,new_square=0;unsigned measured=0;
+    uint64_t previous_mac=0,previous_system=0,system,bound;
+    const uint64_t base=100000000000000ULL;
+    for(unsigned i=0;i<800;++i) {
+        uint64_t mac=base+(uint64_t)i*250000000;
+        uint64_t truth=10*base+(uint64_t)i*250005000;
+        int jitter=(int)((i*73u)%401)-200;
+        uint64_t midpoint=(uint64_t)((int64_t)truth+jitter);
+        (void)p4_clock_map_observe(&m,mac,midpoint-500,midpoint+500);
+        if(i>40) {
+            uint64_t event=mac+100000000,now=truth+100010000;
+            assert(p4_clock_map_convert(&m,event,now,&system,&bound));
+            uint64_t expected=truth+100002000;
+            double enew=(double)((int64_t)system-(int64_t)expected);
+            double old=(double)((int64_t)midpoint-(int64_t)expected)+
+                1e8*(double)(midpoint-previous_system)/(double)(mac-previous_mac);
+            assert(fabs(enew)<=bound);new_square+=enew*enew;old_square+=old*old;++measured;
+        }
+        previous_mac=mac;previous_system=midpoint;
+    }
+    assert(new_square<old_square*0.5 && m.count==P4_MAP_SAMPLES);
+    printf("MAC clock synthetic jitter: two-point RMSE %.2f ns, fitted %.2f ns\n",
+        sqrt(old_square/measured),sqrt(new_square/measured));
+    /* A narrow but bad sample is rejected without moving the model; a real
+     * step forces reacquisition after three consecutive outliers. */
+    uint64_t mac=m.b.mac_ns+250000000,mid=m.b.system_ns+250005000;
+    assert(!p4_clock_map_observe(&m,mac,mid+20000,mid+21000));
+    assert(m.valid && m.rejected==1);
+    assert(!p4_clock_map_convert(&m,mac,mid+30000,&system,&bound));
+    for(unsigned i=1;i<=2;++i)
+        assert(!p4_clock_map_observe(&m,mac+i*250000000,mid+i*250005000+20000,mid+i*250005000+21000));
+    assert(!m.valid && m.count==1 && m.rejected==3);
+    assert(p4_clock_map_observe(&m,mac+750000000,mid+750015000+20000,mid+750015000+21000));
+    assert(!p4_clock_map_convert(&m,mac,mid+3000000000ULL,&system,&bound));
 }
 static void test_protocol(void){
     p4_interleave_t state={0};uint8_t req[48]={0x23},out[48];p4_interleave_ticket_t t;
@@ -101,4 +138,4 @@ static void test_protocol(void){
     assert(!p4_clock_stamp(&v,v.now_ns-300000000,&stamp));
     assert(!p4_clock_stamp(&v,v.now_ns+100000,&stamp));
 }
-int main(void){test_frames();test_map();test_protocol();puts("P4 hardware NTP: frame checksums/bounds/fuzz, affine mapping, UTC conversion, interleave cookies, replay/IP/version/failure/expiry/quality and era rollover passed");}
+int main(void){test_frames();test_map();test_regression();test_protocol();puts("P4 hardware NTP: frame checksums/bounds/fuzz, affine mapping, UTC conversion, interleave cookies, replay/IP/version/failure/expiry/quality and era rollover passed");}

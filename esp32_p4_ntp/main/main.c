@@ -26,11 +26,16 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "esp_app_desc.h"
 #include "esp_rom_serial_output.h"
 #include "lwip/inet.h"
 #include "board.h"
 #include "gnss.h"
 #include "p4_clock.h"
+#include "p4_history.h"
+#include "p4_capture.h"
 #include "p4_ota.h"
 #include "p4_hwntp.h"
 #include "p4_interleave.h"
@@ -56,14 +61,9 @@ static uint8_t uart_trace[2048];static uint32_t uart_trace_count;
 static uint32_t receiver_probe_requested,pps_probe_active;
 static uint32_t gnss_ubx_frames,gnss_nmea_frames;
 static uint32_t uart_rx_bytes, gnss_frames, gnss_utc_messages, config_attempts, config_acks, config_nacks, pps_edges;
-static const char *dashboard =
-    "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Pico Time · Ethernet</title><style>:root{color-scheme:dark;font:15px/1.5 system-ui;background:#0c141b;color:#e6eef4}*{box-sizing:border-box}body{max-width:1120px;margin:auto;padding:28px 20px}h1{font-size:25px}h2{font-size:14px;color:#9fd6d5}section{background:#121f29;border:1px solid #2c3d49;border-radius:12px;padding:18px;min-width:0}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}dl{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:0}dt,.note{color:#a3b3c0}dd{margin:0;text-align:right;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.clock{font-size:28px}details{margin-top:22px}summary{cursor:pointer;padding:12px 0}a{color:#8bd5ff}.note{font-size:12px}body.stale .grid{opacity:.55}@media(max-width:850px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:560px){.grid{grid-template-columns:1fr}}</style><h1>Pico Time · ESP32-P4 Ethernet</h1><p id=status role=status>Connecting</p><div class=grid><section><h2>Served UTC</h2><dl><dt>UTC snapshot</dt><dd id=utc>—</dd><dt>Clock state / source</dt><dd id=source>—</dd><dt>Clock uncertainty</dt><dd id=error>—</dd></dl></section><section><h2>GPS reception</h2><dl><dt>Fix / PPS</dt><dd id=gps>—</dd><dt>Position</dt><dd id=position>—</dd><dt>PDOP / HDOP</dt><dd id=dop>—</dd></dl></section><section><h2>Local time</h2><dl><dt>Local snapshot</dt><dd id=local>—</dd><dt>Zone / database</dt><dd id=tz>—</dd><dt>UTC offset / DST</dt><dd id=zoneoffset>—</dd></dl></section><section><h2>RTC / holdover</h2><dl><dt>Reference</dt><dd id=rtc>—</dd><dt>SQW / qualification</dt><dd id=sqw>—</dd><dt>Software-compensated offset</dt><dd id=phase>—</dd><dt>Holdover age / error</dt><dd id=holdover>—</dd></dl></section></div><details><summary>Timing, receiver and system diagnostics</summary><div class=grid><section><h2>Time Discipline</h2><dl><dt>Servo mode / state</dt><dd id=servostate>—</dd><dt>Baseline period / served period</dt><dd id=servoperiod>—</dd><dt>Frequency slope / innovation</dt><dd id=servorate>—</dd><dt>Median / MAD</dt><dd id=servomedian>—</dd><dt>Reject threshold</dt><dd id=servothreshold>—</dd><dt>Alpha / Beta</dt><dd id=servogains>—</dd><dt>Frequency learning</dt><dd id=learnmode>—</dd><dt>Training blocks / validation samples</dt><dd id=learnhistory>—</dd><dt>Forecast error ML / baseline</dt><dd id=learnerror>—</dd><dt>Learned period correction</dt><dd id=learncorrection>—</dd><dt>Learned period drift</dt><dd id=learndrift>—</dd><dt>Guard rejections</dt><dd id=learnguards>—</dd></dl><p class=note>The frequency learner trains on qualified PPS. It contributes only after validation; GPS defines UTC and the original servo remains the fallback.</p></section><section><h2>GNSS satellites</h2><dl><dt>Visible / used</dt><dd id=visible>—</dd><dt>GPS</dt><dd id=gpssats>—</dd><dt>Galileo</dt><dd id=galileo>—</dd><dt>BeiDou</dt><dd id=beidou>—</dd><dt>GLONASS</dt><dd id=glonass>—</dd><dt>QZSS</dt><dd id=qzss>—</dd><dt>SBAS</dt><dd id=sbas>—</dd></dl></section><section><h2>PPS capture / association</h2><dl><dt>Period error</dt><dd id=period>—</dd><dt>Timestamp tick / mapping bound</dt><dd id=capture>—</dd><dt>GNSS message age</dt><dd id=messageage>—</dd><dt>Learned message latency</dt><dd id=latency>—</dd><dt>Residual acceptance window</dt><dd id=window>—</dd><dt>Training / rejected associations</dt><dd id=association>—</dd><dt>Capture faults / rejected intervals</dt><dd id=captureerrors>—</dd><dt>Independent GPIO placement</dt><dd id=placement>—</dd></dl></section><section><h2>RTC calibration</h2><dl><dt>Calibration state</dt><dd id=calibration>—</dd><dt>Phase samples / rejected</dt><dd id=phasesamples>—</dd><dt>Phase jitter</dt><dd id=phasejitter>—</dd><dt>Frequency / uncertainty</dt><dd id=frequency>—</dd><dt>Frequency observation history</dt><dd id=history>—</dd><dt>Aging trim</dt><dd id=aging>—</dd><dt>Temperature</dt><dd id=temperature>—</dd><dt>Calendar writes / errors</dt><dd id=writes>—</dd><dt>32 kHz samples / frequency</dt><dd id=signal>—</dd></dl></section><section><h2>UTC uncertainty components</h2><dl><dt>Capture / handoff</dt><dd id=ucapture>—</dd><dt>Interval residual</dt><dd id=uphase>—</dd><dt>Frequency / age growth</dt><dd id=ugrowth>—</dd><dt>Engineering margin</dt><dd id=umargin>—</dd><dt>Output slew</dt><dd id=uslew>—</dd><dt>Clock total</dt><dd id=utotal>—</dd></dl></section><section><h2>NTP / Ethernet</h2><dl><dt>Ethernet</dt><dd id=eth>—</dd><dt>NTP timestamps</dt><dd id=stamps>—</dd><dt>MAC mapping bound</dt><dd id=mapping>—</dd><dt>Basic / interleaved</dt><dd id=interleave>—</dd><dt>Fallbacks / timestamp faults</dt><dd id=fallbacks>—</dd><dt>Malformed / limited / send errors</dt><dd id=ntperrors>—</dd><dt>Timing counters</dt><dd id=counters>—</dd></dl></section><section><h2>System / receiver</h2><dl><dt>Uptime / build</dt><dd id=uptime>—</dd><dt>Receiver configuration</dt><dd id=configuration>—</dd><dt>UBX / NMEA frames</dt><dd id=frames>—</dd><dt>NAV-SAT / TIM-TP messages</dt><dd id=ubxmessages>—</dd><dt>GSA / GSV messages</dt><dd id=nmeamessages>—</dd><dt>TIM-TP metadata</dt><dd id=pulse>—</dd><dt>UART errors / queue drops</dt><dd id=errors>—</dd><dt>UART FIFO / buffer / frame / parity errors</dt><dd id=uarterrors>—</dd><dt>HTTP requests / errors</dt><dd id=http>—</dd><dt>Timezone years / rules</dt><dd id=years>—</dd></dl></section></div></details><p class=note>UTC, RTC and NTP remain UTC; local time is presentation only. SQW offset is compensated in software. TIM-TP is diagnostic metadata, not a correction to captured PPS. Clock uncertainty excludes network transit; MAC mapping bounds are estimates, not certified UTC accuracy. NMEA constellation counts are talker totals (GP can include SBAS); mixed GN reports only a combined total. This server does not advertise a PTP service.</p><a href=/api/health>Health JSON</a> · <a href=/update>Firmware update</a><script>const put=(id,v)=>document.getElementById(id).textContent=v;const num=(v,d=1)=>Number.isFinite(v)?v.toFixed(d):'Unavailable';const us=v=>Number.isFinite(v)?num(v/1000)+' µs':'Unavailable';let failures=0;async function poll(){if(document.hidden){setTimeout(poll,2000);return}const ac=new AbortController(),t=setTimeout(()=>ac.abort(),4000);try{let r=await fetch('/api/health',{cache:'no-store',signal:ac.signal});if(!r.ok)throw Error(r.status);let d=await r.json();if(!d.clock_state||!Number.isFinite(d.sntp_stratum))throw Error('Invalid health snapshot');failures=0;document.body.className='';put('status',d.clock_state+' · '+d.gnss+' · firmware '+d.version);put('source',d.clock_state+' · '+d.sntp_refid+' · stratum '+d.sntp_stratum);put('utc',d.utc||'Unqualified');put('local',d.local_time||'Unavailable');put('error',d.clock_uncertainty_us===null?'Unqualified':num(d.clock_uncertainty_us)+' µs');put('gps',(d.fix?'Fix':'No fix')+' · '+d.sats+' satellites · PPS '+(d.pps?'present':'absent'));put('position',d.position_valid?num(d.latitude,5)+', '+num(d.longitude,5):'Unavailable');put('dop',d.dop_valid?num(d.pdop,2)+' / '+(d.hdop_valid?num(d.hdop,2):'Unavailable'):'Unavailable');put('rtc',!d.rtc_present?'Not connected':d.rtc_osf?'Oscillator stopped / waiting for GPS sync':(d.rtc_qualified?'Qualified':'Learning')+' · 32 kHz '+(d.rtc_32k_qualified?'qualified':d.rtc_32k_present?'learning':'absent'));put('sqw',!d.rtc_present?'Not connected':!d.rtc_sqw_present?'Absent':d.rtc_qualified?'Qualified':'Learning');put('phase',d.rtc_phase_qualified?us(d.rtc_phase_offset_ns):'Learning');put('holdover',d.clock_state==='HOLDOVER'?d.holdover_age_s+' s / '+num(d.holdover_error_ns/1e6)+' ms':'Not active');put('tz',d.timezone_name+' · rules '+d.timezone_data_version+' / boundaries '+d.timezone_boundary_version);put('zoneoffset',d.timezone_offset_seconds+' s · DST '+(d.timezone_is_dst?'yes':'no'));put('eth',d.ethernet_link?d.ip:'Link down');put('counters',d.ntp_requests+' NTP requests · '+d.pps_capture_faults+' capture faults · '+d.queue_drops+' queue drops');put('stamps',d.ntp_hw_enabled&&d.ntp_clock_map_valid?'MAC mapping ready · RX '+d.ntp_hw_rx+' / TX '+d.ntp_hw_tx+' · '+d.ntp_interleaved+' interleaved replies':'Software fallback');put('visible',d.satellite_details_valid?d.satellites_visible+' / '+(d.satellite_used_valid?d.satellites_used:d.sats):'Unavailable');for(const [id,key] of [['gpssats','gps'],['galileo','galileo'],['beidou','beidou'],['glonass','glonass'],['qzss','qzss'],['sbas','sbas']])put(id,d.satellite_constellations_valid && (d.gnss==='UBX'||key!=='sbas')?d[key+'_visible']+' / '+(d.satellite_used_valid?d[key+'_used']:'unavailable'):'Unavailable');put('period',num(d.pps_period_ns-1e9,0)+' ns');put('capture',d.capture_tick_ns+' ns / '+d.capture_map_bound_ns+' ns');put('messageage',d.gnss_message_age_ms>=0?d.gnss_message_age_ms+' ms':'Unavailable');put('latency',num(d.gnss_latency_us/1000)+' ms');put('window','±'+num(d.gnss_association_window_us/1000)+' ms'+(d.gnss_association_learned?' · learned residual':' · bootstrap limit'));put('association',d.gnss_association_samples+' samples / '+d.gnss_association_rejected+' rejected');put('captureerrors',d.pps_capture_faults+' / '+d.pps_rejected);put('placement','Unavailable on P4; ETM capture mapping bound shown above');put('calibration',!d.rtc_present?'Not connected':!d.rtc_sqw_present?'Waiting for SQW':d.rtc_qualified?'Qualified phase / software compensation':'Learning phase');put('phasesamples',d.rtc_phase_samples+' / '+d.rtc_phase_rejected);put('phasejitter',d.rtc_phase_samples?us(d.rtc_phase_jitter_ns):'Unavailable');put('frequency',d.rtc_frequency_valid?num(d.rtc_frequency_error_ppm,3)+' ± '+num(d.rtc_frequency_uncertainty_ppm,3)+' ppm':'Learning');put('history',d.rtc_observed_s+' s');put('aging',d.rtc_present?d.rtc_aging+' / fixed (automatic trim not enabled)':'Unavailable');put('temperature',d.rtc_present?num(d.rtc_temperature_c,2)+' °C':'Unavailable');put('writes',d.rtc_calendar_writes+' / '+d.rtc_write_errors);put('signal',d.rtc_32k_present?d.rtc_32k_samples+' / '+num(d.rtc_32k_hz,3)+' Hz':'Absent');for(const [id,key] of [['ucapture','capture'],['uphase','phase'],['ugrowth','growth'],['umargin','margin'],['uslew','slew'],['utotal','total']])put(id,d.clock_uncertainty_us===null?'Unqualified':key==='total'||d.clock_state==='LOCKED'?us(d['uncertainty_'+key+'_ns']):'Unavailable for this source');put('servostate',d.discipline_mode+' / '+(d.ab_servo_valid?'valid':'acquiring'));"
-    "put('servoperiod',num(d.ab_period_ns,0)+' / '+num(d.pps_period_ns,0)+' ns');put('servorate',num(d.ab_rate_ns_per_sec,0)+' ns/s / '+num(d.ab_innovation_ns,0)+' ns');"
-    "put('servomedian',num(d.ab_median_ns,0)+' / '+num(d.ab_mad_ns,0)+' ns');put('servothreshold',num(d.ab_outlier_threshold_ns,0)+' ns');put('servogains','1/'+(1<<d.ab_alpha_shift)+' / 1/'+(1<<d.ab_beta_shift));"
-    "put('learnmode',d.clock_state==='LOCKED'?d.learning_mode:'Waiting for qualified GPS/PPS');put('learnhistory',d.learning_blocks+' blocks / '+d.learning_validation_samples+' of 64');"
-    "put('learnerror',d.learning_validation_samples?num(d.learning_ml_rmse_ns)+' / '+num(d.learning_ab_rmse_ns)+' ns':'Awaiting predictions');"
-    "put('learncorrection',num(d.learning_correction_ns)+' ns/second');put('learndrift',d.learning_model_valid?num(d.learning_drift_ns_per_sec,3)+' ns/s':'Learning');put('learnguards',d.learning_guard_rejections);"
-    "put('mapping',d.ntp_clock_map_valid?d.ntp_clock_map_bound_ns+' ns':'Unqualified');put('interleave',d.ntp_basic+' / '+d.ntp_interleaved);put('fallbacks',d.ntp_timestamp_fallbacks+' / '+d.ntp_timestamp_faults);put('ntperrors',d.ntp_malformed+' / '+d.ntp_rate_limited+' / '+d.ntp_send_errors);put('uptime',d.uptime_s+' s · '+d.version);put('configuration',d.receiver_configured?'Accepted':'Waiting / rejected');put('frames',d.gnss_ubx_frames+' / '+d.gnss_nmea_frames);put('ubxmessages',d.ubx_nav_sat_messages+' / '+d.ubx_tim_tp_messages);put('nmeamessages',d.nmea_gsa_messages+' / '+d.nmea_gsv_messages);put('pulse',d.tim_tp_valid?'Week '+d.tim_tp_week+' · TOW '+d.tim_tp_tow_ms+' ms · qErr '+d.tim_tp_qerr_ps+' ps · flags '+d.tim_tp_flags:'Unavailable');put('uarterrors',d.uart_fifo_overflows+' / '+d.uart_buffer_overflows+' / '+d.uart_frame_errors+' / '+d.uart_parity_errors);put('errors',d.uart_errors+' / '+d.queue_drops+' · MAC queue '+d.ntp_raw_queue_drops);put('http',d.http_requests+' / '+d.http_errors);put('years',d.timezone_data_start_year+'–'+d.timezone_data_end_year+' · '+(d.timezone_rules_out_of_range?'outside rules':'rules available'));}catch(e){failures++;document.body.className='stale';put('status','Device unavailable · displayed values are historical')}finally{clearTimeout(t);setTimeout(poll,failures?Math.min(30000,2000*2**Math.min(failures,4)):2000)}}poll()</script></html>";
+/* Embedded as read-only flash data by ESP-IDF; no runtime assets/CDN. */
+extern const char dashboard_html_start[] asm("_binary_dashboard_html_start");
+static const char *const dashboard=dashboard_html_start;
 
 static uint64_t IRAM_ATTR now_ns(void) {
     uint64_t ticks = 0;
@@ -93,12 +93,17 @@ static void start_timers(void) {
     assert(edge_hz == P4_TIMER_HZ && read_hz == P4_TIMER_HZ);
     ESP_ERROR_CHECK(gptimer_enable(edge_timer)); ESP_ERROR_CHECK(gptimer_enable(read_timer));
     ESP_ERROR_CHECK(gptimer_start(edge_timer));
-    uint64_t before, after;
-    ESP_ERROR_CHECK(gptimer_get_raw_count(edge_timer, &before));
     ESP_ERROR_CHECK(gptimer_start(read_timer));
-    ESP_ERROR_CHECK(gptimer_get_raw_count(edge_timer, &after));
-    read_origin_ns = (before + (after - before) / 2u) * P4_TICK_NS;
-    origin_bound_ns = (after - before) * P4_TICK_NS + 2u * P4_TICK_NS;
+    p4_capture_alignment_t alignment={0};
+    for (unsigned i=0;i<64;++i) {
+        uint64_t before,read,after;
+        ESP_ERROR_CHECK(gptimer_get_raw_count(edge_timer,&before));
+        ESP_ERROR_CHECK(gptimer_get_raw_count(read_timer,&read));
+        ESP_ERROR_CHECK(gptimer_get_raw_count(edge_timer,&after));
+        (void)p4_capture_align(&alignment,before,read,after,P4_TICK_NS);
+    }
+    assert(alignment.samples && alignment.bound_ns);
+    read_origin_ns=alignment.origin_ns;origin_bound_ns=alignment.bound_ns;
     p4_clock_init(&clock_state, origin_bound_ns);
     pps_queue = xQueueCreate(16, sizeof(uint64_t)); assert(pps_queue);
     gpio_config_t io = {.pin_bit_mask = 1ULL << P4_GPS_PPS, .mode = GPIO_MODE_INPUT,
@@ -144,12 +149,12 @@ static void timing_task(void *arg) {
 /* The RTC task is the only I2C owner. No blocking bus operation holds state_mutex. */
 static i2c_master_dev_handle_t rtc_device;
 static i2c_master_bus_handle_t rtc_bus;
-static gptimer_handle_t sqw_timer;
-static uint64_t sqw_origin_ns;
-typedef struct { uint64_t ns; bool high; } sqw_event_t;
-typedef struct { uint64_t ns; uint32_t sequence; } signal_event_t;
-static QueueHandle_t sqw_queue, signal_queue;
-static uint32_t sqw_drops, signal_drops;
+typedef struct { uint64_t ns, bound_ns; uint32_t sequence; } signal_event_t;
+static QueueHandle_t signal_queue;
+static uint32_t signal_drops,signal_reports,signal_sequence;
+static uint32_t signal_read_errors,signal_bound_errors,signal_queue_errors;
+static uint32_t signal_lag_max,signal_compensated;
+static bool signal_half;
 static bool rtc_read_adapter(void *ctx,uint8_t reg,uint8_t *out,size_t n) {
     return i2c_master_transmit_receive(ctx,&reg,1,out,n,20)==ESP_OK;
 }
@@ -158,52 +163,64 @@ static bool rtc_write_adapter(void *ctx,uint8_t reg,const uint8_t *data,size_t n
     frame[0]=reg;memcpy(frame+1,data,n);
     return i2c_master_transmit(ctx,frame,n+1,20)==ESP_OK;
 }
-static void IRAM_ATTR on_sqw(void *arg) {
-    (void)arg;uint64_t ticks=0;BaseType_t wake=pdFALSE;
-    if (gptimer_get_captured_count(sqw_timer,&ticks)!=ESP_OK) {
-        __atomic_add_fetch(&sqw_drops,1,__ATOMIC_RELAXED);return;
-    }
-    sqw_event_t event={.ns=sqw_origin_ns+ticks*P4_TICK_NS,.high=gpio_get_level(P4_RTC_SQW)!=0};
-    if (xQueueSendFromISR(sqw_queue,&event,&wake)!=pdTRUE) __atomic_add_fetch(&sqw_drops,1,__ATOMIC_RELAXED);
-    if (wake) portYIELD_FROM_ISR();
-}
 static bool IRAM_ATTR on_signal(pcnt_unit_handle_t unit,const pcnt_watch_event_data_t *event,void *arg) {
-    (void)unit;(void)arg;static uint32_t halves;
-    if (event->watch_point_value!=16384) return false;
-    if (++halves&1) return false;
-    signal_event_t v={.ns=now_ns(),.sequence=halves/2};BaseType_t wake=pdFALSE;
-    if (xQueueSendFromISR(signal_queue,&v,&wake)!=pdTRUE) __atomic_add_fetch(&signal_drops,1,__ATOMIC_RELAXED);
+    (void)arg;
+    if(event->watch_point_value!=16384)return false;
+    signal_half=!signal_half;
+    /* The first half-period is not published and needs no timestamp. */
+    if(signal_half)return false;
+    ++signal_sequence;
+    /* High-limit events reset the non-accumulating counter to zero. Its
+     * current value bounds IRQ latency in 32k cycles. Count/read brackets and
+     * 31 us per cycle conservatively cover the permitted oscillator range. */
+    uint64_t before=now_ns();int count=0;
+    bool read=pcnt_unit_get_count(unit,&count)==ESP_OK;
+    uint64_t after=now_ns();
+    uint64_t edge=0,bound=0;
+    if(!read) {
+        __atomic_add_fetch(&signal_read_errors,1,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&signal_drops,1,__ATOMIC_RELAXED);return false;
+    }
+    if(count>=0 && (uint32_t)count>__atomic_load_n(&signal_lag_max,__ATOMIC_RELAXED))
+        __atomic_store_n(&signal_lag_max,(uint32_t)count,__ATOMIC_RELAXED);
+    if(!p4_rtc_capture_time(count,before,after,&edge,&bound)) {
+        __atomic_add_fetch(&signal_bound_errors,1,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&signal_drops,1,__ATOMIC_RELAXED);return false;
+    }
+    if(count>2)__atomic_add_fetch(&signal_compensated,1,__ATOMIC_RELAXED);
+    signal_event_t v={.ns=edge,.bound_ns=bound,.sequence=signal_sequence};BaseType_t wake=pdFALSE;
+    __atomic_add_fetch(&signal_reports,1,__ATOMIC_RELAXED);
+    if(xQueueSendFromISR(signal_queue,&v,&wake)!=pdTRUE) {
+        __atomic_add_fetch(&signal_queue_errors,1,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&signal_drops,1,__ATOMIC_RELAXED);
+    }
     return wake==pdTRUE;
 }
 static void rtc_capture_task(void *arg) {
-    (void)arg;uint32_t seen_sqw=0,seen_signal=0;
-    for (;;) {
-        sqw_event_t edge;
-        if (xQueueReceive(sqw_queue,&edge,pdMS_TO_TICKS(20))==pdTRUE) {
-            uint64_t now=now_ns();uint32_t drops=__atomic_load_n(&sqw_drops,__ATOMIC_RELAXED);
-            xSemaphoreTake(state_mutex,portMAX_DELAY);
-            if (drops!=seen_sqw || now<edge.ns || now-edge.ns>100000000ULL) {
-                p4_rtc_invalidate(&clock_state.rtc);++clock_state.rtc.capture_faults;
-                while (xQueueReceive(sqw_queue,&edge,0)==pdTRUE) {}
-            } else {
-                p4_sample_t sample=p4_clock_sample(&clock_state,now);
-                p4_rtc_edge(&clock_state.rtc,edge.ns,edge.high,sample.locked,clock_state.trusted_ns,
-                    clock_state.trusted_epoch_s,clock_state.servo_period_ns,clock_state.samples,
-                    sample.uncertainty.total_ns);
-            }
-            seen_sqw=drops;xSemaphoreGive(state_mutex);
-        }
+    (void)arg;uint32_t seen_signal=0;
+    for(;;) {
         signal_event_t signal;
-        while (xQueueReceive(signal_queue,&signal,0)==pdTRUE) {
-            uint32_t drops=__atomic_load_n(&signal_drops,__ATOMIC_RELAXED);
+        bool ready=xQueueReceive(signal_queue,&signal,pdMS_TO_TICKS(20))==pdTRUE;
+        uint32_t drops=__atomic_load_n(&signal_drops,__ATOMIC_RELAXED);
+        if(drops!=seen_signal) {
             xSemaphoreTake(state_mutex,portMAX_DELAY);
-            if (seen_signal!=drops) clock_state.rtc.signal=(rtc_32k_t){0};
-            p4_sample_t sample=p4_clock_sample(&clock_state,signal.ns);
-            /* Keep independent RTC calibration on the original PPS servo;
-             * the optional learned interpolation must not train the RTC. */
-            rtc_32k_observe(&clock_state.rtc.signal,signal.ns,signal.sequence,sample.locked,clock_state.servo_period_ns);
-            seen_signal=drops;xSemaphoreGive(state_mutex);
+            p4_rtc_invalidate(&clock_state.rtc);++clock_state.rtc.capture_faults;
+            xSemaphoreGive(state_mutex);seen_signal=drops;
+            while(xQueueReceive(signal_queue,&signal,0)==pdTRUE){}
+            continue;
         }
+        if(!ready)continue;
+        xSemaphoreTake(state_mutex,portMAX_DELAY);
+        uint64_t now=now_ns();
+        if(now<signal.ns || now-signal.ns>100000000ULL) {
+            p4_rtc_invalidate(&clock_state.rtc);++clock_state.rtc.capture_faults;
+        } else {
+            p4_sample_t sample=p4_clock_sample(&clock_state,now);
+            p4_rtc_counter(&clock_state.rtc,signal.ns,signal.sequence,signal.bound_ns,sample.locked,
+                clock_state.trusted_ns,clock_state.trusted_epoch_s,clock_state.servo_period_ns,
+                clock_state.samples,sample.uncertainty.total_ns);
+        }
+        xSemaphoreGive(state_mutex);
     }
 }
 static void rtc_bus_task(void *arg) {
@@ -212,7 +229,7 @@ static void rtc_bus_task(void *arg) {
     for (;;) {
         p4_rtc_registers_t v={0};bool changed=false;
         bool ok=(configured || i2c_master_probe(rtc_bus,0x68,20)==ESP_OK) && p4_rtc_read(&bus,&v);
-        if (ok && (!configured || (v.control&0xdf)!=0x40 || !(v.status&8))) {
+        if (ok && (!configured || (v.control&0xdf)!=0x04 || !(v.status&8))) {
             changed=true;configured=p4_rtc_configure(&bus);ok=configured && p4_rtc_read(&bus,&v);
         }
         if (!ok) configured=false;
@@ -220,7 +237,7 @@ static void rtc_bus_task(void *arg) {
         xSemaphoreTake(state_mutex,portMAX_DELAY);
         if (changed) p4_rtc_invalidate(&clock_state.rtc);
         p4_rtc_update(&clock_state.rtc,&v,ok,now);
-        p4_sample_t sample=p4_clock_sample(&clock_state,now);
+        p4_sample_t sample=p4_clock_sample(&clock_state,now_ns());
         if (ok && sample.locked && (!clock_state.rtc.calendar_valid || llabs(v.epoch_s-sample.time.unix_sec)>=5)) {
             epoch=sample.time.unix_sec;set=true;
             p4_rtc_invalidate(&clock_state.rtc);clock_state.rtc.calendar_valid=false;
@@ -243,23 +260,14 @@ static void start_rtc(void) {
     ESP_ERROR_CHECK(i2c_new_master_bus(&cfg,&rtc_bus));
     i2c_device_config_t device={.dev_addr_length=I2C_ADDR_BIT_LEN_7,.device_address=0x68,.scl_speed_hz=100000};
     ESP_ERROR_CHECK(i2c_master_bus_add_device(rtc_bus,&device,&rtc_device));
-    sqw_queue=xQueueCreate(16,sizeof(sqw_event_t));signal_queue=xQueueCreate(8,sizeof(signal_event_t));assert(sqw_queue&&signal_queue);
-    gptimer_config_t timer={.clk_src=GPTIMER_CLK_SRC_DEFAULT,.direction=GPTIMER_COUNT_UP,.resolution_hz=P4_TIMER_HZ};
-    ESP_ERROR_CHECK(gptimer_new_timer(&timer,&sqw_timer));ESP_ERROR_CHECK(gptimer_enable(sqw_timer));
-    uint64_t before=now_ns();ESP_ERROR_CHECK(gptimer_start(sqw_timer));uint64_t after=now_ns();
-    sqw_origin_ns=before+(after-before)/2;
-    clock_state.rtc.capture_bound_ns=after-before+2*P4_TICK_NS;
-    gpio_config_t pin={.pin_bit_mask=1ULL<<P4_RTC_SQW,.mode=GPIO_MODE_INPUT,.pull_up_en=GPIO_PULLUP_ENABLE,.intr_type=GPIO_INTR_ANYEDGE};
+    signal_queue=xQueueCreate(8,sizeof(signal_event_t));assert(signal_queue);
+    gpio_config_t pin={.pin_bit_mask=1ULL<<P4_RTC_32K,.mode=GPIO_MODE_INPUT,
+        .pull_up_en=GPIO_PULLUP_ENABLE,.pull_down_en=GPIO_PULLDOWN_DISABLE,.intr_type=GPIO_INTR_DISABLE};
     ESP_ERROR_CHECK(gpio_config(&pin));
-    gpio_etm_event_config_t ge={.edge=GPIO_ETM_EVENT_EDGE_ANY};esp_etm_event_handle_t event;
-    ESP_ERROR_CHECK(gpio_new_etm_event(&ge,&event));ESP_ERROR_CHECK(gpio_etm_event_bind_gpio(event,P4_RTC_SQW));
-    gptimer_etm_task_config_t tc={.task_type=GPTIMER_ETM_TASK_CAPTURE};esp_etm_task_handle_t task;
-    ESP_ERROR_CHECK(gptimer_new_etm_task(sqw_timer,&tc,&task));
-    esp_etm_channel_config_t cc={0};esp_etm_channel_handle_t channel;
-    ESP_ERROR_CHECK(esp_etm_new_channel(&cc,&channel));ESP_ERROR_CHECK(esp_etm_channel_connect(channel,event,task));ESP_ERROR_CHECK(esp_etm_channel_enable(channel));
-    ESP_ERROR_CHECK(gpio_isr_handler_add(P4_RTC_SQW,on_sqw,NULL));
-    pcnt_unit_config_t pc={.low_limit=-1,.high_limit=16384};pcnt_unit_handle_t counter;
+    pcnt_unit_config_t pc={.low_limit=-1,.high_limit=16384,.intr_priority=3};pcnt_unit_handle_t counter;
     ESP_ERROR_CHECK(pcnt_new_unit(&pc,&counter));
+    pcnt_glitch_filter_config_t filter={.max_glitch_ns=1000};
+    ESP_ERROR_CHECK(pcnt_unit_set_glitch_filter(counter,&filter));
     pcnt_chan_config_t ch={.edge_gpio_num=P4_RTC_32K,.level_gpio_num=-1};pcnt_channel_handle_t input;
     ESP_ERROR_CHECK(pcnt_new_channel(counter,&ch,&input));
     ESP_ERROR_CHECK(gpio_pullup_en(P4_RTC_32K));
@@ -408,6 +416,9 @@ static void gnss_task(void *arg) {
                 }
                 xSemaphoreTake(state_mutex,portMAX_DELAY);
                 (void)p4_gnss_diagnostics_ubx(&gnss_diagnostics,&frame,frame.first_byte_ns);
+                ubx_tim_tp_t pulse;
+                if(receiver_configured && ubx_decode_tim_tp(&frame,&pulse))
+                    (void)p4_clock_tim_tp(&clock_state,&pulse,frame.first_byte_ns);
                 xSemaphoreGive(state_mutex);
                 p4_gnss_t msg; if (p4_gnss_ubx(&frame, &msg)) accept_gnss(msg, frame.first_byte_ns);
             }
@@ -531,25 +542,40 @@ static void format_time(int64_t epoch, char *out, size_t n) {
 }
 static int build_health_body_unlocked(char *body,size_t capacity) {
     p4_net_stats_t net=p4_hwntp_stats();
-    uint64_t now = now_ns(); p4_sample_t sample; p4_gnss_t gps;
+    uint64_t now; p4_sample_t sample; p4_gnss_t gps;
     uint64_t faults, rejects, position_age, message_age, association_rejected;bool nav_fresh; uint32_t period, samples; bool link, ready, configured;
     uint32_t association_latency,association_window,association_samples;
     p4_gnss_diagnostics_t diagnostics;ubx_nav_sat_summary_t satellites;
     p4_learning_status_t learning;
+    p4_stability_status_t stability;p4_adaptive_status_t adaptive;p4_phase_t phase;
+    bool learning_eligible,learning_applied;
+    uint64_t raw_edge,sequence;uint32_t last_interval,pulse_applied,pulse_rejected,pulse_unavailable;
+    int32_t pulse_correction;bool pulse_active;
     uint32_t ab_period,ab_median,ab_mad;int64_t ab_rate,ab_innovation;bool ab_valid;
     struct {
         bool present,osf,calendar,sqw,qualified,signal_present,signal_qualified;
         int aging;double temperature,hz;uint32_t errors,writes,write_errors,phase_samples,capture_faults;
-        uint64_t holdover_error,holdover_age,phase_jitter,frequency_duration;
+        uint64_t holdover_error,holdover_age,phase_jitter,frequency_duration,capture_bound;
         int64_t phase_offset;double frequency_ppm,frequency_uncertainty;
         bool frequency_valid,phase_qualified;uint32_t phase_rejected,signal_samples;
     } rtc;
     char ip[16];
     xSemaphoreTake(state_mutex, portMAX_DELAY);
+    now=now_ns(); /* A PPS published while waiting for the lock cannot be in the future. */
     sample = p4_clock_sample(&clock_state, now); gps = gnss_state;
     faults = clock_state.capture_faults; rejects = clock_state.rejected;
     period = clock_state.period_ns; samples = clock_state.samples;
     learning=p4_learning_status(&clock_state.learning);
+    stability=p4_stability_status(&clock_state.stability);
+    adaptive=p4_adaptive_status(&clock_state.adaptive,&stability);
+    phase=clock_state.phase;
+    learning_eligible=learning.active;
+    learning_applied=sample.locked && learning.active && adaptive.source==P4_ADAPT_LEARNING;
+    learning.active=learning_applied;
+    raw_edge=clock_state.raw_edge_ns;sequence=clock_state.pps_sequence;last_interval=clock_state.last_interval_ns;
+    pulse_applied=clock_state.pulse.applied;pulse_rejected=clock_state.pulse.rejected;
+    pulse_unavailable=clock_state.pulse.unavailable;
+    pulse_correction=clock_state.pulse.applied_ns;pulse_active=clock_state.pulse.active && sample.locked;
     ab_period=clock_state.servo_period_ns;ab_rate=clock_state.period_rate;
     ab_innovation=clock_state.innovation_ns;ab_valid=clock_state.servo_valid;
     p4_servo_statistics_t servo_statistics=p4_clock_servo_statistics(&clock_state);
@@ -564,20 +590,21 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     configured = receiver_configured;
     const p4_rtc_t *r=&clock_state.rtc;
     rtc.present=r->present;rtc.osf=r->osf;rtc.calendar=r->calendar_valid;
-    rtc.sqw=timing_edge_fresh(now,r->raw_edge_ns,2500000000ULL);rtc.qualified=p4_rtc_qualified(r,now);
+    rtc.sqw=false;rtc.qualified=p4_rtc_qualified(r,now) &&
+        (!clock_state.holdover.active || sample.time.quality==SNTP_QUALITY_RTC_SQW);
     rtc.signal_present=timing_edge_fresh(now,r->signal.last_ns,2500000000ULL);
     rtc.signal_qualified=rtc.signal_present && r->signal.valid;
     rtc.aging=r->aging;rtc.temperature=r->temperature;
     rtc.hz=rtc.signal_present && r->signal.samples ? 32768.0*(1.0+r->signal.frequency_error_ppm/1e6) : 0;
     rtc.errors=r->i2c_errors;rtc.writes=r->writes;rtc.write_errors=r->write_errors;
-    rtc.phase_samples=r->phase.sample_count;rtc.capture_faults=r->capture_faults;
+    rtc.phase_samples=r->alignment.sample_count;rtc.capture_faults=r->capture_faults;
     rtc.holdover_age=clock_state.holdover.active && now>=r->reference_ns ? (now-r->reference_ns)/1000000000ULL : 0;
     rtc.holdover_error=clock_state.holdover.active ? rtc_holdover_error_ns(&clock_state.holdover,now) : 0;
-    rtc.frequency_ppm=r->frequency.valid ? r->frequency.frequency_error_ppm : 0;
-    rtc.phase_offset=r->phase.offset_ns;rtc.phase_jitter=r->phase.jitter_ns;
-    rtc.phase_rejected=r->phase.reject_count;rtc.phase_qualified=r->phase.qualified;
-    rtc.frequency_valid=r->frequency.valid;rtc.frequency_uncertainty=r->frequency.uncertainty_ppm;
-    rtc.frequency_duration=r->frequency.duration_ns/1000000000ULL;rtc.signal_samples=r->signal.samples;
+    rtc.frequency_ppm=r->signal.valid ? r->signal.frequency_error_ppm : 0;
+    rtc.phase_offset=r->fraction_ns;rtc.phase_jitter=r->alignment.jitter_ns;rtc.capture_bound=r->capture_bound_ns;
+    rtc.phase_rejected=r->alignment.reject_count;rtc.phase_qualified=r->epoch_valid;
+    rtc.frequency_valid=r->signal.valid;rtc.frequency_uncertainty=r->signal.uncertainty_ppm;
+    rtc.frequency_duration=(uint64_t)r->signal.samples*64;rtc.signal_samples=r->signal.samples;
     xSemaphoreGive(state_mutex);
     bool satellite_valid=diagnostics.satellite_valid && timing_edge_fresh(now,diagnostics.satellite_ns,10000000000ULL);
     bool satellite_used_valid=satellite_valid;
@@ -587,6 +614,9 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         !timing_edge_fresh(now,diagnostics.gsv[5].updated_ns,10000000000ULL));
     bool dop_valid=diagnostics.dop_valid && timing_edge_fresh(now,diagnostics.dop_ns,3000000000ULL);
     bool pulse_valid=diagnostics.pulse_valid && timing_edge_fresh(now,diagnostics.pulse_ns,3000000000ULL);
+    const char *pulse_state=!P4_GNSS_UBX?"NOT_APPLICABLE":pulse_active?"APPLIED":
+        !pulse_valid?"NO_DATA":(diagnostics.pulse.flags&16)?"RECEIVER_INVALID":
+        (diagnostics.pulse.flags&32)?"PULSE_UNLOCKED":(diagnostics.pulse.flags&3)!=3?"NON_UTC":"WAITING_FOR_MATCH";
     /* All geographic/rule lookup is presentation-only and outside the timing
      * mutex. The const tables stay in flash; no update client exists. */
     /* Status formatting owns this presentation-only last location. A UART outage must
@@ -608,7 +638,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     if (sample.time.valid && timing_stratum(sample.time.quality)<16) snprintf(uncertainty, sizeof(uncertainty), "%.3f", sample.uncertainty.total_ns / 1000.0);
     else strcpy(uncertainty, "null");
     int n=snprintf(body, capacity,
-        "{\"version\":\"0.6.0\",\"device\":\"ESP32-P4 Ethernet NTP server\",\"gnss\":\"%s\",\"receiver_configured\":%s,"
+        "{\"version\":\"%s\",\"device\":\"ESP32-P4 Ethernet NTP server\",\"gnss\":\"%s\",\"receiver_configured\":%s,"
         "\"unix\":%s,\"utc\":%s%s%s,\"local_time\":%s%s%s,\"clock_state\":\"%s\",\"synced\":%s,"
         "\"sntp_stratum\":%u,\"sntp_refid\":\"%s\",\"clock_uncertainty_us\":%s,"
         "\"pps\":%s,\"fix\":%s,\"sats\":%u,\"pps_period_ns\":%u,\"pps_samples\":%u,"
@@ -630,7 +660,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         "\"ntp_hw_supported\":%s,\"ntp_hw_enabled\":%s,\"ntp_clock_map_valid\":%s,\"ntp_clock_map_bound_ns\":%llu,"
         "\"ntp_hw_rx\":%u,\"ntp_hw_tx\":%u,\"ntp_basic\":%u,\"ntp_interleaved\":%u,"
         "\"ntp_timestamp_fallbacks\":%u,\"ntp_timestamp_faults\":%u,\"ntp_raw_queue_drops\":%u,",
-        P4_GNSS_UBX ? "UBX" : "L76K", configured ? "true" : "false", unix_s,
+        esp_app_get_description()->version,P4_GNSS_UBX ? "UBX" : "L76K", configured ? "true" : "false", unix_s,
         sample.time.valid ? "\"" : "", sample.time.valid ? utc : "null", sample.time.valid ? "\"" : "",
         rules ? "\"" : "", rules ? local : "null", rules ? "\"" : "",
         sample.locked ? "LOCKED" : sample.time.quality==SNTP_QUALITY_RTC_SQW ? "HOLDOVER" : sample.pps_present ? "ACQUIRING" : "UNSYNCED",
@@ -663,6 +693,57 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         net.supported?"true":"false",net.enabled?"true":"false",net.map_valid?"true":"false",(unsigned long long)net.map_bound_ns,
         (unsigned)net.hw_rx,(unsigned)net.hw_tx,(unsigned)net.basic,(unsigned)net.interleaved,(unsigned)net.fallbacks,(unsigned)net.faults,(unsigned)net.queue_drops);
     if(n<0 || (size_t)n>=capacity)return n;
+    char adev[4][32];
+    for(unsigned i=0;i<4;++i) {
+        if(stability.valid_mask&(1u<<i))snprintf(adev[i],sizeof(adev[i]),"%.6f",stability.adev_ppb[i]);
+        else strcpy(adev[i],"null");
+    }
+    const char *frequency_source=sample.locked?p4_frequency_source_name(adaptive.source):
+        sample.time.quality==SNTP_QUALITY_RTC_SQW?"RTC_HOLDOVER":"UNQUALIFIED";
+    int phase_metrics=snprintf(body+n,capacity-(size_t)n,
+        "\"pps_phase_active\":%s,\"pps_phase_residual_ns\":%lld,\"pps_phase_displacement_ns\":%lld,"
+        "\"pps_phase_frequency_trim_ppb\":%.3f,\"pps_phase_samples\":%u,\"pps_phase_rejected\":%u,"
+        "\"pps_phase_reacquisitions\":%u,\"pps_phase_resets\":%u,",
+        sample.locked&&phase.active?"true":"false",(long long)phase.residual_ns,(long long)phase.displacement_ns,
+        phase.integral_ns,(unsigned)phase.samples,(unsigned)phase.rejected,(unsigned)phase.reacquisitions,(unsigned)phase.resets);
+    if(phase_metrics<0)return phase_metrics;
+    n+=phase_metrics;if((size_t)n>=capacity)return n;
+    int metrics=snprintf(body+n,capacity-(size_t)n,
+        "\"stability_tau_s\":[1,10,100,1000],\"stability_adev_ppb\":[%s,%s,%s,%s],"
+        "\"stability_terms\":[%u,%u,%u,%u],\"stability_window_s\":%u,\"stability_observed_s\":%llu,"
+        "\"stability_resets\":%u,\"stability_reference\":\"LOCAL_TIMER_VS_GPS_PPS\","
+        "\"frequency_source\":\"%s\",\"adaptive_profile_ready\":%s,\"adaptive_validation_samples\":%u,"
+        "\"adaptive_baseline_rmse_ns\":%.3f,\"adaptive_learning_rmse_ns\":%.3f,"
+        "\"adaptive_slow_rmse_ns\":%.3f,\"adaptive_fast_rmse_ns\":%.3f,"
+        "\"adaptive_correction_ns\":%.3f,\"adaptive_guard_rejections\":%u,\"adaptive_switches\":%u,"
+        "\"learning_eligible\":%s,\"learning_applied\":%s,",
+        adev[0],adev[1],adev[2],adev[3],
+        (unsigned)stability.terms[0],(unsigned)stability.terms[1],(unsigned)stability.terms[2],(unsigned)stability.terms[3],
+        (unsigned)stability.window_s,(unsigned long long)stability.observed_s,(unsigned)stability.resets,
+        frequency_source,adaptive.noise_profile_valid?"true":"false",(unsigned)adaptive.samples,
+        adaptive.baseline_rmse_ns,adaptive.learning_rmse_ns,adaptive.slow_rmse_ns,adaptive.fast_rmse_ns,
+        adaptive.correction_ns,(unsigned)adaptive.guard_rejections,(unsigned)adaptive.switches,
+        learning_eligible?"true":"false",learning_applied?"true":"false");
+    if(metrics<0)return metrics;
+    n+=metrics;if((size_t)n>=capacity)return n;
+    int added=snprintf(body+n,capacity-(size_t)n,
+        "\"pps_raw_edge_ns\":%llu,\"pps_sequence\":%llu,\"pps_last_interval_ns\":%u,"
+        "\"pps_qerr_active\":%s,\"pps_qerr_correction_ns\":%ld,\"pps_qerr_applied\":%u,\"pps_qerr_rejected\":%u,"
+        "\"ntp_map_samples\":%u,\"ntp_map_rejected\":%u,\"ntp_map_resets\":%u,\"ntp_map_residual_ns\":%.3f,"
+        "\"pps_qerr_state\":\"%s\",\"pps_qerr_unavailable\":%u,"
+        "\"rtc_counter_read_errors\":%u,\"rtc_counter_bound_rejections\":%u,\"rtc_counter_queue_overflows\":%u,"
+        "\"rtc_counter_max_lag_cycles\":%u,\"rtc_counter_compensated_reports\":%u,\"rtc_counter_irq_priority\":3,",
+        (unsigned long long)raw_edge,(unsigned long long)sequence,(unsigned)last_interval,
+        pulse_active?"true":"false",(long)pulse_correction,(unsigned)pulse_applied,(unsigned)pulse_rejected,
+        (unsigned)net.map_samples,(unsigned)net.map_rejected,(unsigned)net.map_resets,net.map_residual_ns,
+        pulse_state,(unsigned)pulse_unavailable,
+        (unsigned)__atomic_load_n(&signal_read_errors,__ATOMIC_RELAXED),
+        (unsigned)__atomic_load_n(&signal_bound_errors,__ATOMIC_RELAXED),
+        (unsigned)__atomic_load_n(&signal_queue_errors,__ATOMIC_RELAXED),
+        (unsigned)__atomic_load_n(&signal_lag_max,__ATOMIC_RELAXED),
+        (unsigned)__atomic_load_n(&signal_compensated,__ATOMIC_RELAXED));
+    if(added<0)return added;
+    n+=added;if((size_t)n>=capacity)return n;
     int extra=snprintf(body+n,capacity-(size_t)n,
         "\"gnss_message_age_ms\":%lld,\"gnss_latency_us\":%u,\"gnss_association_window_us\":%u,"
         "\"gnss_association_samples\":%u,\"gnss_association_rejected\":%llu,\"gnss_association_learned\":%s,"
@@ -681,7 +762,8 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         "\"ab_median_ns\":%u,\"ab_mad_ns\":%u,\"ab_outlier_threshold_ns\":%llu,\"ab_alpha_shift\":%u,\"ab_beta_shift\":%u,"
         "\"learning_mode\":\"%s\",\"learning_model_valid\":%s,\"learning_active\":%s,\"learning_blocks\":%u,\"learning_validation_samples\":%u,"
         "\"learning_ml_rmse_ns\":%.3f,\"learning_ab_rmse_ns\":%.3f,\"learning_correction_ns\":%.3f,\"learning_prediction_ns\":%.3f,"
-        "\"learning_drift_ns_per_sec\":%.6f,\"learning_guard_rejections\":%u}",
+        "\"learning_drift_ns_per_sec\":%.6f,\"learning_guard_rejections\":%u,"
+        "\"rtc_sqw_edges\":%u,\"rtc_sqw_pin_level\":%d,\"rtc_sqw_queue_drops\":%u,\"rtc_input\":\"32KHZ\",\"rtc_32k_reports\":%u,\"rtc_32k_queue_drops\":%u,\"rtc_32k_pin_level\":%d,\"rtc_32k_epoch_valid\":%s,\"rtc_32k_alignment_samples\":%u,\"rtc_32k_capture_bound_ns\":%llu,\"rtc_32k_epoch_fraction_ns\":%lld}",
         message_age==UINT64_MAX ? -1LL : (long long)message_age,(unsigned)(association_latency/1000),(unsigned)(association_window/1000),
         (unsigned)association_samples,(unsigned long long)association_rejected,association_samples>=8?"true":"false",
         located?"true":"false",gps.latitude,gps.longitude,dop_valid?"true":"false",dop_valid && diagnostics.hdop_valid?"true":"false",
@@ -691,7 +773,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         satellites.glonass_total,satellites.glonass_used,satellites.qzss_total,satellites.qzss_used,satellites.sbas_total,satellites.sbas_used,
         (unsigned)diagnostics.nav_sat_messages,(unsigned)diagnostics.tim_tp_messages,(unsigned)diagnostics.gsa_messages,(unsigned)diagnostics.gsv_messages,
         pulse_valid?"true":"false",(unsigned)diagnostics.pulse.tow_ms,diagnostics.pulse.week,(long)diagnostics.pulse.q_err,diagnostics.pulse.flags,diagnostics.pulse.ref_info,
-        rtc.phase_qualified?"true":"false",(long long)rtc.phase_offset,(unsigned long long)rtc.phase_jitter,(unsigned)rtc.phase_rejected,
+        "false",0LL,(unsigned long long)rtc.phase_jitter,(unsigned)rtc.phase_rejected,
         rtc.frequency_valid?"true":"false",rtc.frequency_uncertainty,(unsigned long long)rtc.frequency_duration,(unsigned)rtc.signal_samples,
         (unsigned long long)sample.uncertainty.capture_ns,(unsigned long long)sample.uncertainty.phase_ns,
         (unsigned long long)sample.uncertainty.growth_ns,(unsigned long long)sample.uncertainty.margin_ns,
@@ -702,7 +784,10 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         (long long)ab_rate,(long long)ab_innovation,(unsigned)ab_median,(unsigned)ab_mad,
         (unsigned long long)servo_statistics.threshold_ns,(unsigned)P4_AB_ALPHA_SHIFT,(unsigned)P4_AB_BETA_SHIFT,
         p4_learning_mode(&learning),learning.fitted?"true":"false",learning.active?"true":"false",(unsigned)learning.blocks,(unsigned)learning.validation_samples,
-        learning.ml_rmse_ns,learning.ab_rmse_ns,learning.correction_ns,learning.prediction_ns,learning.drift_ns_s,(unsigned)learning.guard_rejections);
+        learning.ml_rmse_ns,learning.ab_rmse_ns,learning.correction_ns,learning.prediction_ns,learning.drift_ns_s,(unsigned)learning.guard_rejections,
+        0u,-1,0u,(unsigned)__atomic_load_n(&signal_reports,__ATOMIC_RELAXED),
+        (unsigned)__atomic_load_n(&signal_drops,__ATOMIC_RELAXED),gpio_get_level(P4_RTC_32K),rtc.phase_qualified?"true":"false",(unsigned)rtc.phase_samples,
+        (unsigned long long)rtc.capture_bound,(long long)rtc.phase_offset);
     return extra<0 ? extra : n+extra;
 }
 static int build_health_body(char *body,size_t capacity) {
@@ -716,6 +801,94 @@ static esp_err_t health_handler(httpd_req_t *req) {
     if (n < 0 || n >= (int)sizeof(body)) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Health response too large");
     httpd_resp_set_type(req, "application/json"); httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     esp_err_t result = httpd_resp_send(req, body, n);
+    if (result != ESP_OK) __atomic_add_fetch(&http_errors, 1, __ATOMIC_RELAXED);
+    return result;
+}
+static p4_history_t timing_history;
+static SemaphoreHandle_t history_mutex;
+
+static void history_task(void *arg) {
+    (void)arg;
+    TickType_t wake = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(1000));
+        if (xSemaphoreTake(state_mutex, 0) != pdTRUE) continue;
+        uint64_t now = now_ns();
+        const p4_clock_t *clock = &clock_state;
+        bool gps = clock->trusted_ns && timing_edge_fresh(now, clock->trusted_raw_ns, 2500000000ULL)
+            && timing_edge_fresh(now, clock->message_ns, 3000000000ULL);
+        bool rtc = p4_rtc_qualified(&clock->rtc, now);
+        bool phase_valid = gps && clock->phase.active;
+        uint64_t phase_ns = ntp_abs_ns(clock->phase.residual_ns);
+        uint64_t age_ms = clock->message_ns && now >= clock->message_ns
+            ? (now - clock->message_ns) / 1000000 : UINT32_MAX;
+        p4_history_events_t events = {
+            .phase_resets = clock->phase.resets,
+            .stability_resets = clock->stability.resets,
+            .reference_changes = clock->generation,
+            .capture_faults = (uint32_t)(clock->capture_faults + clock->rtc.capture_faults),
+        };
+        xSemaphoreGive(state_mutex);
+        uint32_t second = (uint32_t)(esp_timer_get_time() / 1000000);
+        xSemaphoreTake(history_mutex, portMAX_DELAY);
+        p4_history_observe(&timing_history, second, gps, rtc, phase_valid,
+            phase_ns < UINT32_MAX ? (uint32_t)phase_ns : UINT32_MAX,
+            age_ms < UINT32_MAX ? (uint32_t)age_ms : UINT32_MAX, events);
+        xSemaphoreGive(history_mutex);
+    }
+}
+
+static esp_err_t history_handler(httpd_req_t *req) {
+    __atomic_add_fetch(&http_requests, 1, __ATOMIC_RELAXED);
+    uint32_t before = UINT32_MAX;
+    if (httpd_req_get_url_query_len(req)) {
+        char query[32], cursor[12], *end;
+        if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK
+            || httpd_query_key_value(query, "before", cursor, sizeof(cursor)) != ESP_OK
+            || cursor[0] < '0' || cursor[0] > '9')
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid history cursor");
+        errno = 0;
+        unsigned long value = strtoul(cursor, &end, 10);
+        if (errno || *end || value >= UINT32_MAX)
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid history cursor");
+        before = (uint32_t)value;
+    }
+
+    p4_history_minute_t page[P4_HISTORY_PAGE];
+    size_t count;
+    xSemaphoreTake(history_mutex, portMAX_DELAY);
+    uint32_t next = p4_history_page(&timing_history, before, page, &count);
+    xSemaphoreGive(history_mutex);
+
+    static char body[3072];
+    unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    int length = snprintf(body, sizeof(body),
+        "{\"next_before\":%u,\"retention_minutes\":%u,"
+        "\"heap_free_bytes\":%zu,\"heap_min_free_bytes\":%zu,\"heap_largest_block_bytes\":%zu,"
+        "\"columns\":[\"uptime_min\",\"samples\",\"gps_samples\",\"rtc_available_samples\","
+        "\"phase_samples\",\"peak_phase_ns\",\"max_message_age_ms\","
+        "\"phase_reset_calls\",\"stability_resets\",\"reference_invalidations\",\"capture_faults\"],\"rows\":[",
+        (unsigned)next, P4_HISTORY_MINUTES, heap_caps_get_free_size(caps),
+        heap_caps_get_minimum_free_size(caps), heap_caps_get_largest_free_block(caps));
+    if (length < 0 || (size_t)length >= sizeof(body))
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "History response too large");
+    size_t used = (size_t)length;
+    for (size_t i = 0; i < count; ++i) {
+        const p4_history_minute_t *row = &page[i];
+        length = snprintf(body + used, sizeof(body) - used, "%s[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]",
+            i ? "," : "", (unsigned)row->minute, (unsigned)row->samples, (unsigned)row->gps_samples,
+            (unsigned)row->rtc_samples, (unsigned)row->phase_samples, (unsigned)row->peak_phase_ns,
+            (unsigned)row->max_message_age_ms, (unsigned)row->events.phase_resets,
+            (unsigned)row->events.stability_resets, (unsigned)row->events.reference_changes,
+            (unsigned)row->events.capture_faults);
+        if (length < 0 || (size_t)length >= sizeof(body) - used - 2)
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "History response too large");
+        used += (size_t)length;
+    }
+    memcpy(body + used, "]}", 2);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t result = httpd_resp_send(req, body, used + 2);
     if (result != ESP_OK) __atomic_add_fetch(&http_errors, 1, __ATOMIC_RELAXED);
     return result;
 }
@@ -794,6 +967,9 @@ void app_main(void) {
     start_timers();
     assert(xTaskCreate(timing_task, "pps", 4096, NULL, 18, NULL) == pdPASS);
     start_rtc(); start_gnss();
+    history_mutex = xSemaphoreCreateMutex();
+    assert(history_mutex);
+    assert(xTaskCreate(history_task, "timing-history", 2048, NULL, 2, NULL) == pdPASS);
     assert(xTaskCreate(serial_status_task,"serial-status",8192,NULL,3,NULL)==pdPASS);
     start_ethernet();
     assert(xTaskCreate(ntp_task, "ntp-server", 6144, NULL, 10, NULL) == pdPASS);
@@ -803,6 +979,8 @@ void app_main(void) {
     httpd_uri_t home = {.uri = "/", .method = HTTP_GET, .handler = page_handler};
     httpd_uri_t health = {.uri = "/api/health", .method = HTTP_GET, .handler = health_handler};
     ESP_ERROR_CHECK(httpd_register_uri_handler(http, &home)); ESP_ERROR_CHECK(httpd_register_uri_handler(http, &health));
+    const httpd_uri_t history = {.uri = "/api/history", .method = HTTP_GET, .handler = history_handler};
+    ESP_ERROR_CHECK(httpd_register_uri_handler(http, &history));
     ESP_ERROR_CHECK(p4_ota_register(http));
     ESP_LOGI(TAG, "GNSS %s: RX GPIO%d TX GPIO%d PPS GPIO%d; Ethernet only", P4_GNSS_UBX ? "UBX" : "L76K", P4_GPS_RX, P4_GPS_TX, P4_GPS_PPS);
 }

@@ -1,6 +1,6 @@
 # ESP32-P4 PoE Ethernet NTP server
 
-ESP-IDF port (application 0.6.0) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
+ESP-IDF port (application 0.12.0) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
 The internal RMII MAC uses the onboard IP101 PHY, GPIO31 MDC, GPIO52 MDIO,
@@ -16,8 +16,9 @@ monitor. No existing device needs an update to use the P4 server.
 - Separate L76K and UBX / NEO-F10N builds, one receiver per server.
 - Rising PPS captured by GPIO ETM directly into a hardware GPTimer at 10 MHz
   (100 ns ticks). A separate, equally clocked GPTimer supplies ordinary clock
-  reads, so software cannot overwrite the PPS capture latch. Its start mapping
-  is bracketed; that bound contributes to uncertainty.
+  reads, so software cannot overwrite the PPS capture latch. At startup, 64
+  read triplets calibrate their offset using the narrowest bracket; that bound
+  and tick allowance contribute to uncertainty. The origin stays fixed thereafter.
 - Validated UTC date/time from NMEA RMC or UBX NAV-PVT. A frame must associate
   with the preceding PPS within 900 ms during bootstrap. After eight distinct
   PPS-associated messages, a median/MAD filter learns UART latency and tightens
@@ -39,34 +40,33 @@ monitor. No existing device needs an update to use the P4 server.
   ESP-IDF's baseline crypto initialization may still link platform crypto
   objects; no TLS handshake/client code is required by this application.
 
-Optional DS3231 support includes UTC calendar read/synchronization, oscillator-stop
-validation, 1 Hz SQW configuration and hardware ETM/GPTimer edge capture, learned
-SQW phase/frequency and bounded RTC holdover. During GNSS loss a qualified RTC
-serves stratum 2 / `RTC `; uncertainty grows with elapsed holdover time. The shared
-policy expires precision at 100 ms estimated error or 24 hours, whichever comes
-first. Frequency uncertainty has a conservative 5 ppm floor; no claim is made
-that the full 24 hours will be usable. SQW loss, stale I2C status, oscillator stop,
-invalid calendar, queue faults or expired budgets remove precision qualification.
-NTP then reports LI=3 / stratum 16; coarse calendar time may remain available.
+Optional DS3231 support uses the **32.768 kHz output on GPIO2**, without SQW.
+The P4 counts rising edges in hardware and produces one report per 32,768 pulses.
+Qualified GPS/PPS supplies the initial fractional UTC alignment and rate
+calibration. After calibration, the counter advances that saved UTC alignment
+during GNSS loss, with stratum 2 / `RTC ` and bounded uncertainty growth. A
+valid battery calendar by itself provides coarse UTC, not precision holdover.
 
-The optional 32 kHz input uses PCNT hardware counting (32,768 rising edges per
-report) and the shared 64-second block / four-good-block frequency qualifier.
-It is diagnostic, not a substitute for SQW or a second independent UTC source.
-Temperature and the signed aging register are read and reported. **Automatic
-aging-register trimming is not implemented in this P4 update**; the existing
-battery-retained trim is preserved. Phase/frequency learning is RAM state and
-must requalify against GNSS after a restart. Local-time presentation retains the
-last known zone during a GNSS outage; timing and RTC operations remain UTC. A valid battery calendar alone
-provides coarse UTC, not immediate stratum-2 qualification after power-up.
+Frequency qualification uses four good 64-report blocks after PPS settling,
+followed by 32 stable UTC alignment samples. Allow about six minutes of good
+GPS/PPS and uninterrupted 32k input from a cold start. Counter/latency/sequence
+faults, missing 32k input, stale I2C status, oscillator stop and invalid calendar
+remove precision qualification. The shared 100 ms estimated-error/24-hour
+holdover policy remains, with a conservative 5 ppm frequency-uncertainty floor.
+No claim is made that all 24 hours will be usable.
 
-The RTC is optional: an absent device leaves normal GNSS/NTP operation intact.
-The P4 still has no TM1637 display driver; no display is required.
+SQW is disabled at the DS3231 and has no P4 capture pin, timer, GPIO interrupt
+or epoch dependency. Automatic aging-register trimming remains unimplemented;
+the signed battery-retained trim is read and preserved. All calibration/epoch
+learning is in bounded RAM and must requalify after a restart. Local-time
+presentation retains the last known timezone during GNSS loss; RTC, GNSS,
+servo and NTP operations remain UTC. The RTC is optional, and no TM1637 display
+is required or driven.
 
-Since 0.4.0, NTP uses MAC RX/TX packet timestamps when the MAC-to-UTC mapping
-is qualified, with interleaved NTP and software fallback. It is not a PTP
-grandmaster. The 100 ns PPS capture tick is resolution, not a UTC accuracy
-certification. The engineering uncertainty allowance is retained; real packet
-latency and client accuracy require measurements on the board.
+NTP uses MAC RX/TX timestamps when its MAC-to-UTC mapping is qualified,
+with interleaved NTP and software fallback. It is not a PTP grandmaster.
+Capture/timer resolution is not an absolute UTC accuracy certification;
+physical accuracy and network asymmetry require independent measurement.
 
 ## Dashboard and GNSS diagnostics (0.5.0+)
 
@@ -78,7 +78,9 @@ on failure and backs off to 30 seconds. Text is inserted with `textContent`.
 
 UBX NAV-SAT supplies visible/used constellation counts. TIM-TP reports week,
 TOW, signed quantization error in picoseconds, flags and reference metadata;
-these values are diagnostic and do not correct PPS or qualify UTC. NAV-PVT
+valid GPS-locked UTC forecasts can correct their uniquely matched next PPS
+(0.8.0+); invalid, stale, unlocked or mismatched corrections are ignored.
+TIM-TP never qualifies UTC. NAV-PVT
 supplies PDOP, not HDOP. L76K GSA supplies DOP and complete, ordered GSV cycles
 supply visible satellite totals. Incomplete/stale cycles are excluded; mixed GN
 totals take precedence over overlapping individual talkers. NMEA talker counts
@@ -91,10 +93,45 @@ retains existing fields and adds association learning/rejections, satellite/DOP,
 TIM-TP, RTC phase/frequency history, and UTC uncertainty components. The health
 and serial status responses use separate bounded 8 KiB static buffers rather
 than increasing task-stack use. Independent GPIO low/high placement brackets
-are still unavailable on P4 and are labelled as such. Automatic aging trim,
-RTC SQW/32k pin remapping and the optional physical display remain separate work.
+are still unavailable on P4 and are labelled as such. Automatic aging trim
+remains disabled. Version 0.7.0 uses 32 kHz-only RTC holdover on GPIO2. The optional physical
+display remains separate work.
 
 See [the 0.5.0 implementation and verification handoff](../docs/esp32-p4-parity-update.md).
+
+## 32 kHz-only RTC input (0.7.0+)
+
+Connect DS3231 **32K/32.768 kHz → GPIO2**. Leave INT/SQW unconnected.
+SDA→GPIO7, SCL→GPIO8, VCC→3V3 and shared GND remain unchanged. The independent
+32k output is enabled and verified over I2C. INTCN is enabled with both alarms
+disabled and battery SQW disabled, so INT/SQW does not produce a square wave.
+The aging register and oscillator-stop/alarm status are preserved; only a
+verified UTC calendar write can acknowledge OSF.
+
+GPIO2 is input-only with a weak pull-up; use the breakout's existing pull-up or
+about 4.7 kohm to **3.3 V** externally when absent. PCNT counts only rising
+edges and filters sub-microsecond glitches. Two 16,384-count high-limit events
+produce one full 32,768-cycle report. There are about two PCNT IRQs per second,
+not 32,768 GPIO interrupts. Cache-safe ISR/control settings keep capture alive
+during flash operations. A bracketed post-limit count reconstructs the reset
+edge and bounds its uncertainty; a report with an unproven/>100 us bound, queue fault or stale processing
+cannot qualify holdover.
+
+GPS/PPS calibrates both rate and the fractional UTC at a counter report.
+A qualified 32k report then advances the saved nominal second while the calibrated
+frequency corrects RTC drift. This is a counter-based UTC propagation model;
+I2C calendar reads do not create an assumed second boundary. SQW is never used.
+Counter sequence gaps, period steps over 100 us after qualification, signal loss,
+I2C/OSF faults and GNSS epoch changes discard the learned mapping. On GPS recovery,
+fresh rate/alignment calibration is required while GPS again serves time.
+
+The RTC dashboard now reports 32k frequency/epoch qualification, GPIO2, report
+count and input level. JSON identifies `rtc_input: "32KHZ"` and exposes
+`rtc_32k_reports`, `rtc_32k_pin_level`, `rtc_32k_queue_drops`,
+`rtc_32k_epoch_valid`, `rtc_32k_alignment_samples`, `rtc_32k_capture_bound_ns`
+and `rtc_32k_epoch_fraction_ns`. Legacy SQW fields are explicitly disabled/zero
+with GPIO −1; the old SQW phase field is not repurposed as a physical phase.
+See [the 0.7.0 implementation/build handoff](../docs/esp32-p4-rtc-32k.md).
 
 ## Bounded learning time discipline (0.6.0+)
 
@@ -123,8 +160,8 @@ the existing UTC continuity/slew logic still protects served time. An implausibl
 prediction miss or source loss removes the contribution. GPS still determines
 phase and epoch; the model cannot promote stratum, replace missing PPS, extend
 RTC holdover or lower uncertainty. Any difference from the baseline period is
-added to the conservative frequency/age uncertainty allowance. RTC SQW/32k
-calibration continues to use the baseline PPS servo to avoid feedback.
+added to the conservative frequency/age uncertainty allowance. RTC 32k
+calibration uses the baseline PPS servo to avoid feedback.
 
 The **Time Discipline** panel and `/api/health` expose the baseline period,
 median/MAD, gains, innovation/rate, served period, learning state, block and
@@ -168,23 +205,22 @@ Optional DS3231 connections (GPIO numbers, not header positions):
 | GND | GND |
 | SDA | GPIO7 |
 | SCL | GPIO8 |
-| INT/SQW | GPIO9 in firmware; **not on this board's main header** |
-| 32kHz | GPIO10 in firmware; **not on this board's main header** |
+| INT/SQW | **Leave unconnected; disabled** |
+| 32kHz / 32K | **GPIO2** (firmware 0.7.0+, pin marked `2`) |
 
-The SQW/32 kHz assignments need a separate firmware remap to accessible
-pins before wiring those signals on the ESP32-P4-ETH. Version 0.3.0 adds OTA
-and leaves these assignments unchanged. VCC/GND/SDA/SCL can be connected
-for RTC detection/calendar use.
+Version 0.7.0 assigns GPIO2 exclusively to the **32.768 kHz output**.
+Use the pin labelled `2`, between GPIO3 and SCL/GPIO8; this is a GPIO number,
+not header position 2. [Waveshare pinout/schematic](https://docs.waveshare.com/ESP32-P4-ETH/Resources-And-Documents).
+Earlier released firmware (0.6.0 and below) used 32k GPIO10 and SQW GPIO9;
+the superseded, unflashed 0.6.1 build assigned SQW to GPIO2. Use **0.7.0** for
+the requested 32k-to-GPIO2 wiring.
 
-SDA/SCL and the open-drain SQW/32 kHz outputs must pull up to **3.3 V**. Use
-module pull-ups or external pull-ups (typically 4.7 kohm for the output signals)
-if absent. Do not power a module's pull-ups from 5 V. The board's shared I2C pins
-also serve unused onboard peripherals; the DS3231 uses address 0x68. Only this
-firmware should configure/write the RTC during the test. Connect SQW for precise
-holdover; I2C-only operation provides coarse calendar/status. The 32 kHz wire can
-be omitted without preventing SQW-based holdover. Calendar writes use disciplined
-UTC only, repair invalid/OSF calendars or errors of at least five seconds, verify
-readback before clearing OSF, preserve alarm flags and do not alter aging trim.
+SDA/SCL and the open-drain 32k output must pull up to **3.3 V**. Use module
+pull-ups or external pull-ups if absent (about 4.7 kohm for 32k). Do not connect
+5 V pull-ups. The shared I2C pins serve unused onboard peripherals; DS3231
+address is 0x68. Calendar writes repair invalid/OSF calendars or errors of at
+least five seconds using disciplined UTC, verify readback and preserve trim.
+No SQW wire is used for frequency calibration or precision holdover.
 
 L76K startup sends its baud command at 9600, switches to 115200, and enables
 1 Hz GGA/GSA/GSV/RMC output using the Pico project's existing PCAS commands. A
@@ -428,7 +464,7 @@ URL. No mDNS `.local` name is configured.
 After acquisition, verify valid health JSON, `LOCKED`, fix/PPS present,
 stratum 1 / `GPS ` NTP replies, timezone versions and expected local zone,
 complete dashboard loads with no new HTTP errors, and zero queue/capture
-faults. With an RTC attached, verify `rtc_present`, `rtc_calendar_valid`, `rtc_sqw_present`
+faults. With an RTC attached, verify `rtc_present`, `rtc_calendar_valid`, `rtc_32k_present`
 and eventually `rtc_qualified`; the dashboard shows Learning/Qualified and any
 oscillator-stop condition. Optional `rtc_32k_present` and `rtc_32k_qualified`
 distinguish signal presence from the longer frequency qualification. Allow
@@ -464,3 +500,130 @@ See [build handoff](../docs/esp32-p4-ntp-initial-build.md) for artifact sizes,
 source versions and validation results.
 
 See the [RTC/38400-baud build handoff](../docs/esp32-p4-rtc-build.md) for this update.
+
+## Timestamp refinement and measurement (0.8.0+)
+
+Version 0.8.0 tightens the startup timer cross calibration, fits the Ethernet
+clock to up to 32 cross timestamps (about eight seconds), and rejects clock-map
+outliers. Timestamp conversion fails closed on a suspected step, stale mapping
+or excessive uncertainty. Model bounds propagate every read bracket and include
+observed residuals and a drift allowance; a smaller bound is not an accuracy
+measurement. The baseline servo now carries integer division remainders to avoid
+a dead band for small innovations, retaining its original gains and limits.
+
+The dashboard shows map sample/residual/rejection statistics and whether a valid
+TIM-TP correction was actually applied. The installed NEO-F10N currently sets
+`qErrInvalid`, so its correction stays inactive; zero is not interpreted as a
+valid correction when that flag is set. Version 0.8.1 explicitly reports
+`RECEIVER_INVALID` and counts these as unavailable, separately from rejected
+corrections or bad GPS fixes. There is no documented configuration switch to
+override the receiver-provided validity bit. A negative valid correction is represented
+as signed UTC phase of the physical capture, preserving lock at the edge.
+
+Record diagnostics on the host without logging to device flash:
+
+```sh
+python3 esp32_p4_ntp/tools/timing_record.py record http://10.254.0.11 \
+  build/p4-timing.jsonl --duration 3600 --load
+python3 esp32_p4_ntp/tools/timing_record.py analyze build/p4-timing.jsonl
+```
+
+The load option alternates quiet and modest dashboard traffic every minute.
+Each PPS is recorded at most once; gaps, reboots and unqualified samples are
+excluded from causal prediction comparisons. Longer runs are useful for thermal
+changes. These measurements cannot establish absolute UTC accuracy or remove
+client-side Wi-Fi asymmetry. See [the 0.8.0 handoff](../docs/esp32-p4-precision.md).
+
+## RTC capture under load (0.8.1+)
+
+The PCNT interrupt uses priority 3. Only full 32,768-cycle reports read and
+validate a timestamp; the unused half-period interrupt only advances parity.
+A bracketed post-reset counter read reconstructs the actual reset edge instead
+of treating interrupt-entry time as that edge. A conservative 30–31 us cycle
+range bounds the correction. Reports still require a computed uncertainty of
+at most 100 us; excessive uncertainty, read failures and queue overflows still
+invalidate calibration. No SQW input or 32 kHz per-edge interrupt is added.
+
+Health/dashboard counters distinguish `rtc_counter_read_errors`,
+`rtc_counter_bound_rejections`, `rtc_counter_queue_overflows`,
+`rtc_counter_max_lag_cycles` and `rtc_counter_compensated_reports`. An accepted
+compensated report is not a dropped pulse. See
+[the 0.8.1 load-test handoff](../docs/esp32-p4-rtc-capture-fix.md).
+
+## Monitoring dashboard (0.9.0+)
+
+The overview prioritizes sync state/stratum, estimated UTC uncertainty, GPS/PPS
+reception, RTC readiness, packet timestamp health, and frequency offset in ppm
+and ppb. Fault counters are explicitly since boot; newly increasing timing faults
+produce a notice. Short uncertainty and PPS residual histories use browser RAM
+only, show gaps when observations are missing, and reset on a device restart.
+History continues during holdover even if PPS stops. Stale snapshots are dimmed
+and marked historical; the page never advances an unverified clock locally.
+
+Frequency offset and forecast residuals are labelled separately from formal
+stability; Version 0.10.0 adds raw local-timer/GPS overlapping Allan deviation; TDEV is not measured. RTC offset displays
+its available frequency uncertainty. Complete readings are grouped in four native
+expandable sections. The UI is responsive and self-contained, with no external
+fonts, scripts, CDN, telemetry service, local storage or device flash writes.
+
+The source asset is `main/dashboard.html`, embedded as null-terminated read-only
+flash data by ESP-IDF. It is no longer maintained as one escaped C string. The
+polling and bounded backoff use one request at a time, pause when hidden, and
+insert device strings as plain text. See
+[the dashboard build/test handoff](../docs/esp32-p4-dashboard.md).
+
+## Measured stability and adaptive filtering (0.10.0+)
+
+Overlapping Allan deviation at 1/10/100/1000 seconds now reports the captured
+local timer against qualified GPS PPS, including reference noise/quantization.
+The dashboard displays ppb, window/term counts and explicit warm-up. It does not
+substitute the servo's filtered output or claim absolute UTC/NTP client accuracy.
+The 4097-point RAM window resets on reference loss, capture faults or epoch changes.
+No model/metric data is written to flash.
+
+Slower/faster shadow alpha-beta filters use this stability profile plus 128 causal
+validation scores. A candidate needs at least 5% lower squared prediction error
+than the baseline and any active learner for 32 consecutive evaluations. Its
+correction is capped at 500 ns per nominal second with a 25 ns/PPS ramp; corrections
+are not stacked with the existing learner. Original servo gains, RTC calibration,
+UTC continuity and the baseline uncertainty floor remain intact. BASELINE remains
+a healthy result when a candidate does not qualify.
+
+`frequency_source` reports the actual controller; learning eligibility and applied
+state are separate. See [implementation, measured replay and build/test details](../docs/esp32-p4-stability.md).
+
+PPS phase tracking and its validation are described in
+[the phase-filter notes](../docs/esp32-p4-phase-filter.md).
+
+## On-device timing history (0.12.0)
+
+Open **24-hour timing history** on the dashboard for the latest 20 one-minute
+summaries. Use **Older** to page back and **Latest** to refresh. Minute labels
+are relative to boot, so loss of UTC does not disturb the timeline.
+
+The 1,440-record ring occupies 45 KiB of internal RAM and clears on reboot.
+A low-priority task samples once per second without waiting for the clock
+lock. Sample counts distinguish partial minutes and missed samples. GPS
+counts samples with fresh trusted PPS and UTC. RTC ready counts samples with
+a qualified RTC when GPS is unavailable. Phase clears include repeated calls
+while the filter is inactive. Stability resets count clears of populated
+stability history. Reference invalidations track changes to the clock
+generation. Capture faults combine PPS and RTC capture faults.
+
+GET /api/history returns column names and up to 20 rows in reverse order.
+Use next_before as the exclusive before cursor. Zero ends pagination.
+An empty page with a nonzero cursor represents a sampling gap.
+A max_message_age_ms of 4294967295 indicates unavailable message age in at
+least one sample. A zero phase sample count indicates an unavailable peak
+phase residual. The endpoint reports internal heap headroom. JSON formatting
+and network sends take place after the history lock is released.
+
+The deployed UBX rev3 application occupies 1,372,560 bytes of flash and
+123,248 bytes of DRAM BSS. Timezone sources are both 2026f with rules for
+2020–2050, 301 zones, 73,617 points, 1,374 rings, and 6,721 transitions.
+Timezone, GPS, UBX, both Pico regression builds, and the P4 host suite
+passed. The history test simulated a full day and verified rollover,
+pagination, and sampled gaps. On the P4, the browser rendered the history
+at desktop and mobile widths. The server answered 120 of 120 NTP probes
+under repeated history requests with zero increases in capture faults,
+timestamp fallbacks, or send errors. Chrony confirmed interleaving.

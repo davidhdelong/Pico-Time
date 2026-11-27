@@ -12,6 +12,7 @@ app = (folder / "pico_time_p4.bin").read_bytes()
 config = json.loads((folder / "config/sdkconfig.json").read_text())
 assert config.get("BOOTLOADER_APP_ROLLBACK_ENABLE"), "Rollback must be enabled"
 assert config.get("ETH_TRANSMIT_MUTEX"), "Raw and IP-stack Ethernet transmissions must be serialized"
+assert config.get("PCNT_ISR_IRAM_SAFE") and config.get("PCNT_CTRL_FUNC_IN_IRAM"), "32k counter reception must remain cache-safe"
 assert config.get("UART_ISR_IN_IRAM"), "UART RX must remain active during flash operations"
 assert config.get("ESPTOOLPY_FLASHSIZE") == "4MB"
 magic, schema, receiver, layout, reserved = struct.unpack_from("<16sIIII", app, 288)

@@ -30,28 +30,77 @@ size_t p4_net_response(const p4_net_request_t *r,const uint8_t payload[48],uint1
     uint8_t *u=p+20;put16(u,123);put16(u+2,r->peer_port);put16(u+4,56);memcpy(u+8,payload,48);
     uint16_t ck=fold(sum16(u,56,sum16(p+12,8,17+56)));put16(u+6,ck?ck:65535);return P4_NET_FRAME_MAX;
 }
+/* Fit offsets relative to the newest sample, avoiding precision loss from
+ * subtracting large double timestamps. All samples retain their read brackets. */
+static void map_fit(p4_clock_map_t *m) {
+    double sx=0,sy=0,sxx=0,sxy=0;
+    for(unsigned i=0;i<m->count;++i) {
+        const p4_cross_stamp_t *p=&m->history[i];
+        double x=-(double)(m->b.mac_ns-p->mac_ns);
+        double y=-(double)(m->b.system_ns-p->system_ns);
+        sx+=x;sy+=y;sxx+=x*x;sxy+=x*y;
+    }
+    m->mean_x=sx/m->count;m->sxx=sxx-sx*m->mean_x;
+    m->rate=m->sxx>0 ? (sxy-sx*sy/m->count)/m->sxx : 0;
+    m->intercept_ns=(sy-m->rate*sx)/m->count;
+    m->valid=m->count>=2 && isfinite(m->rate) && m->rate>=0.9995 && m->rate<=1.0005;
+    m->residual_ns=0;
+    if(m->valid)for(unsigned i=0;i<m->count;++i) {
+        const p4_cross_stamp_t *p=&m->history[i];
+        double x=-(double)(m->b.mac_ns-p->mac_ns);
+        double y=-(double)(m->b.system_ns-p->system_ns);
+        double residual=fabs(y-(m->intercept_ns+m->rate*x));
+        if(residual>m->residual_ns)m->residual_ns=residual;
+    }
+}
+static void map_restart(p4_clock_map_t *m,p4_cross_stamp_t p) {
+    m->count=1;m->next=1;m->outliers=0;m->have=true;m->valid=false;
+    m->a=m->b=p;m->history[0]=p;m->intercept_ns=0;m->residual_ns=0;
+    ++m->resets;
+}
 bool p4_clock_map_observe(p4_clock_map_t *m,uint64_t mac,uint64_t before,uint64_t after){
     if(!mac||after<before||after-before>20000)return false;
     p4_cross_stamp_t p={mac,before+(after-before)/2,(after-before+1)/2+250};
-    if(!m->have){m->a=m->b=p;m->have=true;m->valid=false;return false;}
-    if(p.mac_ns<=m->b.mac_ns||p.system_ns<=m->b.system_ns){m->a=m->b=p;m->valid=false;return false;}
+    if(!m->have){map_restart(m,p);return false;}
+    if(p.mac_ns<=m->b.mac_ns||p.system_ns<=m->b.system_ns ||
+       p.system_ns-m->b.system_ns>2000000000ULL) {map_restart(m,p);return false;}
     if(p.system_ns-m->b.system_ns<100000000ULL)return m->valid;
-    m->a=m->b;m->b=p;
-    uint64_t span=m->b.mac_ns-m->a.mac_ns;
-    m->rate=(double)(m->b.system_ns-m->a.system_ns)/(double)span;
-    m->valid=span<=2000000000ULL&&isfinite(m->rate)&&m->rate>=0.9995&&m->rate<=1.0005;
-    return m->valid;
+    /* A narrow but biased read must not steer the fitted clock. Three
+     * successive outliers restart acquisition so a real clock change recovers. */
+    if(m->valid && m->count>=4) {
+        double predicted=m->intercept_ns+m->rate*(double)(p.mac_ns-m->b.mac_ns);
+        double residual=fabs((double)(p.system_ns-m->b.system_ns)-predicted);
+        if(residual>1000.0+3.0*(p.bound_ns+m->b.bound_ns+m->residual_ns)) {
+            ++m->rejected;
+            if(++m->outliers>=3)map_restart(m,p);
+            return false;
+        }
+    }
+    m->outliers=0;m->a=m->b;m->b=p;
+    m->history[m->next]=p;m->next=(m->next+1)%P4_MAP_SAMPLES;
+    if(m->count<P4_MAP_SAMPLES)++m->count;
+    map_fit(m);return m->valid;
 }
 bool p4_clock_map_convert(const p4_clock_map_t *m,uint64_t mac,uint64_t now,uint64_t *system,uint64_t *bound){
-    if(!m->valid||now<m->b.system_ns||now-m->b.system_ns>1000000000ULL)return false;
-    bool forward=mac>=m->b.mac_ns;uint64_t delta=forward?mac-m->b.mac_ns:m->b.mac_ns-mac;
-    if(delta>1000000000ULL)return false;
-    uint64_t offset=(uint64_t)((double)delta*m->rate);
-    if((forward&&UINT64_MAX-m->b.system_ns<offset)||(!forward&&offset>m->b.system_ns))return false;
-    uint64_t value=forward?m->b.system_ns+offset:m->b.system_ns-offset;
-    double uncertainty=(double)(m->a.bound_ns+m->b.bound_ns)/(double)(m->b.mac_ns-m->a.mac_ns);
-    if(uncertainty<1e-6)uncertainty=1e-6;
-    uint64_t error=m->b.bound_ns+(uint64_t)ceil(delta*uncertainty)+250;
-    if(error>50000||(value>now&&value-now>error))return false;
-    *system=value;*bound=error;return true;
+    if(!m->valid||m->outliers||now<m->b.system_ns||now-m->b.system_ns>1000000000ULL)return false;
+    double x=mac>=m->b.mac_ns?(double)(mac-m->b.mac_ns):-(double)(m->b.mac_ns-mac);
+    if(fabs(x)>1e9)return false;
+    double offset=m->intercept_ns+x*m->rate;
+    if(!isfinite(offset)||fabs(offset)>2e9)return false;
+    uint64_t magnitude=(uint64_t)llround(fabs(offset));
+    if((offset>=0 && UINT64_MAX-m->b.system_ns<magnitude)||
+       (offset<0 && magnitude>m->b.system_ns))return false;
+    uint64_t value=offset>=0?m->b.system_ns+magnitude:m->b.system_ns-magnitude;
+    /* L1 propagation of each bracket through the OLS prediction weights,
+     * plus measured nonlinearity and a 1 ppm extrapolation allowance. */
+    double error=250+m->residual_ns+fabs(x)*1e-6;
+    for(unsigned i=0;i<m->count;++i) {
+        double xi=-(double)(m->b.mac_ns-m->history[i].mac_ns);
+        double weight=1.0/m->count+(x-m->mean_x)*(xi-m->mean_x)/m->sxx;
+        error+=fabs(weight)*m->history[i].bound_ns;
+    }
+    if(!isfinite(error)||error>50000)return false;
+    uint64_t allowance=(uint64_t)ceil(error);
+    if(value>now && value-now>allowance)return false;
+    *system=value;*bound=allowance;return true;
 }

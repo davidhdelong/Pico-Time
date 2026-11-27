@@ -114,6 +114,10 @@ typedef struct {
     int64_t coarse_epoch_s;
 } timing_observation_t;
 selected_time_t timing_select(const timing_observation_t *o, rtc_holdover_t *h, utc_continuity_t *c);
+/* Optional qualified UTC phase of the physical PPS. Keeps the existing
+ * observation ABI and default zero-phase behavior for Pico/Rust callers. */
+selected_time_t timing_select_pps_phase(const timing_observation_t *o, rtc_holdover_t *h,
+                                       utc_continuity_t *c, int64_t phase_ns);
 
 bool rtc_phase_observe(rtc_phase_filter_t *f, int64_t phase_ns);
 bool rtc_frequency_observe(rtc_frequency_filter_t *f, uint64_t now_ns, int64_t phase_ns);

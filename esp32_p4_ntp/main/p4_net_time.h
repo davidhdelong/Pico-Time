@@ -19,7 +19,14 @@ size_t p4_net_response(const p4_net_request_t *request,const uint8_t payload[48]
                        uint16_t id,uint8_t frame[P4_NET_FRAME_MAX]);
 
 typedef struct {uint64_t mac_ns, system_ns, bound_ns;} p4_cross_stamp_t;
-typedef struct {p4_cross_stamp_t a,b; bool have,valid; double rate;} p4_clock_map_t;
+#define P4_MAP_SAMPLES 32u
+typedef struct {
+    p4_cross_stamp_t a,b,history[P4_MAP_SAMPLES];
+    unsigned count,next,outliers;
+    uint32_t rejected,resets;
+    bool have,valid;
+    double rate,intercept_ns,mean_x,sxx,residual_ns;
+} p4_clock_map_t;
 bool p4_clock_map_observe(p4_clock_map_t *map,uint64_t mac_ns,uint64_t before,uint64_t after);
 bool p4_clock_map_convert(const p4_clock_map_t *map,uint64_t mac_ns,uint64_t now,
                            uint64_t *system_ns,uint64_t *bound_ns);
@@ -27,4 +34,6 @@ typedef struct {
     bool supported,enabled,map_valid;
     uint64_t map_bound_ns;
     uint32_t hw_rx,hw_tx,fallbacks,faults,queue_drops,basic,interleaved;
+    uint32_t map_samples,map_rejected,map_resets;
+    double map_residual_ns;
 } p4_net_stats_t;

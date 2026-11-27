@@ -76,7 +76,11 @@ void p4_hwntp_refresh(void){
     if(best!=UINT64_MAX)p4_clock_map_observe(&clock_map,mac,before,after);
     uint64_t value,bound=0;bool valid=p4_clock_map_convert(&clock_map,mac,clock_now(),&value,&bound);
     uint64_t observed=clock_now();
-    portENTER_CRITICAL(&stats_mux);statistics.map_valid=valid;statistics.map_bound_ns=valid?bound:0;map_snapshot_ns=observed;portEXIT_CRITICAL(&stats_mux);
+    portENTER_CRITICAL(&stats_mux);
+    statistics.map_valid=valid;statistics.map_bound_ns=valid?bound:0;map_snapshot_ns=observed;
+    statistics.map_samples=clock_map.count;statistics.map_rejected=clock_map.rejected;
+    statistics.map_resets=clock_map.resets;statistics.map_residual_ns=clock_map.residual_ns;
+    portEXIT_CRITICAL(&stats_mux);
 #endif
 }
 bool p4_hwntp_map(uint64_t mac,uint64_t *system,uint64_t *bound){

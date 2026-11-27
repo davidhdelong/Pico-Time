@@ -175,6 +175,10 @@ const char *timing_refid(sntp_quality_t quality) {
 }
 
 selected_time_t timing_select(const timing_observation_t *o, rtc_holdover_t *h, utc_continuity_t *c) {
+    return timing_select_pps_phase(o,h,c,0);
+}
+selected_time_t timing_select_pps_phase(const timing_observation_t *o, rtc_holdover_t *h,
+                                       utc_continuity_t *c, int64_t phase_ns) {
     selected_time_t out = {0};
     int64_t target_ns = 0;
     if (timing_edge_fresh(o->now_ns, o->pps_ns, o->pps_timeout_ns) && o->pps_period_ns) {
@@ -182,7 +186,7 @@ selected_time_t timing_select(const timing_observation_t *o, rtc_holdover_t *h, 
         /* Freshness bounds age to a few seconds; use double to avoid a
          * configurable timeout overflowing an age*1e9 integer product. */
         int64_t elapsed_ns = (int64_t)((double)age_ns * 1e9 / o->pps_period_ns);
-        target_ns = o->pps_epoch_s * 1000000000LL + elapsed_ns;
+        target_ns = o->pps_epoch_s * 1000000000LL + elapsed_ns + phase_ns;
         out.valid = true; out.quality = SNTP_QUALITY_PPS;
         h->active = false;
     } else if (o->rtc_valid && o->rtc_period_ns &&

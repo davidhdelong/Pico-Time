@@ -18,16 +18,17 @@ typedef struct {
     bool calendar_valid;
 } p4_rtc_registers_t;
 typedef struct {
-    bool present, osf, calendar_valid, polarity_known, polarity;
-    uint8_t bad_phase;
+    bool present, osf, calendar_valid, epoch_valid;
     int8_t aging;
     double temperature;
     uint64_t calendar_ns, edge_ns, raw_edge_ns, reference_ns, reference_pps_ns;
     int64_t calendar_s, epoch_s, reference_s;
+    int64_t fraction_ns, gps_report_utc_ns;
+    uint64_t gps_report_ns, gps_pps_ns;
+    uint32_t sequence, gps_sequence;
     uint32_t period_ns, i2c_errors, writes, write_errors, capture_faults;
     uint64_t capture_bound_ns, reference_error_ns;
-    rtc_phase_filter_t phase;
-    rtc_frequency_filter_t frequency;
+    rtc_phase_filter_t alignment;
     rtc_32k_t signal;
 } p4_rtc_t;
 bool p4_rtc_decode(const uint8_t regs[7], int64_t *epoch);
@@ -37,6 +38,28 @@ bool p4_rtc_configure(const p4_rtc_bus_t *bus);
 bool p4_rtc_set_calendar(const p4_rtc_bus_t *bus, int64_t epoch);
 void p4_rtc_invalidate(p4_rtc_t *r);
 void p4_rtc_update(p4_rtc_t *r, const p4_rtc_registers_t *v, bool ok, uint64_t now);
-void p4_rtc_edge(p4_rtc_t *r, uint64_t ns, bool high, bool gps_locked,
-    uint64_t pps_ns, int64_t pps_epoch, uint32_t period_ns, uint32_t samples, uint64_t error_ns);
+/* One report per 32768 rising edges. The IRQ timestamp must have a validated
+ * <=100 us latency bound; a fault discards calibration/epoch qualification. */
+#define P4_RTC_CAPTURE_LIMIT_NS 100000ULL
+/* Reconstruct the counter-reset edge from a bracketed post-reset count. The
+ * broad 30..31 us cycle interval encloses the 995..1005 ms qualified local
+ * 32768-cycle period with ample margin. IRQ delay is removed, not accepted as
+ * timestamp error. Keep this arithmetic inline in the IRAM callback. */
+static inline __attribute__((always_inline)) bool p4_rtc_capture_time(
+    int count,uint64_t before,uint64_t after,uint64_t *edge,uint64_t *bound) {
+    if(count<0 || count>=16384 || after<before)return false;
+    uint32_t longest=(uint32_t)(count+1)*31000u;
+    uint32_t shortest=(uint32_t)count*30000u;
+    if(before<longest || after<shortest)return false;
+    uint64_t lower=before-longest,upper=after-shortest;
+    if(upper<lower)return false;
+    uint64_t width=upper-lower;
+    if(width>2*(P4_RTC_CAPTURE_LIMIT_NS-100))return false;
+    uint64_t error=(width+1)/2+100; /* mapping/read tick allowance */
+    if(error>P4_RTC_CAPTURE_LIMIT_NS)return false;
+    *edge=lower+width/2;*bound=error;return true;
+}
+void p4_rtc_counter(p4_rtc_t *r, uint64_t ns, uint32_t sequence, uint64_t bound_ns,
+    bool gps_locked, uint64_t pps_ns, int64_t pps_epoch,
+    uint32_t pps_period_ns, uint32_t pps_samples, uint64_t error_ns);
 bool p4_rtc_qualified(const p4_rtc_t *r, uint64_t now);

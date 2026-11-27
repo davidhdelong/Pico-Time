@@ -15,7 +15,8 @@ from pathlib import Path
 import sys
 p = Path(sys.argv[1])
 if p.exists():
-    required = {"CONFIG_UART_ISR_IN_IRAM", "CONFIG_ETH_TRANSMIT_MUTEX"}
+    required = {"CONFIG_UART_ISR_IN_IRAM", "CONFIG_ETH_TRANSMIT_MUTEX",
+                "CONFIG_PCNT_ISR_IRAM_SAFE", "CONFIG_PCNT_CTRL_FUNC_IN_IRAM"}
     lines = [line for line in p.read_text().splitlines()
              if not any(line.startswith(key + "=") or line == "# " + key + " is not set" for key in required)]
     p.write_text("\n".join(lines + [key + "=y" for key in sorted(required)]) + "\n")
