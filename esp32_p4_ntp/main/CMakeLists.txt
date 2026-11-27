@@ -1,5 +1,5 @@
 set(ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
-idf_component_register(SRCS "main.c" "p4_clock.c" "p4_learning.c" "p4_stability.c" "p4_adaptive.c" "p4_phase.c" "p4_history.c" "gnss.c" "p4_rtc.c" "p4_update.c" "p4_ota.c" "p4_net_time.c" "p4_interleave.c" "p4_hwntp.c"
+idf_component_register(SRCS "main.c" "p4_clock.c" "p4_learning.c" "p4_stability.c" "p4_adaptive.c" "p4_phase.c" "p4_history.c" "p4_broadcast.c" "gnss.c" "p4_rtc.c" "p4_update.c" "p4_ota.c" "p4_net_time.c" "p4_interleave.c" "p4_hwntp.c"
     "${ROOT}/rtc_32k.c" "${ROOT}/ubx.c" "${ROOT}/rtc_holdover.c" "${ROOT}/ntp_uncertainty.c"
     "${ROOT}/timezone_lookup.c" "${ROOT}/generated/timezone_data.c"
     EMBED_TXTFILES "dashboard.html"
@@ -12,7 +12,13 @@ endif()
 if(NOT P4_GNSS_UBX MATCHES "^[01]$")
     message(FATAL_ERROR "P4_GNSS_UBX must be 0 (L76K) or 1 (UBX)")
 endif()
-target_compile_definitions(${COMPONENT_LIB} PRIVATE P4_GNSS_UBX=${P4_GNSS_UBX} RTC_32K_HOST_TEST=1 RTC_32KHZ_GPIO=2)
+if(NOT DEFINED P4_NTP_BROADCAST)
+    set(P4_NTP_BROADCAST 0)
+endif()
+if(NOT P4_NTP_BROADCAST MATCHES "^[01]$")
+    message(FATAL_ERROR "P4_NTP_BROADCAST must be 0 (off) or 1 (on)")
+endif()
+target_compile_definitions(${COMPONENT_LIB} PRIVATE P4_NTP_BROADCAST=${P4_NTP_BROADCAST} P4_GNSS_UBX=${P4_GNSS_UBX} RTC_32K_HOST_TEST=1 RTC_32KHZ_GPIO=2)
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Werror)
 
 # Keep the fixed-offset receiver/layout identity in every application image.

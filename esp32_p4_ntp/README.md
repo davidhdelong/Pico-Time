@@ -1,6 +1,6 @@
 # ESP32-P4 PoE Ethernet NTP server
 
-ESP-IDF port (application 0.12.0) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
+ESP-IDF port (application 0.13.0) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
 The internal RMII MAC uses the onboard IP101 PHY, GPIO31 MDC, GPIO52 MDIO,
@@ -402,6 +402,37 @@ These figures describe one client and network path. The offset and sample
 spread describe tracking relative to the selected server. The estimated
 error includes the source's reported uncertainty and the network delay
 allowance. Absolute UTC accuracy requires independent calibration.
+
+## Optional NTP broadcast (0.13.0+)
+
+The default build serves unicast NTP. To also send RFC 5905 NTPv4 mode 5
+announcements on Ethernet, build an opt-in image. For example, for the
+UBX revision 3 appliance:
+
+```sh
+bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast
+```
+
+Use the normal receiver and silicon arguments for your appliance. The
+opt-in application is in the corresponding build directory with the
+`-broadcast` suffix. The example produces
+`build-p4-ubx-rev3-broadcast/pico_time_p4.bin`. For a direct IDF build the
+equivalent setting is `-DP4_NTP_BROADCAST=1`.
+
+The existing NTP task sends an unauthenticated UDP/123 packet about every
+64 seconds to the DHCP subnet's IPv4 broadcast address. Announcements use
+GPS/PPS-qualified stratum 1 time and a software transmit timestamp. The
+root dispersion includes a 5 ms allowance for software transmit timing.
+Broadcast pauses if Ethernet, the IPv4 lease, or qualified GPS/PPS is
+unavailable. Unicast stays available and continues to support qualified RTC
+holdover. Enabled builds report `ntp_broadcast_sent` and
+`ntp_broadcast_errors` in `/api/health`.
+
+Clients need explicit broadcast receive support. Chrony clients continue to
+use unicast, including `xleave`. Check for UDP packets from the P4 with NTP
+version 4 and mode 5 on the appliance's local subnet.
+[RFC 5905 broadcast operation](https://www.rfc-editor.org/rfc/rfc5905.html#section-3) ·
+[Chrony broadcast support](https://chrony-project.org/doc/4.8/chrony.conf.html#broadcast)
 
 ## Ethernet firmware updates (0.3.0+)
 

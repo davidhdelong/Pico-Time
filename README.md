@@ -5,11 +5,12 @@ is available for L76K and UBX testing. The C firmware remains the production
 implementation; review the Rust test limits before flashing.
 
 The **ESP32-P4 PoE Ethernet NTP server** has separate L76K and UBX builds.
-Version **0.12.0** supports hardware PPS capture, bounded PPS phase and frequency
+Version **0.13.0** supports hardware PPS capture, bounded PPS phase and frequency
 tracking, optional DS3231 holdover from its 32.768 kHz output on GPIO2, and
 Ethernet MAC timestamps with interleaved NTP. The local dashboard shows
 GPS-referenced Allan deviation and retains up to 24 hours of timing summaries
-in RAM. Authenticated Ethernet updates use an OTA layout that supports rollback.
+in RAM. An opt-in build also supports NTPv4 broadcasts. Authenticated Ethernet
+updates use an OTA layout that supports rollback.
 
 For P4 wiring, build selection, OTA instructions, and measured chrony results,
 see the [ESP32-P4 guide](esp32_p4_ntp/README.md). The sections below describe

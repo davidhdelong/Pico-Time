@@ -34,6 +34,7 @@
 #include "board.h"
 #include "gnss.h"
 #include "p4_clock.h"
+#include "p4_broadcast.h"
 #include "p4_history.h"
 #include "p4_capture.h"
 #include "p4_ota.h"
@@ -51,6 +52,10 @@ static p4_clock_t clock_state;
 static p4_gnss_t gnss_state;
 static p4_gnss_diagnostics_t gnss_diagnostics;
 static bool link_up, ip_ready;
+#if P4_NTP_BROADCAST
+static uint32_t ntp_broadcast_destination;
+static uint32_t ntp_broadcast_sent, ntp_broadcast_errors;
+#endif
 static bool receiver_configured = !P4_GNSS_UBX;
 static char ip_address[16] = "0.0.0.0";
 static uint64_t position_ns, navigation_ns;
@@ -291,6 +296,10 @@ static void ethernet_event(void *arg, esp_event_base_t base, int32_t id, void *d
     } else if (base == IP_EVENT && id == IP_EVENT_ETH_GOT_IP) {
         ip_event_got_ip_t *e = data;
         snprintf(ip_address, sizeof(ip_address), IPSTR, IP2STR(&e->ip_info.ip));
+#if P4_NTP_BROADCAST
+        ntp_broadcast_destination = htonl(p4_broadcast_address(ntohl(e->ip_info.ip.addr),
+            ntohl(e->ip_info.netmask.addr)));
+#endif
         ip_ready = true;p4_hwntp_set_ip(e->ip_info.ip.addr); ESP_LOGI(TAG, "NTP UDP/123; dashboard http://%s/", ip_address);
     } else if (base == IP_EVENT && id == IP_EVENT_ETH_LOST_IP) {ip_ready=false;p4_hwntp_set_ip(0);}
     xSemaphoreGive(state_mutex);
@@ -497,6 +506,27 @@ static void ntp_process(p4_interleave_t *state,rate_entry_t *rates,int fd,
     p4_interleave_finish(state,&ticket,&view,sent,hw_tx,tx,tx_bound);
     p4_hwntp_record(hw_rx,hw_tx,!hw_rx||(sent&&!hw_tx),raw&&sent&&(!mac_tx),state->basic,state->interleaved);
 }
+#if P4_NTP_BROADCAST
+static void ntp_broadcast_send(int fd) {
+    struct sockaddr_in destination = {.sin_family = AF_INET, .sin_port = htons(123)};
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    if (!link_up || !ip_ready || !ntp_broadcast_destination) {
+        xSemaphoreGive(state_mutex);
+        return;
+    }
+    destination.sin_addr.s_addr = ntp_broadcast_destination;
+    p4_clock_view_t clock = p4_clock_view(&clock_state, now_ns());
+    xSemaphoreGive(state_mutex);
+
+    uint8_t packet[48];
+    if (!p4_broadcast_packet(&clock, packet)) return;
+    bool sent = sendto(fd, packet, sizeof(packet), MSG_DONTWAIT,
+        (struct sockaddr *)&destination, sizeof(destination)) == sizeof(packet);
+    if (sent) __atomic_add_fetch(&ntp_broadcast_sent, 1, __ATOMIC_RELAXED);
+    else __atomic_add_fetch(&ntp_broadcast_errors, 1, __ATOMIC_RELAXED);
+}
+#endif
+
 static void ntp_task(void *arg) {
     (void)arg;static rate_entry_t rates[32];static p4_interleave_t interleave;
     for(;;){
@@ -510,8 +540,22 @@ static void ntp_task(void *arg) {
         if(setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout))!=0){
             close(fd);__atomic_add_fetch(&ntp_errors,1,__ATOMIC_RELAXED);vTaskDelay(pdMS_TO_TICKS(1000));continue;
         }
+#if P4_NTP_BROADCAST
+        int enable_broadcast = 1;
+        bool broadcast_ready = setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &enable_broadcast,
+            sizeof(enable_broadcast)) == 0;
+        if (!broadcast_ready) __atomic_add_fetch(&ntp_broadcast_errors, 1, __ATOMIC_RELAXED);
+        int64_t broadcast_due_us = esp_timer_get_time() + P4_BROADCAST_INTERVAL_S * 1000000LL;
+#endif
         for(;;){
             p4_ota_heartbeat(P4_UPDATE_NTP_LIVE);p4_hwntp_refresh();
+#if P4_NTP_BROADCAST
+            int64_t now_us = esp_timer_get_time();
+            if (broadcast_ready && now_us >= broadcast_due_us) {
+                broadcast_due_us = now_us + P4_BROADCAST_INTERVAL_S * 1000000LL;
+                ntp_broadcast_send(fd);
+            }
+#endif
             p4_net_request_t raw;
             if(p4_hwntp_receive(&raw)){
                 struct sockaddr_in peer={.sin_family=AF_INET,.sin_port=htons(raw.peer_port)};
@@ -788,7 +832,20 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         0u,-1,0u,(unsigned)__atomic_load_n(&signal_reports,__ATOMIC_RELAXED),
         (unsigned)__atomic_load_n(&signal_drops,__ATOMIC_RELAXED),gpio_get_level(P4_RTC_32K),rtc.phase_qualified?"true":"false",(unsigned)rtc.phase_samples,
         (unsigned long long)rtc.capture_bound,(long long)rtc.phase_offset);
-    return extra<0 ? extra : n+extra;
+    if (extra < 0) return extra;
+    n += extra;
+#if P4_NTP_BROADCAST
+    if ((size_t)n >= capacity) return n;
+    /* Replace the final brace and append counters only on enabled builds. */
+    --n;
+    extra = snprintf(body+n, capacity-(size_t)n,
+        ",\"ntp_broadcast_sent\":%u,\"ntp_broadcast_errors\":%u}",
+        (unsigned)__atomic_load_n(&ntp_broadcast_sent, __ATOMIC_RELAXED),
+        (unsigned)__atomic_load_n(&ntp_broadcast_errors, __ATOMIC_RELAXED));
+    if (extra < 0) return extra;
+    n += extra;
+#endif
+    return n;
 }
 static int build_health_body(char *body,size_t capacity) {
     xSemaphoreTake(status_mutex,portMAX_DELAY);

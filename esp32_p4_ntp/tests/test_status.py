@@ -21,6 +21,8 @@ static p4_net_stats_t p4_hwntp_stats(void){return (p4_net_stats_t){.supported=tr
 #include "timezone_lookup.h"
 #include "generated/timezone_data.h"
 #define P4_GNSS_UBX 1
+#define P4_NTP_BROADCAST 1
+static uint32_t ntp_broadcast_sent=4,ntp_broadcast_errors=1;
 typedef struct {const char *version;} esp_app_desc_t;
 static const esp_app_desc_t *esp_app_get_description(void){static const esp_app_desc_t d={"0.11.0"};return &d;}
 #define portMAX_DELAY 0
@@ -94,6 +96,7 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
                     'generated/timezone_data.c', '-lm', '-o', str(exe)], cwd=root, check=True)
     rows = [json.loads(line) for line in subprocess.check_output([str(exe)], text=True).splitlines()]
     nav, stale, locked, holdover, unavailable, stable, expired = rows
+    assert all(r['ntp_broadcast_sent']==4 and r['ntp_broadcast_errors']==1 for r in rows)
     assert nav['stability_adev_ppb']==[None]*4
     assert locked['stability_adev_ppb'][:2]==[0,0] and locked['stability_adev_ppb'][2:]==[None,None]
     assert stable['stability_tau_s']==[1,10,100,1000] and stable['stability_adev_ppb']==[0]*4
