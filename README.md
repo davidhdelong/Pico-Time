@@ -4,26 +4,16 @@ A separate [experimental Rust Pico 2 W firmware](rust_pico_time/README.md)
 is available for L76K and UBX testing. The C firmware remains the production
 implementation; review the Rust test limits before flashing.
 
-An **ESP32-P4 PoE Ethernet NTP server** port, with separate L76K and
-UBX receiver builds, is available in [esp32_p4_ntp](esp32_p4_ntp/README.md).
-It includes a local dashboard, hardware PPS capture, optional DS3231 holdover,
-authenticated Ethernet firmware uploads with rollback (0.3.0+, one USB
-migration required), and MAC hardware/interleaved NTP support (0.4.0+,
-hardware accuracy tests pending), plus expanded receiver/dashboard diagnostics
-and adaptive GNSS/PPS association (0.5.0+). Version 0.6.0 adds a bounded,
-validation-gated online frequency learner over the existing UTC/PPS servo;
-0.7.0 uses the RTC’s 32.768 kHz output on GPIO2 for qualified holdover,
-with SQW disabled. Version 0.8.0 refines timer/Ethernet clock mapping, adds
-validity-gated GPS pulse correction, and carries fractional servo updates.
-Version 0.8.1 reconstructs delayed RTC counter edges and distinguishes receiver
-correction unavailability from timing faults. Version 0.9.0 reorganizes the
-monitoring dashboard around sync health, holdover readiness and frequency
-tracking, with the full diagnostics available on demand. Version 0.10.0 adds
-GPS-referenced Allan deviation and validated, bounded adaptive filtering.
-Version 0.11.0 adds bounded PPS phase tracking with separate raw diagnostics;
-see the [phase-filter validation notes](docs/esp32-p4-phase-filter.md).
-Consult its wiring, silicon revision selection and
-feature limits before flashing.
+The **ESP32-P4 PoE Ethernet NTP server** has separate L76K and UBX builds.
+Version **0.12.0** supports hardware PPS capture, bounded PPS phase and frequency
+tracking, optional DS3231 holdover from its 32.768 kHz output on GPIO2, and
+Ethernet MAC timestamps with interleaved NTP. The local dashboard shows
+GPS-referenced Allan deviation and retains up to 24 hours of timing summaries
+in RAM. Authenticated Ethernet updates use an OTA layout that supports rollback.
+
+For P4 wiring, build selection, OTA instructions, and measured chrony results,
+see the [ESP32-P4 guide](esp32_p4_ntp/README.md). The sections below describe
+the Pico 2 W C firmware.
 
 Reads NMEA sentences from the Waveshare L76K GPS module over UART and prints
 parsed GPS stats (fix, satellites, HDOP, altitude, lat/lon, speed, time/date)

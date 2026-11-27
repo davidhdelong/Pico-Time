@@ -292,10 +292,9 @@ bash esp32_p4_ntp/tools/build.sh ubx rev3
 silicon versions, not PCB version labels. ESP-IDF 6 requires distinct binaries
 for the two families. Check the chip revision before choosing a flash image.
 The previously tested board is silicon **3.2**, which uses `rev3`.
-Version 0.4.0 has passed host tests and authenticated OTA installation on
-that rev3.2 board, including live GPS/PPS/RTC, MAC RX/TX capture and chrony 4.8
-interleaved NTP. Load/independent accuracy and failed-boot rollback tests
-remain pending; see the 0.4.0 verification notes. [Espressif chip revision configuration](https://github.com/espressif/esp-idf/blob/v6.0.1/components/esp_hw_support/port/esp32p4/Kconfig.hw_support).
+Version 0.12.0 was deployed over authenticated OTA to that UBX rev3.2 board.
+Live checks covered GPS/PPS lock, RTC qualification, MAC timestamps, chrony
+interleaving, and NTP service during repeated history requests. [Espressif chip revision configuration](https://github.com/espressif/esp-idf/blob/v6.0.1/components/esp_hw_support/port/esp32p4/Kconfig.hw_support).
 
 Outputs live under `build-p4-<receiver>-<silicon>/`. Defaults use DIO, 40 MHz,
 a conservative 4 MB flash layout, no PSRAM, and no credential files. The
@@ -314,7 +313,7 @@ required settings in an existing build configuration.
 
 ## Hardware packet timestamps and interleaved NTP (0.4.0+)
 
-P4 firmware 0.4.0 configures the Ethernet MAC's experimental IEEE1588 timestamp
+The P4 configures the Ethernet MAC's experimental IEEE 1588 timestamp
 API for all receive frames and hardware transmit capture. **It does not serve
 PTP**, and requires no additional GPS/RTC wires. IPv4 unicast NTP requests use
 a bounded Ethernet-to-NTP queue, preserving the driver receive timestamp.
@@ -326,9 +325,10 @@ Ethernet transmit mutex.
 
 The MAC clock is initialized once to a free-running epoch, not stepped to UTC.
 The NTP worker brackets eight MAC-clock reads with GPTimer reads every 250 ms
-and selects the narrowest bracket. Two recent observations form an affine
-MAC-to-GPTimer mapping. Excessively wide samples, resets, implausible ratios,
-stale mappings and excessive estimated error disable hardware use. Packet
+and selects the narrowest bracket. A fit over up to 32 recent observations
+maps MAC timestamps to GPTimer time. Excessively wide samples, resets,
+implausible ratios, stale mappings and excessive estimated error disable
+hardware use. Packet
 conversion then uses a current immutable snapshot of the GPS/RTC-disciplined
 UTC clock. Queued timestamps never rewind shared discipline/holdover state.
 The mapping error is estimated; it is not a hardware cross-capture guarantee.
@@ -343,7 +343,7 @@ expiry/eviction and insufficient clock quality fall back to basic NTP rather
 than inventing a hardware timestamp. NTPv3 clients receive basic v3 replies;
 NTPv4 clients negotiate interleaving implicitly.
 
-Chrony client example, after installing 0.4.0:
+Example chrony configuration for a server at 10.254.0.11:
 
 ```conf
 server 10.254.0.11 iburst xleave
@@ -369,27 +369,51 @@ The displayed clock uncertainty still describes UTC discipline. NTP root
 dispersion additionally includes mapping error and the retained transmit
 stamp's uncertainty. MAC timestamps remove software packet-processing jitter;
 they do not remove GPS/clock-model error, uncalibrated PHY latency, switches,
-network asymmetry or client-side timestamp error. No nanosecond absolute
-accuracy or measured improvement is claimed before device/load tests.
+network asymmetry or client-side timestamp error. Measuring absolute UTC
+accuracy requires an independently calibrated reference.
 
 Host tests cover frame checksums and malformed inputs, affine mapping,
 immutable UTC conversion, cookie matching/replay/expiry/eviction/collisions,
 receiver/quality/failure cases, Ethernet callback buffer ownership and a real
 isolated `chronyd -x` client. Run the optional chrony interoperability test with
 `python3 esp32_p4_ntp/tests/test_chrony.py`; it uses loopback/private runtime
-files and does not set the host clock. Live MAC RX/TX capture and real-client interleaving have been verified on
-the UBX rev3.2 board after OTA installation. Independent accuracy and load
-benchmarks remain pending. See
-[the 0.4.0 build handoff](../docs/esp32-p4-hwntp-build.md).
+files and does not set the host clock. Live MAC RX/TX capture and chrony
+interleaving have been verified on the UBX rev3.2 board after OTA installation.
+See the
+[hardware timestamp build handoff](../docs/esp32-p4-hwntp-build.md).
+
+### Wired chrony snapshot
+
+On November 27, 2026, a wired chrony client selected the UBX P4 as its
+stratum-1 GPS source. Its last eight polls had replies (reach 377), and
+`chronyc ntpdata` reported `Interleaved: Yes` with kernel timestamps on the
+client. The source fit covered 388 seconds.
+
+| Measurement | Reading |
+| --- | ---: |
+| Client tracking RMS offset | 1.05 µs |
+| Latest measured offset magnitude | 1.86 µs |
+| Source sample standard deviation | 1.62 µs |
+| Round-trip peer delay | 88 µs |
+| Client poll interval | 64 s |
+| Latest source sample estimated error | ±167 µs |
+
+These figures describe one client and network path. The offset and sample
+spread describe tracking relative to the selected server. The estimated
+error includes the source's reported uncertainty and the network delay
+allowance. Absolute UTC accuracy requires independent calibration.
 
 ## Ethernet firmware updates (0.3.0+)
 
 The initial transition from 0.2.x needs **one USB flash of the factory image**.
 It installs an OTA-aware bootloader and a new partition table. Application
 images now start at **0x20000**, not the old 0x10000. Do not write an app-only
-0.3.0 image over the old layout. The UBX rev3 image has passed USB boot/GPS/PPS/RTC verification on the
-previously identified rev3.2 board. Ethernet upload and rollback hardware
-tests are still pending; see [the release verification notes](../docs/esp32-p4-ota-build.md).
+0.3.0 image over the old layout. USB boot, GPS/PPS, and RTC operation have
+been verified on the UBX rev3.2 board. Authenticated Ethernet uploads and startup confirmation have
+also been verified on that board. Rollback decisions are covered by host tests.
+A deliberately failed boot or power-loss rollback has yet to be exercised on
+the physical device. See the
+[OTA release verification notes](../docs/esp32-p4-ota-build.md).
 
 The 4 MB layout contains unchanged NVS/PHY regions, OTA selection data at
 0x10000, and two 1,966,080-byte slots: `ota_0` at 0x20000 and `ota_1` at
@@ -468,13 +492,14 @@ faults. With an RTC attached, verify `rtc_present`, `rtc_calendar_valid`, `rtc_3
 and eventually `rtc_qualified`; the dashboard shows Learning/Qualified and any
 oscillator-stop condition. Optional `rtc_32k_present` and `rtc_32k_qualified`
 distinguish signal presence from the longer frequency qualification. Allow
-roughly 90 seconds of good PPS/SQW for initial SQW qualification and over four
-minutes for the four 64-second 32 kHz blocks. Actual acquisition can take longer.
+about six minutes of uninterrupted GPS/PPS and 32 kHz input. The RTC needs
+PPS settling, four 64-report frequency blocks, and 32 UTC alignment samples.
 Then test PPS and UART loss/recovery and Ethernet disconnect/reconnect. After
 qualified GNSS is lost, expect HOLDOVER, stratum 2 / `RTC `, and increasing
-`holdover_age_s` / `holdover_error_ns`. Without a qualified RTC, or after SQW loss
-or error-budget expiry, expect unsynchronized LI=3 / stratum 16.
-Physical PoE/link/timing behavior and end-to-end NTP accuracy remain unverified.
+`holdover_age_s` / `holdover_error_ns`. Without a qualified RTC, or after loss
+of the 32 kHz input or error-budget expiry, expect unsynchronized LI=3 /
+stratum 16. Holdover and GPS recovery are covered by host tests. A controlled
+physical GPS outage and independent UTC accuracy measurement remain open.
 
 ## Tests
 
