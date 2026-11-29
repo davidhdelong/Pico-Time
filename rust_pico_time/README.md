@@ -28,10 +28,17 @@ Physical WWVB reception remains to be verified.
 
 ## Current compatibility build
 
-**0.3.1-rust-test** with WWVB is running on the L76K. The user confirmed that
-its PPS-driven LED and display colon blink together and align with the other
-appliance. The WWVB schedule was exercised with the current time outside the
-configured window. See [VALIDATION.md](VALIDATION.md) for the live results.
+**0.3.2-rust-test** serves a build-time gzip copy of the dashboard to clients
+that accept gzip. The plain HTML remains available for other clients.
+The HTTP workers use larger send queues and allow four seconds for a
+response to complete. Health JSON breaks down `http_errors` into accept,
+request timeout, request I/O, health formatting, response timeout and
+response I/O counters. The L76K is running this build with WWVB support.
+See [VALIDATION.md](VALIDATION.md) for the live results.
+
+On **0.3.1-rust-test**, the user confirmed that the PPS-driven LED and display
+colon blinked together and aligned with the other appliance. The WWVB schedule
+was exercised with the current time outside the configured window.
 
 Timing, GNSS, RTC and the display run on core 0. Wi-Fi, HTTP, NTP and radio
 LED commands run on core 1. Owned timing snapshots cross a nonblocking three-buffer
@@ -253,7 +260,7 @@ Physical BOOTSEL remains the required recovery/update workflow for this project.
 do not use host reset commands in place of the AGENTS.md BOOTSEL requirement. The Wi-Fi radio uses its hardware MAC, so an existing DHCP
 reservation should still apply (`10.254.0.10` L76K, `.11` UBX); confirm the lease.
 
-1. Open `/api/health` and confirm `firmware: 0.3.1-rust-test` and the receiver.
+1. Open `/api/health` and confirm `firmware: 0.3.2-rust-test` and the receiver.
 2. Wait for `pps_present`, `gps_fix`, `clock_state: LOCKED` and `stratum: 1`.
    Confirm local zone and timezone database versions in the dashboard.
 3. Query UDP/123 from the existing chrony host. Confirm replies show the GPS
@@ -358,7 +365,7 @@ After flashing the L76K, run:
 
 ```sh
 python3 rust_pico_time/tools/check_http.py 10.254.0.10 \
-  --expect-version 0.3.1-rust-test \
+  --expect-version 0.3.2-rust-test \
   --output build/rust-pico-time/l76k-http-compatibility.json
 ```
 

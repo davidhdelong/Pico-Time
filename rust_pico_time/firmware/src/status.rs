@@ -37,7 +37,7 @@ pub(crate) struct State {
     pub(crate) ntp_errors: u64,
     pub(crate) ntp_limited: u64,
     pub(crate) ntp_malformed: u64,
-    pub(crate) http_errors: u64,
+    pub(crate) http_failures: pico_time_core::http_request::HttpFailures,
     pub(crate) http_requests: u64,
     pub(crate) gps_checksum_errors: u64,
     pub(crate) ip_address: [u8; 4],
@@ -134,7 +134,7 @@ impl State {
             ntp_errors: 0,
             ntp_limited: 0,
             ntp_malformed: 0,
-            http_errors: 0,
+            http_failures: pico_time_core::http_request::HttpFailures::ZERO,
             http_requests: 0,
             gps_checksum_errors: 0,
             ip_address: [0; 4],
@@ -234,7 +234,7 @@ pub(crate) fn health(
     let pps = s.clock.last_pps != 0 && t.saturating_sub(s.clock.last_pps) < 1_500_000_000;
     let gps = s.clock.last_utc_message_ns != 0
         && t.saturating_sub(s.clock.last_utc_message_ns) <= 10_000_000_000;
-    write!(out,"{{\"firmware\":\"{version}-rust-test\",\"receiver\":\"{receiver}\",\"experimental\":true,\"uptime_seconds\":{},\"clock_state\":\"{status}\",\"gps_fix\":{gps},\"pps_present\":{pps},\"stratum\":{},\"utc_epoch\":{utc},\"uncertainty_ns\":{},\"phase_ns\":{},\"frequency_ppb\":{:.3},\"pps_count\":{},\"accepted_fixes\":{},\"rejected_fixes\":{},\"rtc_present\":{},\"rtc_osf\":{},\"rtc_aging\":{},\"rtc_temperature_c\":{:.2},\"rtc_qualified\":{},\"rtc_samples\":{},\"rtc_jitter_ns\":{},\"rtc_32k_present\":{},\"rtc_32k_qualified\":{},\"rtc_32k_reports\":{},\"rtc_32k_hz\":{:.6},\"ntp_requests\":{},\"ntp_responses\":{},\"ntp_errors\":{},\"ntp_rate_limited\":{},\"http_errors\":{},\"wifi_joins\":{},\"timezone_db\":\"{}\",\"timezone_boundaries\":\"{}\",\"timezone\":\"{}\",\"local_time\":\"{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{sec:02}\"}}",t/1_000_000_000,s.clock.stratum(t),s.clock.uncertainty_ns(t),s.clock.phase_ns,s.clock.frequency_ppb,s.clock.pulses,s.clock.fixes,s.clock.rejected,s.rtc_present,s.rtc_osf,s.rtc_aging,s.rtc_temperature,s.clock.rtc_qualified(t),s.clock.rtc_samples,s.clock.rtc_jitter_ns,s.signal.present(t),s.signal.qualified(t),s.signal.reports,s.signal.frequency_hz,s.ntp_requests,s.ntp_responses,s.ntp_errors,s.ntp_limited,s.http_errors,s.wifi_joins,timezone::TZDB_VERSION,timezone::TZ_BOUNDARY_VERSION,timezone::name(zone))?;
+    write!(out,"{{\"firmware\":\"{version}-rust-test\",\"receiver\":\"{receiver}\",\"experimental\":true,\"uptime_seconds\":{},\"clock_state\":\"{status}\",\"gps_fix\":{gps},\"pps_present\":{pps},\"stratum\":{},\"utc_epoch\":{utc},\"uncertainty_ns\":{},\"phase_ns\":{},\"frequency_ppb\":{:.3},\"pps_count\":{},\"accepted_fixes\":{},\"rejected_fixes\":{},\"rtc_present\":{},\"rtc_osf\":{},\"rtc_aging\":{},\"rtc_temperature_c\":{:.2},\"rtc_qualified\":{},\"rtc_samples\":{},\"rtc_jitter_ns\":{},\"rtc_32k_present\":{},\"rtc_32k_qualified\":{},\"rtc_32k_reports\":{},\"rtc_32k_hz\":{:.6},\"ntp_requests\":{},\"ntp_responses\":{},\"ntp_errors\":{},\"ntp_rate_limited\":{},\"http_errors\":{},\"wifi_joins\":{},\"timezone_db\":\"{}\",\"timezone_boundaries\":\"{}\",\"timezone\":\"{}\",\"local_time\":\"{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{sec:02}\"}}",t/1_000_000_000,s.clock.stratum(t),s.clock.uncertainty_ns(t),s.clock.phase_ns,s.clock.frequency_ppb,s.clock.pulses,s.clock.fixes,s.clock.rejected,s.rtc_present,s.rtc_osf,s.rtc_aging,s.rtc_temperature,s.clock.rtc_qualified(t),s.clock.rtc_samples,s.clock.rtc_jitter_ns,s.signal.present(t),s.signal.qualified(t),s.signal.reports,s.signal.frequency_hz,s.ntp_requests,s.ntp_responses,s.ntp_errors,s.ntp_limited,s.http_failures.total(),s.wifi_joins,timezone::TZDB_VERSION,timezone::TZ_BOUNDARY_VERSION,timezone::name(zone))?;
     // Keep the new diagnostics separate from the legacy test payload until
     // the full C health schema is ported. No timekeeping calls into timezone code.
     let indicator = Indicators::snapshot(&s.clock, t);
@@ -376,6 +376,10 @@ pub(crate) fn health(
     let lon = position.map_or(0., |p| p.longitude_e7 as f64 / 1e7);
     write!(out,",\"build\":\"{rustc}\",\"fix\":{nav_fix},\"sats\":{satellites},\"lat\":{lat:.6},\"lon\":{lon:.6},\"lat_ok\":{},\"lon_ok\":{},\"gps_checksum_errors\":{},\"gps_rejected_fixes\":{},\"http_requests\":{},\"ip\":\"{}.{}.{}.{}\",\"uptime_s\":{},\"wifi_link\":{},\"wifi_reconnects\":{},\"wifi_reconnect_failures\":{}",
         position.is_some(),position.is_some(),s.gps_checksum_errors,s.clock.rejected,s.http_requests,s.ip_address[0],s.ip_address[1],s.ip_address[2],s.ip_address[3],t/1_000_000_000,s.wifi_link,s.wifi_joins.saturating_sub(1),s.wifi_join_failures)?;
+    let http = s.http_failures;
+    write!(out, ",\"http_accept_errors\":{},\"http_request_timeouts\":{},\"http_request_io_errors\":{},\"http_health_format_errors\":{},\"http_response_timeouts\":{},\"http_response_io_errors\":{}",
+        http.accept, http.request_timeout, http.request_io, http.health_format,
+        http.response_timeout, http.response_io)?;
     let rule = timezone::offset(zone, utc);
     let offset = rule.map_or(0, |v| v.0);
     let magnitude = offset.unsigned_abs();

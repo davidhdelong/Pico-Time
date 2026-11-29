@@ -1,6 +1,40 @@
 //! Bounded request-line routing and streaming header completion, matching C.
 use crate::wwvb::Schedule;
 
+#[derive(Clone, Copy, Default)]
+pub struct HttpFailures {
+    pub accept: u64,
+    pub request_timeout: u64,
+    pub request_io: u64,
+    pub health_format: u64,
+    pub response_timeout: u64,
+    pub response_io: u64,
+}
+
+impl HttpFailures {
+    pub const ZERO: Self = Self {
+        accept: 0,
+        request_timeout: 0,
+        request_io: 0,
+        health_format: 0,
+        response_timeout: 0,
+        response_io: 0,
+    };
+
+    pub fn total(self) -> u64 {
+        [
+            self.accept,
+            self.request_timeout,
+            self.request_io,
+            self.health_format,
+            self.response_timeout,
+            self.response_io,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+}
+
 pub const HEADER_LIMIT: u16 = 4096;
 pub const LINE_CAPACITY: usize = 159; // C's 160-byte string, excluding NUL.
 
@@ -12,12 +46,13 @@ pub enum Route {
     NotFound = 3,
     BadRequest = 4,
     Wwvb(Schedule) = 5,
+    DashboardGzip = 6,
 }
 
 impl Route {
     pub const fn code(self) -> u8 {
         match self {
-            Self::Dashboard => 1,
+            Self::Dashboard | Self::DashboardGzip => 1,
             Self::Health => 2,
             Self::NotFound => 3,
             Self::BadRequest => 4,
@@ -34,6 +69,10 @@ pub struct Decoder {
     bytes: u16,
     tail: u32,
     result: Option<Route>,
+    route: Route,
+    header_too_long: bool,
+    gzip_allowed: bool,
+    gzip_denied: bool,
 }
 impl Default for Decoder {
     fn default() -> Self {
@@ -53,6 +92,10 @@ impl Decoder {
             bytes: 0,
             tail: 0,
             result: None,
+            route: Route::NotFound,
+            header_too_long: false,
+            gzip_allowed: false,
+            gzip_denied: false,
         }
     }
     pub fn feed(&mut self, chunk: &[u8]) -> Option<Route> {
@@ -69,11 +112,25 @@ impl Decoder {
                 }
                 self.line[self.line_len as usize] = byte;
                 self.line_len += 1;
-                self.line_done = self.tail & 0xffff == 0x0d0a;
-                if !self.line_done && self.line_len as usize == LINE_CAPACITY {
+                if self.tail & 0xffff == 0x0d0a {
+                    self.line_done = true;
+                    let line = &self.line[..self.line_len as usize];
+                    self.route = if line.starts_with(b"GET /api/health ") {
+                        Route::Health
+                    } else if line.starts_with(b"GET / ") || line.starts_with(b"GET /index.html ") {
+                        Route::Dashboard
+                    } else if self.wwvb_enabled && line.starts_with(b"PUT /api/wwvb/") {
+                        Schedule::parse_request(line).map_or(Route::BadRequest, Route::Wwvb)
+                    } else {
+                        Route::NotFound
+                    };
+                    self.line_len = 0;
+                } else if self.line_len as usize == LINE_CAPACITY {
                     self.result = Some(Route::BadRequest);
                     return self.result;
                 }
+            } else if self.route == Route::Dashboard {
+                self.encoding_header_byte(byte);
             }
             // C rejects at >=4096, including a terminator ending at byte 4096.
             if self.bytes >= HEADER_LIMIT {
@@ -81,19 +138,74 @@ impl Decoder {
                 return self.result;
             }
             if self.tail == 0x0d0a0d0a {
-                let line = &self.line[..self.line_len as usize];
-                self.result = Some(if line.starts_with(b"GET /api/health ") {
-                    Route::Health
-                } else if line.starts_with(b"GET / ") || line.starts_with(b"GET /index.html ") {
-                    Route::Dashboard
-                } else if self.wwvb_enabled && line.starts_with(b"PUT /api/wwvb/") {
-                    Schedule::parse_request(line).map_or(Route::BadRequest, Route::Wwvb)
-                } else {
-                    Route::NotFound
-                });
+                let route =
+                    if self.route == Route::Dashboard && self.gzip_allowed && !self.gzip_denied {
+                        Route::DashboardGzip
+                    } else {
+                        self.route
+                    };
+                self.result = Some(route);
                 return self.result;
             }
         }
         None
+    }
+
+    fn encoding_header_byte(&mut self, byte: u8) {
+        if self.tail & 0xffff != 0x0d0a {
+            if self.line_len as usize == LINE_CAPACITY {
+                self.header_too_long = true;
+            } else {
+                self.line[self.line_len as usize] = byte;
+                self.line_len += 1;
+            }
+            return;
+        }
+
+        // The buffer includes the CR, but not the LF.
+        let line = &self.line[..self.line_len as usize];
+        self.line_len = 0;
+        let truncated = core::mem::take(&mut self.header_too_long);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return;
+        };
+        if !line[..colon].eq_ignore_ascii_case(b"accept-encoding") {
+            return;
+        }
+        if truncated {
+            self.gzip_denied = true;
+            return;
+        }
+        for entry in line[colon + 1..].split(|&b| b == b',') {
+            let mut parts = entry.splitn(2, |&b| b == b';');
+            let coding = parts.next().unwrap_or_default().trim_ascii();
+            if coding.eq_ignore_ascii_case(b"gzip") {
+                if parts.next().is_none_or(positive_gzip_quality) {
+                    self.gzip_allowed = true;
+                } else {
+                    self.gzip_denied = true;
+                }
+            }
+        }
+    }
+}
+
+fn positive_gzip_quality(parameter: &[u8]) -> bool {
+    let bytes = parameter.trim_ascii();
+    if bytes.len() < 3 || !bytes[..2].eq_ignore_ascii_case(b"q=") {
+        return false;
+    }
+    match &bytes[2..] {
+        b"1" => true,
+        [whole @ (b'0' | b'1'), b'.', digits @ ..]
+            if digits.len() <= 3 && digits.iter().all(u8::is_ascii_digit) =>
+        {
+            if *whole == b'1' {
+                digits.iter().all(|&digit| digit == b'0')
+            } else {
+                digits.iter().any(|&digit| digit != b'0')
+            }
+        }
+        _ => false,
     }
 }

@@ -11,7 +11,7 @@ pub struct Counters {
     pub ntp_errors: u64,
     pub ntp_limited: u64,
     pub ntp_malformed: u64,
-    pub http_errors: u64,
+    pub http_failures: pico_time_core::http_request::HttpFailures,
     pub http_requests: u64,
     pub ip_address: [u8; 4],
     pub wifi_link: bool,
@@ -36,7 +36,7 @@ impl Counters {
             ntp_errors: 0,
             ntp_limited: 0,
             ntp_malformed: 0,
-            http_errors: 0,
+            http_failures: pico_time_core::http_request::HttpFailures::ZERO,
             http_requests: 0,
             ip_address: [0; 4],
             wifi_link: false,
@@ -60,7 +60,7 @@ impl Counters {
         s.ntp_errors = self.ntp_errors;
         s.ntp_limited = self.ntp_limited;
         s.ntp_malformed = self.ntp_malformed;
-        s.http_errors = self.http_errors;
+        s.http_failures = self.http_failures;
         s.http_requests = self.http_requests;
         s.ip_address = self.ip_address;
         s.wifi_link = self.wifi_link;

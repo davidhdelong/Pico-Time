@@ -13,7 +13,7 @@ use core::fmt::Write as _;
 use embassy_executor::Spawner;
 use embassy_futures::select::{select3, Either3};
 use embassy_net::{
-    tcp::TcpSocket,
+    tcp::{State as TcpState, TcpSocket},
     udp::{PacketMetadata, UdpSocket},
     Stack, StackResources,
 };
@@ -260,31 +260,48 @@ async fn health_broadcast_task(stack: Stack<'static>) {
     }
 }
 
+async fn abort_http(socket: &mut TcpSocket<'_>) {
+    socket.abort();
+    // Give the network runner time to send the reset before Drop removes
+    // the socket. Bound the wait so a broken link cannot tie up a listener.
+    let _ = with_timeout(Duration::from_millis(100), socket.flush()).await;
+}
+
 #[embassy_executor::task(pool_size = 8)]
 async fn http_task(stack: Stack<'static>) {
     let mut rx = [0; 1024];
-    let mut tx = [0; 2048];
+    // An entire compressed dashboard fits in one send queue, leaving TCP free
+    // to send multiple segments while acknowledgements come back.
+    let mut tx = [0; 6144];
     loop {
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
-        socket.set_timeout(Some(Duration::from_secs(3)));
+        socket.set_timeout(Some(Duration::from_secs(5)));
+        socket.set_nagle_enabled(false);
         if socket.accept(HTTP_SERVER_PORT).await.is_err() {
-            update(|s| s.http_errors += 1);
+            update(|s| s.http_failures.accept += 1);
             continue;
         }
-        let route =
-            match with_timeout(Duration::from_secs(3), http_request::receive(&mut socket, cfg!(feature = "wwvb"))).await {
-                Ok(Ok(Some(route))) => route,
-                Ok(Ok(None)) => {
-                    socket.close();
-                    let _ = with_timeout(Duration::from_secs(1), socket.flush()).await;
-                    continue;
-                }
-                _ => {
-                    update(|s| s.http_errors += 1);
-                    socket.abort();
-                    continue;
-                }
-            };
+        let route = match with_timeout(
+            Duration::from_secs(3),
+            http_request::receive(&mut socket, cfg!(feature = "wwvb")),
+        )
+        .await
+        {
+            Ok(Ok(Some(route))) => route,
+            Ok(Ok(None)) => {
+                socket.close();
+                let _ = with_timeout(Duration::from_secs(1), socket.flush()).await;
+                continue;
+            }
+            result => {
+                update(|s| match result {
+                    Err(_) => s.http_failures.request_timeout += 1,
+                    _ => s.http_failures.request_io += 1,
+                });
+                abort_http(&mut socket).await;
+                continue;
+            }
+        };
         update(|s| s.http_requests = s.http_requests.saturating_add(1));
         let snapshot = snapshot();
         let mut json = heapless::String::<HEALTH_CAPACITY>::new();
@@ -300,16 +317,18 @@ async fn http_task(stack: Stack<'static>) {
                     rustc: env!("PICO_RUSTC_VERSION"),
                 },
                 &mut json,
-            ).and_then(|()| {
+            )
+            .and_then(|()| {
                 #[cfg(feature = "wwvb")]
                 {
                     json.pop();
                     crate::wwvb::append_health(&mut json)?;
                 }
                 Ok(())
-            }).is_err()
+            })
+            .is_err()
             {
-                update(|s| s.http_errors += 1);
+                update(|s| s.http_failures.health_format += 1);
                 json.clear();
                 let _ = json.push_str("{\"error\":\"Health snapshot too large\"}");
                 (
@@ -320,6 +339,12 @@ async fn http_task(stack: Stack<'static>) {
             } else {
                 ("200 OK", "application/json", json.as_bytes())
             }
+        } else if route == Route::DashboardGzip {
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                include_bytes!(concat!(env!("OUT_DIR"), "/dashboard.html.gz")).as_slice(),
+            )
         } else if route == Route::Dashboard {
             (
                 "200 OK",
@@ -346,19 +371,34 @@ async fn http_task(stack: Stack<'static>) {
             ("404 Not Found", "text/plain", b"Not found\n".as_slice())
         };
         let mut header = heapless::String::<256>::new();
-        let _=write!(header,"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",body.len());
-        let result = with_timeout(Duration::from_secs(3), async {
+        let encoding = match route {
+            Route::DashboardGzip => "Vary: Accept-Encoding\r\nContent-Encoding: gzip\r\n",
+            Route::Dashboard => "Vary: Accept-Encoding\r\n",
+            _ => "",
+        };
+        let _ = write!(
+            header,
+            "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n{encoding}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let result = with_timeout(Duration::from_secs(4), async {
             socket.write_all(header.as_bytes()).await?;
             socket.write_all(body).await?;
             socket.flush().await
         })
         .await;
-        if !matches!(result, Ok(Ok(()))) {
-            update(|s| s.http_errors += 1);
-            socket.abort();
-        } else {
-            socket.close();
-            let _ = with_timeout(Duration::from_secs(1), socket.flush()).await;
+        match result {
+            Ok(Ok(())) if socket.state() != TcpState::Closed => {
+                socket.close();
+                let _ = with_timeout(Duration::from_secs(1), socket.flush()).await;
+            }
+            result => {
+                update(|s| match result {
+                    Err(_) => s.http_failures.response_timeout += 1,
+                    _ => s.http_failures.response_io += 1,
+                });
+                abort_http(&mut socket).await;
+            }
         }
     }
 }

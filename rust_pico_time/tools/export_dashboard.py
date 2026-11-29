@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the same offline dashboard literal as the C receiver variant."""
 import ast
+import gzip
 from pathlib import Path
 import re
 import subprocess
@@ -26,4 +27,6 @@ if __name__=='__main__':
     source,variant,output,*options=sys.argv[1:]
     assert options in ([], ['--wwvb'])
     assert variant in ('l76k','ubx')
-    Path(output).write_text(render(Path(source).read_text(),variant=='ubx',bool(options)))
+    html = render(Path(source).read_text(), variant == 'ubx', bool(options)).encode()
+    Path(output).write_bytes(html)
+    Path(output + '.gz').write_bytes(gzip.compress(html, mtime=0))

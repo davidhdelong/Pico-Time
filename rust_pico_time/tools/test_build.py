@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Private configuration import regression tests; use synthetic values only."""
+import gzip
 import os
 from itertools import product
 from pathlib import Path
@@ -14,6 +15,7 @@ import verify_gpio_irq
 import export_dashboard
 import health_schema
 import subprocess
+import sys
 
 
 class RuntimeConfigurationTests(unittest.TestCase):
@@ -142,6 +144,14 @@ class DashboardExportTests(unittest.TestCase):
                 self.assertEqual('WWVB radio-clock output' in actual,wwvb)
                 self.assertEqual('/api/wwvb/' in actual,wwvb)
                 self.assertNotIn('<script src=',actual)
+                html = Path(tmp) / 'dashboard.html'
+                subprocess.run([sys.executable, export_dashboard.__file__, str(build.ROOT / 'main.c'),
+                                'ubx' if ubx else 'l76k', str(html), *(['--wwvb'] if wwvb else [])],
+                               check=True)
+                compressed = html.with_suffix('.html.gz').read_bytes()
+                self.assertEqual(html.read_bytes(), expected)
+                self.assertEqual(gzip.decompress(compressed), expected)
+                self.assertLessEqual(len(compressed) + 256, 6144)
 
 
 class MemoryLayoutTests(unittest.TestCase):

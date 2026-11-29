@@ -1,5 +1,44 @@
 use pico_time_core::http_request::{Decoder, Route, HEADER_LIMIT, LINE_CAPACITY};
 use std::sync::Mutex;
+
+#[test]
+fn dashboard_negotiates_gzip_across_streamed_headers() {
+    for (headers, expected) in [
+        (
+            "aCcEpT-eNcOdInG: br, GZip, deflate\r\n",
+            Route::DashboardGzip,
+        ),
+        ("Accept-Encoding: gzip;q=0.125\r\n", Route::DashboardGzip),
+        ("Accept-Encoding: gzip;q=1.000\r\n", Route::DashboardGzip),
+        ("Accept-Encoding: gzip;q=0.000, *\r\n", Route::Dashboard),
+        ("Accept-Encoding: x-gzip, br\r\n", Route::Dashboard),
+        ("Accept-Encoding: gzip;q=1.001\r\n", Route::Dashboard),
+        (
+            "Accept-Encoding: gzip\r\nAccept-Encoding: gzip;q=0\r\n",
+            Route::Dashboard,
+        ),
+        ("X-Accept-Encoding: gzip\r\n", Route::Dashboard),
+    ] {
+        let message = format!("GET / HTTP/1.1\r\n{headers}\r\n");
+        for width in 1..=message.len() {
+            let mut decoder = Decoder::new();
+            assert_eq!(
+                message
+                    .as_bytes()
+                    .chunks(width)
+                    .find_map(|chunk| decoder.feed(chunk)),
+                Some(expected),
+                "headers={headers:?}, width={width}"
+            );
+        }
+    }
+    let mut decoder = Decoder::new();
+    assert_eq!(
+        decoder.feed(b"GET /api/health HTTP/1.1\r\nAccept-Encoding: gzip\r\n\r\n"),
+        Some(Route::Health)
+    );
+}
+
 static C_REFERENCE: Mutex<()> = Mutex::new(());
 unsafe extern "C" {
     fn http_reference_reset();

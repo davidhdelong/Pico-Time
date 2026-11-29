@@ -76,6 +76,8 @@ fn assert_json(body: &str, assertions: &str) {
 fn common_c_aliases_preserve_units_counters_and_monotonic_lookup_age() {
     let mut s = State::new();
     s.ntp_errors = 7;
+    s.http_failures.request_timeout = 3;
+    s.http_failures.response_io = 5;
     s.signal.rate.rejects = 17;
     s.signal.rate.last_reject = 2;
     s.signal.rate.uncertainty_ppm = 0.025;
@@ -87,6 +89,8 @@ fn common_c_aliases_preserve_units_counters_and_monotonic_lookup_age() {
         &text,
         r#"
 assert d['sntp_send_errors']==7
+assert d['http_errors']==8 and d['http_request_timeouts']==3
+assert d['http_response_io_errors']==5 and d['http_response_timeouts']==0
 assert d['rtc_32k_reject_count']==17 and d['rtc_32k_reject_reason']==2
 assert d['rtc_32k_frequency_uncertainty_ppm']==0.025
 assert d['rtc_32k_pico_period_ns']==1000000100

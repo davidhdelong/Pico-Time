@@ -1,5 +1,27 @@
 # Rust Pico 2 W build validation — 2026-11-21
 
+## L76K 0.3.2 HTTP update, 2026-11-29
+
+The L76K was identified in BOOTSEL by serial `44E15817A454A436`.
+The WWVB-enabled image matched SHA-256
+`945810e354a9be40baa97d687160ee9316dce1bde4362e31e7a064422053e00a`.
+The release build used LTO, size optimization, and a single codegen unit.
+The appliance joined Wi-Fi on its first attempt and reported GPS/PPS lock
+and stratum 1 by 26 seconds uptime. It selected America/Chicago with IANA
+and boundaries 2026f and reported a fresh 32 kHz input.
+
+Both dashboard URLs served 5,517 gzip bytes and decompressed to the 15,178-byte
+plain dashboard. A request with `gzip;q=0` received the plain page. Twenty
+parallel rounds served 20/20 requests for each of plain HTML, gzip HTML and
+health JSON, plus 20/20 correctly timestamped GPS stratum-1 NTP replies.
+Plain HTML, gzip HTML and health median latencies were 77.8, 42.3 and
+63.5 ms. One gzip response took 1.08 seconds. These timings describe the
+local Wi-Fi test. Three request-read timeouts were present at the start of
+the paired rounds. All HTTP and NTP error counters held steady during them.
+All eleven HTTP compatibility cases passed with zero new HTTP errors.
+The ignored build directory contains `l76k-032-http-live.json` and
+`l76k-032-http-compat.json`.
+
 ## L76K 0.3.1 WWVB build and hardware test, 2026-11-29
 
 The visible RP2350 BOOTSEL volume matched L76K serial `44E15817A454A436`.

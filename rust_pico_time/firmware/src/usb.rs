@@ -94,7 +94,7 @@ pub async fn task(usb: Peri<'static, USB>) {
                     s.clock.stratum(at),
                     s.clock.pulses,
                     s.uart.hardware_errors,
-                    s.http_errors,
+                    s.http_failures.total(),
                     s.rtc_sqw_capture.edges
                 );
             });
