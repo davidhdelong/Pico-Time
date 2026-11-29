@@ -73,7 +73,7 @@ fn actual_async_reader_accepts_hardware_failure_probe_and_stops_at_headers() {
     assert_eq!(request.len(), 1615);
     let mut input = reader(vec![Ok(request.into_bytes()), Err(Failure)]);
     assert_eq!(
-        ready(receive::receive(&mut input)),
+        ready(receive::receive(&mut input, false)),
         Ok(Some(Route::Dashboard))
     );
     assert_eq!(input.calls, 7);
@@ -89,7 +89,7 @@ fn network_fragments_split_across_crlf_and_route_are_reassembled_without_a_big_b
             Ok(request[split..].to_vec()),
         ]);
         assert_eq!(
-            ready(receive::receive(&mut input)),
+            ready(receive::receive(&mut input, false)),
             Ok(Some(Route::Health)),
             "split {split}"
         );
@@ -101,10 +101,10 @@ fn network_fragments_split_across_crlf_and_route_are_reassembled_without_a_big_b
 fn empty_and_partial_eof_are_quiet_but_transport_failures_are_preserved() {
     for pieces in [vec![], vec![Ok(b"GET / HTTP/1.1\r\n".to_vec())]] {
         let mut input = reader(pieces);
-        assert_eq!(ready(receive::receive(&mut input)), Ok(None));
+        assert_eq!(ready(receive::receive(&mut input, false)), Ok(None));
     }
     let mut input = reader(vec![Ok(b"GET / HTTP/1.1\r\n".to_vec()), Err(Failure)]);
-    assert_eq!(ready(receive::receive(&mut input)), Err(Failure));
+    assert_eq!(ready(receive::receive(&mut input, false)), Err(Failure));
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn oversized_headers_return_a_bad_request_route_instead_of_reading_until_eof() {
     request.extend(vec![b'a'; 8000]);
     let mut input = reader(vec![Ok(request)]);
     assert_eq!(
-        ready(receive::receive(&mut input)),
+        ready(receive::receive(&mut input, false)),
         Ok(Some(Route::BadRequest))
     );
     assert_eq!(input.calls, 16);
@@ -125,7 +125,7 @@ fn stalled_read_yields_and_can_be_cancelled_by_the_callers_absolute_deadline() {
     input.wait = true;
     {
         let mut cx = Context::from_waker(Waker::noop());
-        let mut future = pin!(receive::receive(&mut input));
+        let mut future = pin!(receive::receive(&mut input, false));
         assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
     }
     assert_eq!(input.calls, 1);
@@ -134,7 +134,7 @@ fn stalled_read_yields_and_can_be_cancelled_by_the_callers_absolute_deadline() {
         .pieces
         .push_back(Ok(b"GET / HTTP/1.1\r\n\r\n".to_vec()));
     assert_eq!(
-        ready(receive::receive(&mut input)),
+        ready(receive::receive(&mut input, false)),
         Ok(Some(Route::Dashboard))
     );
 }

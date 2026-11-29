@@ -22,6 +22,12 @@ fn main() {
         "PICO_HEALTH_BROADCAST_CRC",
         "PICO_WIFI_RSSI_ENABLE",
         "PICO_DEBUG_LOG",
+        "PICO_WWVB_GPIO",
+        "PICO_GPS_PPS_PIN",
+        "PICO_RTC_SQW_PIN",
+        "PICO_RTC_32KHZ_GPIO",
+        "PICO_TM1637_CLK_PIN",
+        "PICO_TM1637_DIO_PIN",
         "PICO_TM1637_ENABLE",
         "PICO_HTTP_SERVER_ENABLE",
         "PICO_HTTP_SERVER_PORT",
@@ -58,11 +64,14 @@ fn main() {
     } else {
         "l76k"
     };
-    let dashboard = std::process::Command::new("python3")
+    let mut dashboard_command = std::process::Command::new("python3");
+    dashboard_command
         .args(["../tools/export_dashboard.py", "../../main.c", variant])
-        .arg(out.join("dashboard.html"))
-        .status()
-        .expect("export C dashboard");
+        .arg(out.join("dashboard.html"));
+    if env::var_os("CARGO_FEATURE_WWVB").is_some() {
+        dashboard_command.arg("--wwvb");
+    }
+    let dashboard = dashboard_command.status().expect("export C dashboard");
     assert!(dashboard.success(), "dashboard extraction failed");
     println!("cargo:rustc-link-search={}", out.display());
     println!("cargo:rustc-link-arg-bins=--nmagic");

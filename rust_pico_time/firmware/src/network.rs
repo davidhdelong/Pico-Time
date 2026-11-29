@@ -272,7 +272,7 @@ async fn http_task(stack: Stack<'static>) {
             continue;
         }
         let route =
-            match with_timeout(Duration::from_secs(3), http_request::receive(&mut socket)).await {
+            match with_timeout(Duration::from_secs(3), http_request::receive(&mut socket, cfg!(feature = "wwvb"))).await {
                 Ok(Ok(Some(route))) => route,
                 Ok(Ok(None)) => {
                     socket.close();
@@ -300,8 +300,14 @@ async fn http_task(stack: Stack<'static>) {
                     rustc: env!("PICO_RUSTC_VERSION"),
                 },
                 &mut json,
-            )
-            .is_err()
+            ).and_then(|()| {
+                #[cfg(feature = "wwvb")]
+                {
+                    json.pop();
+                    crate::wwvb::append_health(&mut json)?;
+                }
+                Ok(())
+            }).is_err()
             {
                 update(|s| s.http_errors += 1);
                 json.clear();
@@ -320,6 +326,16 @@ async fn http_task(stack: Stack<'static>) {
                 "text/html; charset=utf-8",
                 include_bytes!(concat!(env!("OUT_DIR"), "/dashboard.html")).as_slice(),
             )
+        } else if let Route::Wwvb(_schedule) = route {
+            #[cfg(feature = "wwvb")]
+            {
+                crate::wwvb::configure(_schedule);
+                ("200 OK", "text/plain", b"Schedule applied\n".as_slice())
+            }
+            #[cfg(not(feature = "wwvb"))]
+            {
+                ("404 Not Found", "text/plain", b"Not found\n".as_slice())
+            }
         } else if route == Route::BadRequest {
             (
                 "400 Bad Request",

@@ -9,17 +9,39 @@ Build status: both L76K and UBX images cross-compile for
 pass. **The L76K image has undergone initial hardware tests; UBX remains
 cross-build only. These are experimental images, not production releases.**
 
+## Optional WWVB output
+
+Rust 0.3.1 adds the same local 60 kHz WWVB AM protocol and dashboard schedule
+as the C Pico firmware. Run `python3 rust_pico_time/tools/build.py --wwvb`
+from the repository root for the separate L76K and UBX WWVB images. The normal
+build excludes the transmitter. The default pair is GP20 and GP21. To select
+a different pair, set `PICO_WWVB_GPIO` to its first pin (2, 6, 8, 10, 12,
+14, 16, 18, 20 or 26). Free both pins by moving or disabling any overlapping
+signals. WWVB builds require the HTTP dashboard for schedule control. See the
+[C Pico wiring and schedule instructions](../README.md#optional-wwvb-radio-clock-output).
+
+Enable the output and set the daily window in the dashboard. Overnight
+windows follow the appliance's timezone, and equal start and stop times permit
+all-day operation. The envelope uses qualified GPS/PPS UTC and starts on a
+whole UTC minute. The schedule clears and output disables at reboot.
+Physical WWVB reception remains to be verified.
+
 ## Current compatibility build
 
-The newest build is **0.3.0-rust-test**, built with Rust **1.100.0**. Timing,
-GNSS, RTC and the display now run on core 0; Wi-Fi, HTTP, NTP and radio LED
-commands run on core 1. Owned timing snapshots cross a nonblocking three-buffer
+**0.3.1-rust-test** with WWVB is running on the L76K. The user confirmed that
+its PPS-driven LED and display colon blink together and align with the other
+appliance. The WWVB schedule was exercised with the current time outside the
+configured window. See [VALIDATION.md](VALIDATION.md) for the live results.
+
+Timing, GNSS, RTC and the display run on core 0. Wi-Fi, HTTP, NTP and radio
+LED commands run on core 1. Owned timing snapshots cross a nonblocking three-buffer
 exchange; network counters return separately. PPS snapshots are published before
 waking the LED task. USB, streaming HTTP, the C dashboard/API and configurable
 service/aging behavior from the preceding builds are retained.
-Both variants pass 163 Rust / 25 Python tests, Clippy and image checks.
+Both variants pass 166 Rust and 27 Python tests, and both default and WWVB
+images pass UF2, GPIO IRQ vector, and RAM checks.
 
-**0.3.0 is now flashed on L76K.** It reports GNSS/PPS lock at stratum 1,
+In the previous **0.3.0 L76K test**, the appliance reported GNSS/PPS lock at stratum 1,
 core-0 timing/core-1 networking, qualified RTC and 32 kHz near 32767.9996 Hz.
 The user confirmed the onboard LED and display colon blink together and align
 with the original appliance. All eleven HTTP compatibility cases passed,
@@ -130,9 +152,9 @@ The broader C compatibility migration is tracked in
 
 ## Deliberate test limits
 
-This is not feature parity with the C appliance. All Rust tasks currently run
-on core 0 using Embassy; State is thread-mode/core-0 only, with independent
-IRQ ingress locks. PIO captures PPS independently of task scheduling.
+Timing state is owned by core 0, with independent IRQ ingress locks. Core 1
+handles network requests and sends LED commands to the CYW43. PIO captures
+PPS independently of task scheduling.
 SQW and 32 kHz report arrival timestamps have software scheduling latency.
 The servo and RTC/uncertainty helpers are native ports with C differential
 coverage. Message acceptance windows and hardware integration still require
@@ -146,14 +168,13 @@ and `/index.html`; the L76K repeat test passed 60/60 HTTP requests. Broader soak
 WPA2/AES selection was restored. The cause of that failure is not established.
 
 The public C health keys and original dashboard are ported. Remaining build
-settings and core-1 isolation are still open; the new HTTP streaming path
-requires hardware verification.
-USB and the newest SQW IRQ paths require hardware startup/load/fault checks.
+settings and hardware source-loss cases are tracked in
+[COMPATIBILITY.md](COMPATIBILITY.md).
 The original C firmware decodes TIM-TP but does not apply quantization correction.
 The LED and display follow captured PPS rather than Wi-Fi link state.
 Timezone names/offsets are presentation only; UTC remains the clock/NTP/RTC basis.
 
-## Existing wiring
+## Default wiring
 
 | Signal | Pico GPIO | Physical header pin |
 | --- | --- | --- |
@@ -166,6 +187,13 @@ Timezone names/offsets are presentation only; UTC remains the clock/NTP/RTC basi
 | GPS PPS / u-blox TIMEPULSE | GP16 | 21 |
 | DS3231 SQW | GP17 | 22 |
 | DS3231 32 kHz | GP22 | 29 |
+
+Set `PICO_GPS_PPS_PIN`, `PICO_RTC_SQW_PIN`, `PICO_RTC_32KHZ_GPIO`,
+`PICO_TM1637_CLK_PIN`, or `PICO_TM1637_DIO_PIN` in the host build
+environment to use different GPIO numbers. The build rejects collisions
+and pins that are unavailable on the Pico 2 W header. Set
+`PICO_RTC_32KHZ_GPIO=-1` to disable 32 kHz capture and the DS3231 32 kHz
+output. The option leaves SQW and the RTC calendar available.
 
 Use the existing common ground and 3.3 V signal levels. CYW43 uses PIO0 SM0
 and DMA0; timing uses PIO1, so the hardware capture programs do not share the
@@ -225,7 +253,7 @@ Physical BOOTSEL remains the required recovery/update workflow for this project.
 do not use host reset commands in place of the AGENTS.md BOOTSEL requirement. The Wi-Fi radio uses its hardware MAC, so an existing DHCP
 reservation should still apply (`10.254.0.10` L76K, `.11` UBX); confirm the lease.
 
-1. Open `/api/health` and confirm `firmware: 0.3.0-rust-test` and the receiver.
+1. Open `/api/health` and confirm `firmware: 0.3.1-rust-test` and the receiver.
 2. Wait for `pps_present`, `gps_fix`, `clock_state: LOCKED` and `stratum: 1`.
    Confirm local zone and timezone database versions in the dashboard.
 3. Query UDP/123 from the existing chrony host. Confirm replies show the GPS
@@ -330,7 +358,7 @@ After flashing the L76K, run:
 
 ```sh
 python3 rust_pico_time/tools/check_http.py 10.254.0.10 \
-  --expect-version 0.3.0-rust-test \
+  --expect-version 0.3.1-rust-test \
   --output build/rust-pico-time/l76k-http-compatibility.json
 ```
 

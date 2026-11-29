@@ -1,6 +1,4 @@
-use pico_time_core::sqw_capture::{
-    Edge, Fault, Ingress, EDGE_MASK, FALL, GROUP, MAX_AGE_NS, RISE, SHIFT,
-};
+use pico_time_core::sqw_capture::{Edge, EdgeRegister, Fault, Ingress, FALL, MAX_AGE_NS, RISE};
 
 #[test]
 fn task_delay_does_not_change_irq_time_or_edge_polarity() {
@@ -67,13 +65,24 @@ fn future_and_expired_edges_never_enter_clock_mapping() {
 }
 
 #[test]
-fn register_mask_does_not_consume_pps_gpio16_or_other_pins() {
-    assert_eq!((GROUP, SHIFT), (2, 4));
-    assert_eq!(EDGE_MASK, 0xc0);
-    let every_pin = 0xffff_ffff;
-    assert_eq!((every_pin & !EDGE_MASK) & 0xf, 0xf);
-    let other = 0xffff_ff0f;
-    assert_eq!(other & EDGE_MASK, 0);
+fn register_mask_acknowledges_only_selected_sqw_edges() {
+    for (gpio, group, shift, mask) in [
+        (6, 0, 24, 0x0c00_0000),
+        (8, 1, 0, 0x0000_000c),
+        (17, 2, 4, 0x0000_00c0),
+        (27, 3, 12, 0x0000_c000),
+    ] {
+        let register = EdgeRegister::for_pin(gpio);
+        assert_eq!(
+            (register.group, register.shift, register.mask),
+            (group, shift, mask)
+        );
+        assert_eq!((u32::MAX & !register.mask) >> register.shift & 0xf, 0b0011);
+        assert_eq!(
+            (register.mask & (0b1100 << register.shift)) >> register.shift,
+            FALL | RISE
+        );
+    }
 }
 
 #[test]

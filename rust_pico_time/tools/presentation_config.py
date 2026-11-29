@@ -12,11 +12,20 @@ KEYS = (
     'PICO_TIMEZONE_CANDIDATE_COUNT', 'PICO_TM1637_BRIGHTNESS',
     'PICO_HEALTH_BROADCAST_ENABLE', 'PICO_HEALTH_BROADCAST_PORT', 'PICO_HEALTH_BROADCAST_CRC',
     'PICO_WIFI_RSSI_ENABLE',
-    'PICO_DEBUG_LOG',
+    'PICO_DEBUG_LOG', 'PICO_WWVB_GPIO',
 )
-DEFAULTS = dict(zip(KEYS, ('AUTO', 'UTC', 'LOCAL', '15', '3', '7', '0', '4040', '0', '1', '0')))
+DEFAULTS = dict(zip(KEYS, ('AUTO', 'UTC', 'LOCAL', '15', '3', '7', '0', '4040', '0', '1', '0', '20')))
 KEYS += tuple(runtime_config.DEFAULTS)
 DEFAULTS.update(runtime_config.DEFAULTS)
+SIGNAL_PINS = {
+    'PICO_GPS_PPS_PIN': '16',
+    'PICO_RTC_SQW_PIN': '17',
+    'PICO_RTC_32KHZ_GPIO': '22',
+    'PICO_TM1637_CLK_PIN': '14',
+    'PICO_TM1637_DIO_PIN': '15',
+}
+KEYS += tuple(SIGNAL_PINS)
+DEFAULTS.update(SIGNAL_PINS)
 
 
 def configuration(env):
@@ -25,6 +34,7 @@ def configuration(env):
 
 
 def settings(env, source):
+    wwvb_enabled = 'CARGO_FEATURE_WWVB' in env
     env = configuration(env)
     mode = env.get('PICO_TIMEZONE_MODE', 'AUTO')
     display = env.get('PICO_DISPLAY_TIME_MODE', 'LOCAL')
@@ -59,6 +69,38 @@ def settings(env, source):
     health_crc = number('PICO_HEALTH_BROADCAST_CRC', 0, 1)
     rssi_enabled = number('PICO_WIFI_RSSI_ENABLE', 1, 1)
     debug_enabled = number('PICO_DEBUG_LOG', 0, 1)
+    active_pins = {
+        key: (-1 if key == 'PICO_RTC_32KHZ_GPIO' and env[key] == '-1' else number(key, default, 28))
+        for key, default in SIGNAL_PINS.items()
+    }
+    pps, sqw, rtc32, clk, dio = active_pins.values()
+    display_enabled = number('PICO_TM1637_ENABLE', 1, 1)
+    if rtc32 < 0:
+        del active_pins['PICO_RTC_32KHZ_GPIO']
+    if not display_enabled:
+        del active_pins['PICO_TM1637_CLK_PIN']
+        del active_pins['PICO_TM1637_DIO_PIN']
+    used = {0: 'GPS UART TX', 1: 'GPS UART RX', 4: 'RTC I2C SDA', 5: 'RTC I2C SCL'}
+    for name, pin in active_pins.items():
+        if pin in (23, 24, 25):
+            raise ValueError(f'{name} selects unexposed GPIO{pin}')
+        if pin in used:
+            raise ValueError(f'{name} conflicts with {used[pin]} on GPIO{pin}')
+        used[pin] = name
+    wwvb_gpio = number('PICO_WWVB_GPIO', 20, 26)
+    if wwvb_gpio not in (2, 6, 8, 10, 12, 14, 16, 18, 20, 26):
+        raise ValueError('PICO_WWVB_GPIO must start an exposed Pico PWM pin pair')
+    if wwvb_enabled:
+        for pin in (wwvb_gpio, wwvb_gpio + 1):
+            if pin in used:
+                raise ValueError(f'PICO_WWVB_GPIO conflicts with {used[pin]} on GPIO{pin}')
+    if wwvb_enabled and not number('PICO_HTTP_SERVER_ENABLE', 1, 1):
+        raise ValueError('WWVB scheduling requires PICO_HTTP_SERVER_ENABLE=1')
+    display_pins = (f'Some(($p.PIN_{clk}, $p.PIN_{dio}))' if display_enabled else
+                    'None::<(embassy_rp::Peri<embassy_rp::gpio::AnyPin>, '
+                    'embassy_rp::Peri<embassy_rp::gpio::AnyPin>)>')
+    rtc32_pin = (f'Some($p.PIN_{rtc32})' if rtc32 >= 0 else
+                 'None::<embassy_rp::Peri<embassy_rp::peripherals::PIN_22>>')
     variant = {'AUTO': 'Auto', 'MANUAL': f'Manual({zones[manual]})', 'UTC': 'Utc'}[mode]
     return (
         'const TIMEZONE_CONFIG: pico_time_core::timezone_policy::Config = '
@@ -73,6 +115,14 @@ def settings(env, source):
         f'const HEALTH_BROADCAST_CRC: bool = {str(bool(health_crc)).lower()};\n'
         f'const WIFI_RSSI_ENABLE: bool = {str(bool(rssi_enabled)).lower()};\n'
         f'const DEBUG_LOG: bool = {str(bool(debug_enabled)).lower()};\n'
+        f'const RTC_SQW_GPIO: usize = {sqw};\n'
+        f'const RTC_32K_ENABLE: bool = {str(rtc32 >= 0).lower()};\n'
+        f'macro_rules! signal_pins {{ ($p:ident) => {{ ($p.PIN_{pps}, $p.PIN_{sqw}, {rtc32_pin}) }}; }}\n'
+        f'macro_rules! display_pins {{ ($p:ident) => {{ {display_pins} }}; }}\n'
+        '#[cfg(feature = "wwvb")]\n'
+        'macro_rules! wwvb_pins { ($p:ident) => { '
+        f'($p.PWM_SLICE{wwvb_gpio // 2 % 8}, $p.PIN_{wwvb_gpio}, $p.PIN_{wwvb_gpio + 1})'
+        ' }; }\n'
     ) + runtime_config.settings(env)
 
 

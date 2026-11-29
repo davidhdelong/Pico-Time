@@ -23,7 +23,7 @@ fn compare(message: &[u8], chunks: usize, expected: Route) {
         result = rust.feed(chunk);
         let c = c_step(chunk);
         assert_eq!(
-            result.map_or(0, |r| r as u8),
+            result.map_or(0, Route::code),
             c,
             "chunk={chunks}, input length={}",
             message.len()
@@ -104,7 +104,7 @@ fn every_split_of_header_terminator_and_first_line_matches_c() {
         for part in [&message[..split], &message[split..]] {
             let result = rust.feed(part);
             let c = c_step(part);
-            assert_eq!(result.map_or(0, |r| r as u8), c, "split={split}");
+            assert_eq!(result.map_or(0, Route::code), c, "split={split}");
         }
         assert_eq!(rust.feed(&[]), Some(Route::Health));
     }

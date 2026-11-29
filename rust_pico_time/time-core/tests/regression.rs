@@ -261,6 +261,13 @@ fn signal_32k_qualification_and_loss() {
     assert!(!s.valid);
     s.report(323, 323 * NS as u64, false, 0.);
     assert!(!s.valid);
+    s.reset();
+    assert!(s.enabled);
+    assert_eq!(s.reports, 0);
+    s.rate.enabled = false;
+    s.reset();
+    assert!(!s.enabled);
+    assert!(!s.present(323_000_000_000));
 }
 
 #[test]

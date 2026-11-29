@@ -1,4 +1,6 @@
 //! Bounded request-line routing and streaming header completion, matching C.
+use crate::wwvb::Schedule;
+
 pub const HEADER_LIMIT: u16 = 4096;
 pub const LINE_CAPACITY: usize = 159; // C's 160-byte string, excluding NUL.
 
@@ -9,9 +11,23 @@ pub enum Route {
     Health = 2,
     NotFound = 3,
     BadRequest = 4,
+    Wwvb(Schedule) = 5,
+}
+
+impl Route {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Dashboard => 1,
+            Self::Health => 2,
+            Self::NotFound => 3,
+            Self::BadRequest => 4,
+            Self::Wwvb(_) => 5,
+        }
+    }
 }
 
 pub struct Decoder {
+    wwvb_enabled: bool,
     line: [u8; LINE_CAPACITY],
     line_len: u8,
     line_done: bool,
@@ -26,7 +42,11 @@ impl Default for Decoder {
 }
 impl Decoder {
     pub const fn new() -> Self {
+        Self::with_wwvb(false)
+    }
+    pub const fn with_wwvb(wwvb_enabled: bool) -> Self {
         Self {
+            wwvb_enabled,
             line: [0; LINE_CAPACITY],
             line_len: 0,
             line_done: false,
@@ -66,6 +86,8 @@ impl Decoder {
                     Route::Health
                 } else if line.starts_with(b"GET / ") || line.starts_with(b"GET /index.html ") {
                     Route::Dashboard
+                } else if self.wwvb_enabled && line.starts_with(b"PUT /api/wwvb/") {
+                    Schedule::parse_request(line).map_or(Route::BadRequest, Route::Wwvb)
                 } else {
                     Route::NotFound
                 });

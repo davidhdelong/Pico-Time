@@ -182,6 +182,11 @@ impl Signal32k {
             frequency_hz: 0.,
         }
     }
+    pub fn reset(&mut self) {
+        let enabled = self.rate.enabled;
+        *self = Self::new();
+        self.rate.enabled = enabled;
+    }
     pub fn report(&mut self, seq: u32, now: u64, locked: bool, scale: f64) {
         self.report_period(seq, now, locked, (1e9 / (1. + scale / 1e9)) as u32);
     }

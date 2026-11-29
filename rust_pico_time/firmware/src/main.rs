@@ -16,6 +16,8 @@ mod sqw_irq;
 mod status;
 mod usb;
 mod usb_descriptors;
+#[cfg(feature = "wwvb")]
+mod wwvb;
 use status::State;
 
 use core::{cell::RefCell, fmt::Write as _};
@@ -107,7 +109,7 @@ async fn timing_heartbeat(mut reports: mailbox::Subscriber<'static, bridge::Coun
             let old = s.clock.rtc_phase.qualified;
             s.clock.tick(now_ns());
             if old && !s.clock.rtc_phase.qualified {
-                s.signal = rtc::Signal32k::new();
+                s.signal.reset();
             }
         });
         Timer::after_millis(250).await;
@@ -509,9 +511,9 @@ async fn rtc_task(mut bus: RtcBus) {
             if data[14] != control {
                 let _ = rtc_write(&mut bus, &[14, control]).await;
             }
-            if data[15] & 8 == 0 {
-                let _ =
-                    rtc_write(&mut bus, &[15, timing::status_output_bits(data[15], true)]).await;
+            if (data[15] & 8 != 0) != RTC_32K_ENABLE {
+                let status = timing::status_output_bits(data[15], RTC_32K_ENABLE);
+                let _ = rtc_write(&mut bus, &[15, status]).await;
             }
             let set = state(|s| {
                 if s.clock.gps_locked(t) {
@@ -541,7 +543,7 @@ async fn rtc_task(mut bus: RtcBus) {
                 }
                 state(|s| {
                     s.clock.invalidate_rtc();
-                    s.signal = rtc::Signal32k::new();
+                    s.signal.reset();
                 });
                 let mut verified = false;
                 if let Some(write) = rtc::encode(utc) {
@@ -552,7 +554,8 @@ async fn rtc_task(mut bus: RtcBus) {
                             && rtc::decode(&back).is_some_and(|r| (r - utc).abs() <= 1)
                             && rtc_read(&mut bus, 15, &mut status).await
                         {
-                            verified = rtc_write(&mut bus, &[15, (status[0] & 0x0c) | 3]).await;
+                            let status = timing::status_output_bits(status[0], RTC_32K_ENABLE);
+                            verified = rtc_write(&mut bus, &[15, status & !0x80]).await;
                         }
                     }
                 }
@@ -580,7 +583,7 @@ async fn rtc_task(mut bus: RtcBus) {
                 state(|s| {
                     s.clock.aging_applied(now_ns());
                     s.rtc_drift = pico_time_core::calendar_drift::CalendarDrift::new();
-                    s.signal = rtc::Signal32k::new();
+                    s.signal.reset();
                     s.rtc_conversion_pending = true;
                 });
                 let written = rtc_write(&mut bus, &[16, target as u8]).await;
@@ -602,7 +605,7 @@ async fn rtc_task(mut bus: RtcBus) {
                             s.rtc_conversion_pending = false;
                             s.rtc_conversion_failed = !applied;
                             s.clock.invalidate_rtc();
-                            s.signal = rtc::Signal32k::new();
+                            s.signal.reset();
                         });
                     }
                 } else {
@@ -642,6 +645,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(usb::task(p.USB).unwrap());
     state(|s| {
         s.clock.physical_bounds_required = true;
+        s.signal.rate.enabled = RTC_32K_ENABLE;
         s.timezone = timezone_policy::Policy::new(TIMEZONE_CONFIG).view();
         s.display_local = DISPLAY_LOCAL;
         s.display_enabled = TM1637_ENABLE;
@@ -658,12 +662,13 @@ async fn main(spawner: Spawner) {
     let mut timing = Pio::new(p.PIO1, Irqs);
     let prog = pps_program::program();
     let loaded = timing.common.load_program(&prog);
+    let (pps_pin, sqw_pin, clock32_pin) = signal_pins!(p);
     // SAFETY: both owners are strictly input-only. Input supplies pad sampling
     // and the GPIO level IRQ; PIO supplies JMP-PIN capture. Configure Input
     // first, then PIO's mux once. Neither task reconfigures direction/mux and
     // both live forever, so there are no competing writes or driver drops.
-    let physical_pps = Input::new(unsafe { p.PIN_16.clone_unchecked() }, Pull::Down);
-    let mut pin = timing.common.make_pio_pin(p.PIN_16);
+    let physical_pps = Input::new(unsafe { pps_pin.clone_unchecked() }, Pull::Down);
+    let mut pin = timing.common.make_pio_pin(pps_pin);
     pin.set_pull(Pull::Down);
     let mut cfg = PioConfig::default();
     cfg.use_program(&loaded, &[]);
@@ -676,32 +681,34 @@ async fn main(spawner: Spawner) {
     static PPS_RING: StaticCell<pps_dma::Ring> = StaticCell::new();
     let capture = pps_dma::Capture::new(p.DMA_CH1, PPS_RING.init(pps_dma::Ring::new()));
     spawner.spawn(pps_task(timing.sm0, cfg, timing.irq1, capture).unwrap());
-    let prog32 = pio_asm!(
-        "pull block",
-        "mov x, ~null",
-        ".wrap_target",
-        "mov y, osr",
-        "count:",
-        "wait 0 pin 0",
-        "wait 1 pin 0",
-        "jmp y--, count",
-        "mov isr, x",
-        "push noblock",
-        "nop",
-        "jmp x--, done",
-        "done:",
-        "nop",
-        ".wrap"
-    );
-    let loaded32 = timing.common.load_program(&prog32.program);
-    let mut pin32 = timing.common.make_pio_pin(p.PIN_22);
-    pin32.set_pull(Pull::Up);
-    let mut cfg32 = PioConfig::default();
-    cfg32.use_program(&loaded32, &[]);
-    cfg32.set_in_pins(&[&pin32]);
-    timing.sm2.set_config(&cfg32);
-    spawner.spawn(signal_task(timing.sm2).unwrap());
-    spawner.spawn(sqw_task(sqw_irq::Capture::new(p.PIN_17)).unwrap());
+    if let Some(clock32_pin) = clock32_pin {
+        let prog32 = pio_asm!(
+            "pull block",
+            "mov x, ~null",
+            ".wrap_target",
+            "mov y, osr",
+            "count:",
+            "wait 0 pin 0",
+            "wait 1 pin 0",
+            "jmp y--, count",
+            "mov isr, x",
+            "push noblock",
+            "nop",
+            "jmp x--, done",
+            "done:",
+            "nop",
+            ".wrap"
+        );
+        let loaded32 = timing.common.load_program(&prog32.program);
+        let mut pin32 = timing.common.make_pio_pin(clock32_pin);
+        pin32.set_pull(Pull::Up);
+        let mut cfg32 = PioConfig::default();
+        cfg32.use_program(&loaded32, &[]);
+        cfg32.set_in_pins(&[&pin32]);
+        timing.sm2.set_config(&cfg32);
+        spawner.spawn(signal_task(timing.sm2).unwrap());
+    }
+    spawner.spawn(sqw_task(sqw_irq::Capture::new(sqw_pin)).unwrap());
     let mut uc = UartConfig::default();
     uc.baudrate = if cfg!(feature = "ubx") { 38400 } else { 9600 };
     let uart = TimestampedUart::new(p.UART0, p.PIN_0, p.PIN_1, Irqs, uc).await;
@@ -709,13 +716,18 @@ async fn main(spawner: Spawner) {
     let bus = i2c::I2c::new_async(p.I2C0, p.PIN_5, p.PIN_4, Irqs, i2c::Config::default());
     spawner.spawn(rtc_task(bus).unwrap());
     spawner.spawn(timezone_task().unwrap());
-    if TM1637_ENABLE {
+    #[cfg(feature = "wwvb")]
+    {
+        use embassy_rp::pwm::Pwm;
+
+        let (slice, a, b) = wwvb_pins!(p);
+        let pwm = Pwm::new_output_ab(slice, a, b, wwvb::pwm_config());
+        spawner.spawn(wwvb::task(pwm).unwrap());
+    }
+    if let Some((clk, dio)) = display_pins!(p) {
         spawner.spawn(
-            display::task(
-                Output::new(p.PIN_14, Level::High),
-                embassy_rp::gpio::Flex::new(p.PIN_15),
-            )
-            .unwrap(),
+            display::task(Output::new(clk, Level::High), embassy_rp::gpio::Flex::new(dio))
+                .unwrap(),
         );
     }
 

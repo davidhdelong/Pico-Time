@@ -5,6 +5,7 @@ Run from repository root: python3 tests/test_ntp_dashboard.py
 """
 import ast
 import json
+from itertools import product
 import pathlib
 import re
 import subprocess
@@ -13,9 +14,9 @@ source = pathlib.Path("main.c").read_text()
 dashboard = source.split("static const char http_dashboard[] =", 1)[1].split(
     "static int rtc_append_health_json", 1
 )[0]
-for variant in (0, 1):
+for variant, wwvb in product((0, 1), repeat=2):
     preprocessed = subprocess.run(
-        ["cc", "-E", "-P", "-x", "c", f"-DGPS_PROTOCOL_UBX={variant}", "-"],
+        ["cc", "-E", "-P", "-x", "c", f"-DGPS_PROTOCOL_UBX={variant}", f"-DWWVB_ENABLE={wwvb}", "-"],
         input=dashboard, text=True, capture_output=True, check=True,
     ).stdout
     html = "".join(ast.literal_eval(s) for s in re.findall(r'"(?:[^"\\]|\\.)*"', preprocessed))
@@ -41,6 +42,9 @@ for variant in (0, 1):
                     dispersion_phase_us=20, dispersion_frequency_us=1.5,
                     dispersion_margin_us=100, dispersion_slew_us=0,
                     clock_uncertainty_us=126.5, ntp_root_dispersion_us=137.33)
+        if wwvb:
+            data.update(wwvb_enabled=False, wwvb_start=0, wwvb_stop=0,
+                        wwvb_status=0, timezone_name="America/Chicago")
         program = "const ids=" + json.dumps(ids) + ";\n"
         program += "const data=" + json.dumps(data) + ";\n"
         program += r"""
@@ -48,8 +52,11 @@ const assert=require('node:assert/strict');
 const elements=Object.fromEntries(ids.map(id=>[id,{textContent:'-',className:''}]));
 const events={};
 const document={hidden:false,body:{className:'stale'},getElementById:id=>elements[id],addEventListener:(n,f)=>events[n]=f};
-let fetchCount=0,fetchMode='ok';
-const fetch=async()=>{fetchCount++;if(fetchMode==='network')throw Error('offline');return {ok:fetchMode!=='http',status:503,json:async()=>{if(fetchMode==='json')throw Error('bad JSON');return new Proxy(data,{get:(o,k)=>k in o?o[k]:0})}}};
+let fetchCount=0,fetchMode='ok',wwvbRequest=null;
+const fetch=async(url,opts)=>{if(opts?.method==='PUT'){
+  wwvbRequest=url;
+  return {ok:true,text:async()=>''};
+}fetchCount++;if(fetchMode==='network')throw Error('offline');return {ok:fetchMode!=='http',status:503,json:async()=>{if(fetchMode==='json')throw Error('bad JSON');return new Proxy(data,{get:(o,k)=>k in o?o[k]:0})}}};
 const scheduled=[];
 const setTimeout=(fn,ms)=>{if(ms>=2000){scheduled.push(ms);return 0}return global.setTimeout(fn,ms)};
 const clearTimeout=global.clearTimeout;
@@ -58,6 +65,21 @@ const clearTimeout=global.clearTimeout;
         program += r"""
 setTimeout(async()=>{
   assert.equal(elements.status.textContent,data.clock_uncertainty_valid?'GPS disciplined / UTC synchronized':'Unqualified time / do not use as a precision reference');
+  if(elements.wwvbform){
+    assert.equal(elements.wwvbstatus.textContent,'Disabled');
+    assert.equal(elements.wwvbstart.value,'00:00');
+    assert.equal(elements.wwvbedit.disabled,false);
+    elements.wwvbenabled.checked=true;
+    elements.wwvbstart.value='22:00';
+    elements.wwvbstop.value='06:00';
+    await elements.wwvbform.onsubmit({preventDefault(){}});
+    assert.equal(wwvbRequest,'/api/wwvb/1/22:00/06:00');
+    assert.equal(elements.wwvbsave.textContent,'Applied');
+    data.wwvb_enabled=true;data.wwvb_status=5;
+    await tick();
+    assert.equal(elements.wwvbstatus.textContent,'Broadcasting');
+    assert.equal(elements.wwvbstart.value,'22:00');
+  }
   assert.equal(elements.disp_source.textContent,'GPS ');
   assert.equal(elements.disp_base.textContent,'5.0 us');
   assert.equal(elements.disp_phase.textContent,'20.0 us');
@@ -110,17 +132,17 @@ setTimeout(async()=>{
 },0);
 """
         subprocess.run(["node", "-e", program], check=True)
-    print(f"Dashboard bindings passed: GPS_PROTOCOL_UBX={variant}, HTML bytes={len(html.encode())}")
+    print(f"Dashboard bindings passed: GPS_PROTOCOL_UBX={variant}, WWVB_ENABLE={wwvb}, HTML bytes={len(html.encode())}")
     health = source.split("static int rtc_append_health_json", 1)[1].split("typedef struct {", 1)[0]
     health = subprocess.run(
-        ["cc", "-E", "-P", "-x", "c", f"-DGPS_PROTOCOL_UBX={variant}", "-"],
+        ["cc", "-E", "-P", "-x", "c", f"-DGPS_PROTOCOL_UBX={variant}", f"-DWWVB_ENABLE={wwvb}", "-"],
         input=health, text=True, capture_output=True, check=True,
     ).stdout
     formats = re.findall(
         r'snprintf\(out(?:\s*\+\s*offset)?,\s*out_len(?:\s*-\s*offset)?,\s*((?:"(?:[^"\\]|\\.)*"\s*)+),',
         health,
     )
-    assert len(formats) == 3, "health format extraction changed; inspect capacity"
+    assert len(formats) == 3 + wwvb, "health format extraction changed; inspect capacity"
     bound = 1  # NUL
     for literals in formats:
         fmt = "".join(ast.literal_eval(s) for s in re.findall(r'"(?:[^"\\]|\\.)*"', literals))

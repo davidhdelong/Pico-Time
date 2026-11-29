@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Private configuration import regression tests; use synthetic values only."""
 import os
+from itertools import product
 from pathlib import Path
 import tempfile
 import unittest
@@ -126,17 +127,20 @@ class GpioVectorTests(unittest.TestCase):
 class DashboardExportTests(unittest.TestCase):
     def test_both_variants_match_the_actual_compiled_c_literal(self):
         source=(build.ROOT/'main.c').read_text()
-        for ubx in [False,True]:
-            with self.subTest(ubx=ubx),tempfile.TemporaryDirectory() as tmp:
+        for ubx, wwvb in product((False, True), repeat=2):
+            with self.subTest(ubx=ubx, wwvb=wwvb),tempfile.TemporaryDirectory() as tmp:
                 program='#include <stdio.h>\n'+export_dashboard.declaration(source)+'\nint main(void) { return fwrite(http_dashboard,1,sizeof(http_dashboard)-1,stdout)!=sizeof(http_dashboard)-1; }\n'
                 executable=Path(tmp)/'dashboard'
                 subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror',
-                                f'-DGPS_PROTOCOL_UBX={int(ubx)}','-x','c','-','-o',str(executable)],
+                                f'-DGPS_PROTOCOL_UBX={int(ubx)}',f'-DWWVB_ENABLE={int(wwvb)}',
+                                '-x','c','-','-o',str(executable)],
                                input=program,text=True,check=True)
                 expected=subprocess.check_output([str(executable)])
-                actual=export_dashboard.render(source,ubx)
+                actual=export_dashboard.render(source,ubx,wwvb)
                 self.assertEqual(actual.encode(),expected)
                 self.assertEqual('UBX Satellites' in actual,ubx)
+                self.assertEqual('WWVB radio-clock output' in actual,wwvb)
+                self.assertEqual('/api/wwvb/' in actual,wwvb)
                 self.assertNotIn('<script src=',actual)
 
 
@@ -236,6 +240,33 @@ class PresentationConfigurationTests(unittest.TestCase):
         self.assertIn('WIFI_RSSI_ENABLE: bool = false', self.render(PICO_WIFI_RSSI_ENABLE='0'))
         with self.assertRaises(ValueError):
             self.render(PICO_WIFI_RSSI_ENABLE='2')
+
+    def test_wwvb_pin_pair_and_dashboard_conflicts(self):
+        self.assertIn('($p.PWM_SLICE2, $p.PIN_20, $p.PIN_21)', self.render())
+        self.assertIn('($p.PWM_SLICE7, $p.PIN_14, $p.PIN_15)', self.render(
+            CARGO_FEATURE_WWVB='1', PICO_WWVB_GPIO='14', PICO_TM1637_ENABLE='0'))
+        for pin in ('0', '3', '4', '14', '16', '22', '24', '28'):
+            with self.subTest(pin=pin), self.assertRaises(ValueError):
+                self.render(CARGO_FEATURE_WWVB='1', PICO_WWVB_GPIO=pin)
+        with self.assertRaisesRegex(ValueError, 'requires PICO_HTTP_SERVER_ENABLE=1'):
+            self.render(CARGO_FEATURE_WWVB='1', PICO_HTTP_SERVER_ENABLE='0')
+
+    def test_timing_and_display_pin_overrides_preserve_unique_ownership(self):
+        output = self.render(CARGO_FEATURE_WWVB='1', PICO_WWVB_GPIO='16',
+                             PICO_GPS_PPS_PIN='8', PICO_RTC_SQW_PIN='27',
+                             PICO_RTC_32KHZ_GPIO='22', PICO_TM1637_CLK_PIN='11',
+                             PICO_TM1637_DIO_PIN='12')
+        self.assertIn('const RTC_SQW_GPIO: usize = 27;', output)
+        self.assertIn('($p.PIN_8, $p.PIN_27, Some($p.PIN_22))', output)
+        self.assertIn('($p.PIN_11, $p.PIN_12)', output)
+        self.assertIn('($p.PWM_SLICE0, $p.PIN_16, $p.PIN_17)', output)
+        for pin in ('0', '4', '14', '17', '22', '24', '29'):
+            with self.subTest(pin=pin), self.assertRaises(ValueError):
+                self.render(PICO_GPS_PPS_PIN=pin)
+        self.assertIn('($p.PIN_14, $p.PIN_17, Some($p.PIN_22))', self.render(
+            PICO_TM1637_ENABLE='0', PICO_GPS_PPS_PIN='14'))
+        self.assertIn('const RTC_32K_ENABLE: bool = false;', self.render(
+            PICO_RTC_32KHZ_GPIO='-1', PICO_GPS_PPS_PIN='22'))
 
     def test_bad_broadcast_settings_fail(self):
         for key,value in [('PICO_HEALTH_BROADCAST_ENABLE','2'),('PICO_HEALTH_BROADCAST_CRC','-1'),

@@ -1,6 +1,45 @@
 # Rust Pico 2 W build validation — 2026-11-21
 
-## Latest build and L76K deployment: 0.3.0 (UBX cross-build only)
+## L76K 0.3.1 WWVB build and hardware test, 2026-11-29
+
+The visible RP2350 BOOTSEL volume matched L76K serial `44E15817A454A436`.
+The installed WWVB image used default GPIO assignments and matched manifest
+SHA-256 `c336a9660381d971e2a215c0280b162ad0147c2a0d68ddbd2f91fd061314a357`.
+The appliance reported `0.3.1-rust-test` at `10.254.0.10`.
+
+The first startup received GPS serial data with zero satellites and no PPS.
+After USB re-enumerated, Wi-Fi joined on the second attempt and the device was
+GPS/PPS stratum 1 by 65 seconds uptime. GPS selected America/Chicago using
+IANA and boundaries 2026f. SQW qualified by 152 seconds. At 320 seconds, the
+32 kHz input on GP22 qualified with four accepted blocks, zero rejections,
+and a measured 32768.003413 Hz. One PPS capture gap and one UART error were
+already counted at lock and did not recur during the monitored run.
+
+The user confirmed the LED and TM1637 colon blinked together and aligned with
+the other appliance. The observed LED command agreed with UTC parity on all
+47 sampled PPS epochs. After 32 kHz qualification, health reported 1.80 ms
+from PPS to the LED command and 2.98 ms to display completion. The timing
+statistics measure firmware events. The alignment check was visual.
+
+All eleven HTTP compatibility cases passed without raising the error counter.
+Both dashboard URLs matched the C WWVB dashboard byte for byte. Schedule
+updates, input validation, and the enabled outside-window state worked.
+The original disabled schedule was restored. RF reception was not exercised.
+
+An initial mixed load run recorded two dashboard connection resets and seven
+new HTTP errors while the clock remained locked. A second test matched NTP
+replies by originate timestamp. It received 30/30 GPS stratum-1 replies at
+1 Hz, and 594/600 at 10 Hz alongside 60/60 successful dashboard requests.
+The repeat added zero HTTP, NTP send, PPS capture, DMA, UART, or display
+errors. The appliance counted 601 NTP responses queued during the second
+mixed run. The reason six probes had no matching client reply is unresolved.
+The diagnostic captures are stored under ignored `build/rust-pico-time/`
+as `l76k-031-http.json`, `l76k-031-live.json`, and `l76k-031-network.json`.
+
+Both receiver builds passed host and image checks. The physical UBX test and
+L76K GPS-loss transition to qualified RTC holdover remain open.
+
+## Previous L76K deployment: 0.3.0 (UBX cross-build only)
 
 Core 0 now owns GNSS/PPS capture, UTC discipline, RTC, display, USB and the
 watchdog. Core 1 owns radio/stack, NTP, HTTP, broadcast and LED commands. A

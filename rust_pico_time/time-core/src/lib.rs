@@ -22,6 +22,7 @@ pub mod timing;
 pub mod ubx;
 pub mod uncertainty;
 pub mod usb_policy;
+pub mod wwvb;
 
 pub const NS: i64 = 1_000_000_000;
 

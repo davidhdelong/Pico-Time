@@ -355,6 +355,51 @@ and saves screenshots to a temporary directory. It does not flash a device or
 claim to test Wi-Fi behavior. See `docs/web-interface-refresh.md` for the build
 and memory handoff.
 
+## Optional WWVB radio-clock output
+
+Pico 2 W builds can generate a local **60 kHz WWVB-compatible AM time code**
+for a nearby radio-controlled clock. Enable it when configuring either the
+L76K or UBX C build:
+
+```sh
+cmake -S . -B <configured-pico-build-dir> -DWWVB_ENABLE=ON
+cmake --build <configured-pico-build-dir> -j2
+```
+
+The default pair is **GP20 (physical pin 26)** and **GP21 (physical pin 27)**.
+Wire GP20 → **220 Ω series resistor** → small antenna loop or 60 kHz
+loopstick → GP21. Place it near the receiving clock. The regular build omits
+the transmitter. To use different pins, set `WWVB_GPIO` to the first pin of a
+free, even-numbered GPIO pair. The build rejects conflicts with configured GPS,
+RTC, or enabled display pins.
+
+In a WWVB-capable build, open **WWVB radio-clock output** on the dashboard,
+check **Enable 60 kHz output**, choose **Start** and **Stop**, and select
+**Apply schedule**. The daily window uses the appliance's configured timezone.
+For example, **22:00 to 06:00** runs overnight. Equal start and stop times
+permit all-day transmission. A timed window waits for a valid timezone, and
+the schedule follows local clock time through DST changes. The firmware
+starts with output disabled after each reboot. The switch and schedule are
+kept in RAM.
+
+Hardware PWM generates the carrier. The envelope uses the appliance's
+GPS/PPS-disciplined UTC, starts at a full UTC minute within the scheduled window, and pauses when GPS
+timing is no longer qualified. The receiver sets its own display timezone.
+The WWVB DST flags come from the embedded US timezone rules. This is the
+legacy AM format for compatible clocks. DUT1 is encoded as zero and the
+leap-second warning stays clear. See the
+[NIST format description](https://tf.nist.gov/general/pdf/85.pdf) and the
+[Pico-WWVB project](https://github.com/geerlingguy/Pico-WWVB) for antenna
+placement examples.
+
+Run the host encoder and envelope test with:
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror -I. tests/test_wwvb.c wwvb.c \
+  timezone_lookup.c generated/timezone_data.c -o /tmp/test_wwvb
+/tmp/test_wwvb
+```
+
 ## Optional health broadcast
 
 The legacy JSON broadcast can be enabled explicitly if needed. Default port: 4040.

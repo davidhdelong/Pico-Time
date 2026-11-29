@@ -166,6 +166,20 @@ foreach(def ${OPTIONAL_DEFINES})
     endif()
 endforeach()
 
+option(WWVB_ENABLE "Enable local WWVB clock transmitter" OFF)
+set(WWVB_GPIO "20" CACHE STRING "First of two adjacent Pico WWVB GPIOs")
+if(WWVB_ENABLE)
+    if(DEFINED HTTP_SERVER_ENABLE AND NOT HTTP_SERVER_ENABLE)
+        message(FATAL_ERROR "WWVB scheduling requires the HTTP dashboard")
+    endif()
+    if(NOT WWVB_GPIO MATCHES "^(0|2|4|6|8|10|12|14|16|18|20|26)$")
+        message(FATAL_ERROR "WWVB_GPIO must be an even GPIO with both pins exposed on Pico 2 W")
+    endif()
+    target_sources(pico_gps_l76k PRIVATE wwvb.c)
+    target_compile_definitions(pico_gps_l76k PRIVATE WWVB_ENABLE=1 WWVB_GPIO=${WWVB_GPIO})
+    target_link_libraries(pico_gps_l76k hardware_pwm)
+endif()
+
 target_link_libraries(pico_gps_l76k
     pico_stdlib
     pico_cyw43_arch_lwip_poll

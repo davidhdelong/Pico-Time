@@ -89,6 +89,7 @@ def run(args, env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--variant', choices=['l76k', 'ubx', 'both'], default='both')
+    parser.add_argument('--wwvb', action='store_true', help='include the optional WWVB transmitter')
     parser.add_argument('--tests-only', action='store_true')
     args = parser.parse_args()
     BUILD.mkdir(parents=True, exist_ok=True)
@@ -118,11 +119,12 @@ def main():
     variants = ['l76k', 'ubx'] if args.variant == 'both' else [args.variant]
     from presentation_config import configuration
     manifest = {'timezone': versions, 'target': TARGET, 'experimental': True,
-                'configuration': configuration(env), 'images': {}}
+                'configuration': configuration(env), 'wwvb': args.wwvb, 'images': {}}
     for variant in variants:
         run(['cargo', 'build', '-p', 'pico-time-rust', '--release', '--locked', '--target', TARGET,
-             '--no-default-features', '--features', variant], env)
-        elf = BUILD / f'pico-time-rust-{variant}.elf'
+             '--no-default-features', '--features', variant + (',wwvb' if args.wwvb else '')], env)
+        suffix = '-wwvb' if args.wwvb else ''
+        elf = BUILD / f'pico-time-rust-{variant}{suffix}.elf'
         uf2 = elf.with_suffix('.uf2')
         shutil.copyfile(BUILD / 'target' / TARGET / 'release/pico-time-rust', elf)
         run([picotool, 'uf2', 'convert', str(elf), str(uf2)], env)
@@ -130,7 +132,7 @@ def main():
         manifest['images'][variant] = {'elf': str(elf.relative_to(ROOT)), 'uf2': str(uf2.relative_to(ROOT)),
                                       'sha256': hashlib.sha256(uf2.read_bytes()).hexdigest()}
         print(f'Ready to test: {uf2}', flush=True)
-    (BUILD / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    (BUILD / ('manifest-wwvb.json' if args.wwvb else 'manifest.json')).write_text(json.dumps(manifest, indent=2) + '\n')
 
 if __name__ == '__main__':
     main()

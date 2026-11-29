@@ -43,6 +43,16 @@
 #include "ntp_uncertainty.h"
 #include "pps_capture_timing.h"
 #include "generated/timezone_data.h"
+#if WWVB_ENABLE
+#include "hardware/pwm.h"
+#include "wwvb.h"
+
+/* Publish a complete schedule between the network core and timing loop. */
+static uint32_t wwvb_options;
+enum { WWVB_OFF, WWVB_WAIT_GPS, WWVB_WAIT_ZONE, WWVB_OUTSIDE_WINDOW,
+       WWVB_WAIT_MINUTE, WWVB_TRANSMITTING, WWVB_NO_PWM };
+static uint32_t wwvb_status;
+#endif
 
 
 #ifndef DEBUG_LOG
@@ -3772,6 +3782,17 @@ static const char http_dashboard[] =
 #endif
     "<dd id=hdop>-</dd><dt>Position</dt><dd id=pos>-</dd></dl></section>"
     "<section><h2>Local time</h2><dl><dt>Local snapshot</dt><dd id=localtime>-</dd><dt>Zone</dt><dd id=tzname>-</dd><dt>UTC offset</dt><dd id=tzoffset>-</dd><dt>Daylight saving</dt><dd id=tzdst>-</dd></dl><p class=note>Presentation only. GPS, RTC and NTP stay in UTC.</p></section>"
+#if WWVB_ENABLE
+    "<section><h2>WWVB radio-clock output</h2>"
+    "<form id=wwvbform><fieldset id=wwvbedit disabled style='border:0;padding:0;margin:0'>"
+    "<label><input id=wwvbenabled type=checkbox> Enable 60 kHz output</label>"
+    "<p><label>Start <input id=wwvbstart type=time value='00:00' required></label> "
+    "<label>Stop <input id=wwvbstop type=time value='00:00' required></label></p>"
+    "<button type=submit>Apply schedule</button> <span id=wwvbsave role=status></span></fieldset></form>"
+    "<p id=wwvbstatus role=status>Waiting for device</p>"
+    "<p class=note>Daily appliance time (<span id=wwvbzone>-</span>). "
+    "Stop earlier than start runs overnight. Equal times run all day. Settings reset on reboot.</p></section>"
+#endif
     "<section><h2>RTC / holdover</h2><dl><dt>RTC state</dt><dd id=rtc>-</dd><dt>SQW reference</dt><dd id=sqw>-</dd><dt>SQW offset from GPS</dt><dd id=phase>-</dd><dt>32 kHz reference</dt><dd id=rtc_32k>-</dd><dt>Holdover age</dt><dd id=rtc_age>-</dd><dt>Holdover uncertainty</dt><dd id=rtc_error>-</dd></dl><p class=note id=phase_note>Waiting for a qualified phase mapping.</p></section>"
     "</div><details><summary>Timing diagnostics</summary><div class=grid>"
 #if GPS_PROTOCOL_UBX
@@ -3788,7 +3809,28 @@ static const char http_dashboard[] =
     "<section><h2>System</h2><dl><dt>Firmware</dt><dd id=version>-</dd><dt>Build</dt><dd id=build>-</dd><dt>Uptime</dt><dd id=uptime>-</dd><dt>GPS checksum errors</dt><dd id=gpserr>-</dd><dt>Rejected fixes</dt><dd id=reject>-</dd></dl></section>"
     "</div></details><footer>Snapshots every 2 seconds while visible. Polling pauses in background tabs and backs off on errors. NTP: UDP port 123. No external assets or services.</footer></main><script>"
     "const $=id=>document.getElementById(id),v=(id,x)=>{const e=$(id);if(e)e.textContent=x==null?'-':x};let tickBusy=false,timer,lastSuccess=0,failures=0;"
+#if WWVB_ENABLE
+    "let wwvbLoaded=false,wwvbSaving=false;"
+    "const wwvbTime=m=>String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');"
+    "function wwvbRender(d){if(!Number.isInteger(d.wwvb_start)||!Number.isInteger(d.wwvb_stop))return;"
+    "if(!wwvbLoaded){$('wwvbenabled').checked=d.wwvb_enabled;$('wwvbstart').value=wwvbTime(d.wwvb_start);"
+    "$('wwvbstop').value=wwvbTime(d.wwvb_stop);$('wwvbedit').disabled=false;wwvbLoaded=true;}"
+    "v('wwvbzone',d.timezone_name);v('wwvbstatus',['Disabled','Waiting for GPS/PPS','Waiting for timezone',"
+    "'Outside scheduled hours','Waiting for the next UTC minute','Broadcasting','PWM unavailable'][d.wwvb_status]);}"
+    "$('wwvbform').onsubmit=async e=>{e.preventDefault();if(!wwvbLoaded||wwvbSaving)return;"
+    "let a=$('wwvbstart').value,b=$('wwvbstop').value;"
+    "if(!/^[0-9]{2}:[0-9]{2}$/.test(a)||!/^[0-9]{2}:[0-9]{2}$/.test(b))return;"
+    "wwvbSaving=true;$('wwvbedit').disabled=true;v('wwvbsave','Applying…');"
+    "const ac=new AbortController(),timeout=setTimeout(()=>ac.abort(),5000);"
+    "try{const r=await fetch('/api/wwvb/'+($('wwvbenabled').checked?1:0)+'/'+a+'/'+b,"
+    "{method:'PUT',cache:'no-store',signal:ac.signal});await r.text();if(!r.ok)throw Error('Rejected');"
+    "v('wwvbsave','Applied');tick()}catch(e){v('wwvbsave','Could not confirm settings. Reload to check.')}"
+    "finally{clearTimeout(timeout);wwvbSaving=false;$('wwvbedit').disabled=false}};"
+#endif
     "async function tick(){if(tickBusy||document.hidden)return;tickBusy=true;const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),5000);try{const r=await fetch('/api/health',{cache:'no-store',signal:ac.signal});if(!r.ok)throw Error('HTTP '+r.status);let d=await r.json();if(!Number.isFinite(d.unix)||!Number.isFinite(d.sntp_stratum))throw Error('Invalid health snapshot');if(document.hidden)return;lastSuccess=Date.now();failures=0;document.body.className='';"
+#if WWVB_ENABLE
+    "wwvbRender(d);"
+#endif
     "const locked=d.sntp_stratum===1&&d.clock_uncertainty_valid,holdover=d.sntp_stratum===2&&d.clock_uncertainty_valid;$('status').className='sub '+(locked?'good':'warn');"
     "v('status',locked?'GPS disciplined / UTC synchronized':holdover?'RTC holdover / GPS precision unavailable':'Unqualified time / do not use as a precision reference');v('freshness','Live snapshot');"
     "v('utc',d.unix?new Date(d.unix*1000).toISOString().replace('T',' ').replace('.000Z',' UTC'):'Unavailable');v('src',d.src);v('state',d.clock_state);"
@@ -4051,6 +4093,15 @@ static int http_build_health_json(char *out, size_t out_len) {
         u.placement_window_ns / 1000.0, u.placement_offset_ns / 1000.0,
         (unsigned long)__atomic_load_n(&pps_capture_faults, __ATOMIC_RELAXED));
     if (added < 0 || (size_t)added >= out_len - offset) return -1;
+#if WWVB_ENABLE
+    offset += (size_t)added - 1; /* Replace the closing brace. */
+    wwvb_schedule_t schedule = wwvb_schedule_unpack(__atomic_load_n(&wwvb_options, __ATOMIC_RELAXED));
+    added = snprintf(out + offset, out_len - offset,
+        ",\"wwvb_enabled\":%s,\"wwvb_start\":%u,\"wwvb_stop\":%u,\"wwvb_status\":%u}",
+        schedule.enabled ? "true" : "false", schedule.start, schedule.stop,
+        (unsigned)__atomic_load_n(&wwvb_status, __ATOMIC_RELAXED));
+    if (added < 0 || (size_t)added >= out_len - offset) return -1;
+#endif
     return (int)offset + added;
 }
 
@@ -4274,6 +4325,18 @@ static err_t http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t er
     }
     if (!headers_done) return ERR_OK;
     __atomic_add_fetch(&http_request_count, 1, __ATOMIC_RELAXED);
+#if WWVB_ENABLE
+    /* A cross-origin browser must preflight PUT. This server has no CORS route. */
+    if (strncmp(state->request, "PUT /api/wwvb/", sizeof("PUT /api/wwvb/") - 1) == 0) {
+        static const char invalid[] = "Invalid WWVB schedule\n";
+        static const char applied[] = "Schedule applied\n";
+        wwvb_schedule_t schedule;
+        if (!wwvb_schedule_parse_request(state->request, &schedule))
+            return http_send_response(tpcb, "text/plain", 400, invalid, sizeof(invalid) - 1);
+        __atomic_store_n(&wwvb_options, wwvb_schedule_pack(schedule), __ATOMIC_RELAXED);
+        return http_send_response(tpcb, "text/plain", 200, applied, sizeof(applied) - 1);
+    }
+#endif
     if (strncmp(state->request, "GET /api/health ", 16) == 0) {
         state->owned_body = mem_malloc(HTTP_HEALTH_CAPACITY);
         if (!state->owned_body) {
@@ -4706,6 +4769,73 @@ static void core1_entry(void) {
     }
 }
 
+#if WWVB_ENABLE
+#define WWVB_PIN_CONFLICT(pin) (WWVB_GPIO == (pin) || WWVB_GPIO + 1 == (pin))
+_Static_assert(!WWVB_PIN_CONFLICT(GPS_UART_TX_PIN) && !WWVB_PIN_CONFLICT(GPS_UART_RX_PIN) &&
+    !WWVB_PIN_CONFLICT(GPS_PPS_PIN) && !WWVB_PIN_CONFLICT(RTC_SDA_PIN) &&
+    !WWVB_PIN_CONFLICT(RTC_SCL_PIN) && !WWVB_PIN_CONFLICT(RTC_SQW_PIN) &&
+    !WWVB_PIN_CONFLICT(RTC_32KHZ_GPIO) &&
+    (!TM1637_ENABLE || (!WWVB_PIN_CONFLICT(TM1637_CLK_PIN) && !WWVB_PIN_CONFLICT(TM1637_DIO_PIN))),
+    "WWVB GPIO pair conflicts with configured GPS, RTC or display wiring");
+
+static wwvb_t wwvb_state;
+static uint wwvb_slice;
+static uint16_t wwvb_ticks;
+static bool wwvb_on;
+
+static void wwvb_output_init(void) {
+    uint32_t ticks = (clock_get_hz(clk_sys) + 30000u) / 60000u;
+    if (ticks < 2 || ticks > UINT16_MAX) return;
+    wwvb_ticks = (uint16_t)ticks;
+    wwvb_slice = pwm_gpio_to_slice_num(WWVB_GPIO);
+    pwm_config config = pwm_get_default_config();
+    pwm_config_set_wrap(&config, wwvb_ticks - 1);
+    pwm_config_set_output_polarity(&config, false, true);
+    pwm_init(wwvb_slice, &config, false);
+    pwm_set_both_levels(wwvb_slice, 0, wwvb_ticks); /* Both pads low. */
+    gpio_set_function(WWVB_GPIO, GPIO_FUNC_PWM);
+    gpio_set_function(WWVB_GPIO + 1, GPIO_FUNC_PWM);
+    pwm_set_enabled(wwvb_slice, true);
+}
+
+static void wwvb_output_update(bool qualified, uint32_t utc, uint32_t fraction) {
+    static uint32_t previous_options, previous_second, last_status;
+    static bool zone_ready, scheduled;
+
+    uint32_t options = __atomic_load_n(&wwvb_options, __ATOMIC_RELAXED);
+    wwvb_schedule_t schedule = wwvb_schedule_unpack(options);
+    unsigned status;
+    if (!schedule.enabled) status = WWVB_OFF;
+    else if (!wwvb_ticks) status = WWVB_NO_PWM;
+    else if (!qualified) status = WWVB_WAIT_GPS;
+    else {
+        if (options != previous_options || utc != previous_second || last_status == WWVB_WAIT_GPS) {
+            bool all_day = schedule.start == schedule.stop;
+            mutex_enter_blocking(&stats_mutex);
+            timezone_id_t zone = timezone_state.current_id;
+            zone_ready = all_day || timezone_state.lookup_valid;
+            mutex_exit(&stats_mutex);
+            scheduled = zone_ready && wwvb_schedule_allows(schedule, wwvb_unix_time(utc), zone);
+        }
+        status = !zone_ready ? WWVB_WAIT_ZONE : !scheduled ? WWVB_OUTSIDE_WINDOW : WWVB_WAIT_MINUTE;
+    }
+    previous_options = options;
+    previous_second = utc;
+
+    bool on = wwvb_carrier(&wwvb_state, status == WWVB_WAIT_MINUTE, utc, fraction);
+    if (wwvb_state.active) status = WWVB_TRANSMITTING;
+    if (status != last_status) {
+        last_status = status;
+        __atomic_store_n(&wwvb_status, status, __ATOMIC_RELAXED);
+    }
+    if (on != wwvb_on) {
+        wwvb_on = on;
+        uint16_t half = wwvb_ticks / 2;
+        pwm_set_both_levels(wwvb_slice, on ? half : 0, on ? half : wwvb_ticks);
+    }
+}
+#endif
+
 int main(void) {
     stdio_init_all();
     watchdog_enable(WATCHDOG_TIMEOUT_MS, true);
@@ -4741,6 +4871,9 @@ int main(void) {
     pps_pio_init();
 tm1637_init();
 
+#if WWVB_ENABLE
+    wwvb_output_init();
+#endif
     rtc_cache_poll();
     update_time_snapshot();
     last_time_snapshot_update = get_absolute_time();
@@ -5141,6 +5274,10 @@ tm1637_init();
         sntp_quality_t display_quality = SNTP_QUALITY_NONE;
         display_time_valid = get_sntp_time_at(hires_time_ns(), &display_ntp, &display_fraction, NULL, &display_quality);
         bool display_pps_locked = display_quality == SNTP_QUALITY_PPS;
+#if WWVB_ENABLE
+        /* Use UTC before applying the display's independent timezone. */
+        wwvb_output_update(display_time_valid && display_pps_locked, display_ntp, display_fraction);
+#endif
         bool display_rtc_fallback = display_quality == SNTP_QUALITY_RTC_SQW ||
             display_quality == SNTP_QUALITY_COARSE_RTC;
         if (display_time_valid && strcmp(DISPLAY_TIME_MODE, "UTC") != 0) {

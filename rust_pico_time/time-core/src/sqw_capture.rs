@@ -1,13 +1,26 @@
 //! Preserve GPIO IRQ edge time/polarity across async task scheduling.
 use heapless::Deque;
 
-pub const PIN: usize = 17;
-pub const GROUP: usize = PIN / 8;
-pub const SHIFT: usize = (PIN % 8) * 4;
 pub const FALL: u32 = 4;
 pub const RISE: u32 = 8;
-pub const EDGE_MASK: u32 = (FALL | RISE) << SHIFT;
 pub const MAX_AGE_NS: u64 = 100_000_000;
+
+pub struct EdgeRegister {
+    pub group: usize,
+    pub shift: usize,
+    pub mask: u32,
+}
+
+impl EdgeRegister {
+    pub const fn for_pin(pin: usize) -> Self {
+        let shift = (pin % 8) * 4;
+        Self {
+            group: pin / 8,
+            shift,
+            mask: (FALL | RISE) << shift,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Edge {
