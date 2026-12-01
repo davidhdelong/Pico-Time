@@ -98,6 +98,8 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
     nav, stale, locked, holdover, unavailable, stable, expired = rows
     assert all(r['ntp_broadcast_sent']==4 and r['ntp_broadcast_errors']==1 for r in rows)
     assert nav['rtc_trim_test_ppm'] is None and nav['rtc_trim_test_uncertainty_ppm'] is None
+    assert nav['rtc_aging_enabled'] is True and nav['rtc_aging_pending'] is False
+    assert nav['rtc_aging_failed'] is False and nav['rtc_aging_adjustments']==nav['rtc_aging_failures']==0
     assert holdover['rtc_trim_test_ready'] is False and holdover['rtc_trim_test_candidate_delta']==0
     assert nav['stability_adev_ppb']==[None]*4
     assert locked['stability_adev_ppb'][:2]==[0,0] and locked['stability_adev_ppb'][2:]==[None,None]

@@ -34,7 +34,9 @@ typedef struct {
 } p4_rtc_trim_status_t;
 typedef struct {
     bool present, osf, calendar_valid, epoch_valid;
+    bool aging_pending, aging_failed;
     int8_t aging;
+    uint32_t aging_adjustments, aging_failures;
     double temperature;
     uint64_t calendar_ns, edge_ns, raw_edge_ns, reference_ns, reference_pps_ns;
     int64_t calendar_s, epoch_s, reference_s;
@@ -52,6 +54,10 @@ bool p4_rtc_encode(int64_t epoch, uint8_t regs[7]);
 bool p4_rtc_read(const p4_rtc_bus_t *bus, p4_rtc_registers_t *out);
 bool p4_rtc_configure(const p4_rtc_bus_t *bus);
 bool p4_rtc_set_calendar(const p4_rtc_bus_t *bus, int64_t epoch);
+bool p4_rtc_write_aging(const p4_rtc_bus_t *bus, int8_t current, int8_t target);
+/* Poll readiness or completion of a confirmed forced temperature conversion. */
+bool p4_rtc_aging_conversion(const p4_rtc_bus_t *bus, int8_t target,
+                           bool *requested, bool *complete);
 void p4_rtc_invalidate(p4_rtc_t *r);
 void p4_rtc_update(p4_rtc_t *r, const p4_rtc_registers_t *v, bool ok, uint64_t now);
 /* One report per 32768 rising edges. The IRQ timestamp must have a validated
@@ -80,3 +86,5 @@ void p4_rtc_counter(p4_rtc_t *r, uint64_t ns, uint32_t sequence, uint64_t bound_
     uint32_t pps_period_ns, uint32_t pps_samples, uint64_t error_ns);
 bool p4_rtc_qualified(const p4_rtc_t *r, uint64_t now);
 p4_rtc_trim_status_t p4_rtc_trim_status(const p4_rtc_t *r, bool gps_locked, uint64_t now);
+bool p4_rtc_begin_aging(p4_rtc_t *r, bool gps_locked, uint64_t now, int8_t *target);
+void p4_rtc_finish_aging(p4_rtc_t *r, bool applied);

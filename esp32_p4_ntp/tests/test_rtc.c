@@ -7,13 +7,25 @@
 #include <string.h>
 #define NS 1000000000ULL
 static const int64_t BASE=1795000000;
-typedef struct { uint8_t regs[19]; bool fail,drop_calendar; unsigned osf_clear_writes; } fake_t;
+typedef struct {
+    uint8_t regs[19];
+    bool fail,drop_calendar,drop_aging,drop_conversion;
+    unsigned osf_clear_writes,aging_writes,conversion_requests;
+} fake_t;
 static bool read_fake(void *ctx,uint8_t reg,uint8_t *out,size_t n) {
     fake_t *f=ctx;if (f->fail || reg+n>19) return false;memcpy(out,f->regs+reg,n);return true;
 }
 static bool write_fake(void *ctx,uint8_t reg,const uint8_t *data,size_t n) {
     fake_t *f=ctx;if (f->fail || reg+n>19) return false;
     if (reg==0 && f->drop_calendar) return true;
+    if (reg==0x10) {
+        ++f->aging_writes;
+        if (f->drop_aging) return true;
+    }
+    if (reg==0x0e && (data[0]&0x20)) {
+        ++f->conversion_requests;
+        if (f->drop_conversion) return true;
+    }
     for (size_t i=0;i<n;++i) {
         if (reg+i==15) {
             if (!(data[i]&0x80)) ++f->osf_clear_writes;
@@ -21,6 +33,37 @@ static bool write_fake(void *ctx,uint8_t reg,const uint8_t *data,size_t n) {
         } else f->regs[reg+i]=data[i];
     }
     return true;
+}
+static void verified_aging_and_conversion(void) {
+    fake_t chip={0};
+    p4_rtc_bus_t bus={.ctx=&chip,.read=read_fake,.write=write_fake};
+    chip.regs[0x0e]=4;
+    chip.regs[0x0f]=8|4|3;
+    assert(!p4_rtc_write_aging(&bus,1,-1)); /* Only one step. */
+    assert(!p4_rtc_write_aging(&bus,1,0));  /* Stale starting value. */
+    assert(chip.aging_writes==0);
+    chip.drop_aging=true;
+    assert(!p4_rtc_write_aging(&bus,0,-1));
+    assert(chip.regs[0x10]==0);
+    chip.drop_aging=false;
+    assert(p4_rtc_write_aging(&bus,0,-1));
+    assert(chip.regs[0x10]==255 && chip.regs[0x0f]==15);
+    bool requested=false, complete=false;
+    assert(p4_rtc_aging_conversion(&bus,-1,&requested,&complete));
+    assert(!requested && !complete && chip.conversion_requests==0);
+    chip.regs[0x0f]&=(uint8_t)~4;
+    chip.drop_conversion=true;
+    assert(!p4_rtc_aging_conversion(&bus,-1,&requested,&complete));
+    chip.drop_conversion=false;
+    assert(p4_rtc_aging_conversion(&bus,-1,&requested,&complete));
+    assert(requested && !complete && chip.regs[0x0e]==0x24);
+    assert(p4_rtc_aging_conversion(&bus,-1,&requested,&complete) && !complete);
+    chip.regs[0x0e]&=(uint8_t)~0x20;chip.regs[0x0f]|=4;
+    assert(p4_rtc_aging_conversion(&bus,-1,&requested,&complete) && !complete);
+    chip.regs[0x0f]&=(uint8_t)~4;
+    assert(p4_rtc_aging_conversion(&bus,-1,&requested,&complete) && complete);
+    assert(chip.conversion_requests==2 && chip.regs[0x0f]==11);
+    assert(!p4_rtc_aging_conversion(&bus,0,&requested,&complete));
 }
 static void codec_and_verified_bus(void) {
     assert(P4_UBX_BAUD==38400);
@@ -145,7 +188,7 @@ static void coarse_without_gps_and_requalification(void) {
     for(unsigned i=1;i<=420;++i)now=report(&s,i,true,0.25,0);
     assert(s.c.rtc.epoch_valid && s.c.rtc.signal.valid); /* Report sequence wraps safely. */
 }
-static void long_window_trim_test(double ppm, uint64_t gps_bound, bool ready) {
+static void long_window_trim_test(double ppm, uint64_t gps_bound, bool ready, int step) {
     p4_rtc_t rtc={0};
     p4_rtc_registers_t registers={.epoch_s=BASE,.control=4,.status=8,.calendar_valid=true};
     p4_rtc_update(&rtc,&registers,true,NS);
@@ -167,10 +210,29 @@ static void long_window_trim_test(double ppm, uint64_t gps_bound, bool ready) {
     assert(s.samples==RTC_SLOPE_WINDOW && s.fit_span_s>=P4_RTC_TRIM_TEST_WINDOW_S);
     assert(s.estimate_valid && fabs(s.frequency_ppm-ppm)<0.003);
     assert(s.uncertainty_ppm>0.01 && s.ready==ready);
-    assert(s.candidate_delta==(ready && ppm!=0.0 ? (ppm<0 ? -1 : 1) : 0));
+    assert(s.candidate_delta==step);
     assert(rtc.aging==0);
     p4_rtc_update(&rtc,&registers,true,now);
     assert(rtc.signal.valid && p4_rtc_qualified(&rtc,now));
+    int8_t target=0;
+    assert(!p4_rtc_begin_aging(&rtc,false,now,&target));
+    assert(!p4_rtc_begin_aging(&rtc,true,now+3*NS,&target));
+    p4_rtc_t applying=rtc;
+    assert(p4_rtc_begin_aging(&applying,true,now,&target)==(step!=0));
+    if (step) {
+        assert(target==step && applying.aging_pending && !p4_rtc_qualified(&applying,now));
+        p4_rtc_counter(&applying,now+NS,23401u,50000,true,now,BASE,(uint32_t)NS,100,gps_bound);
+        assert(applying.edge_ns==0 && !applying.trim_test.fit.count);
+        p4_rtc_t failed=applying;
+        p4_rtc_finish_aging(&failed,false);
+        assert(failed.aging_failed && !failed.aging_pending && failed.aging_failures==1);
+        p4_rtc_t retried=rtc;
+        retried.aging_failed=failed.aging_failed;
+        assert(!p4_rtc_begin_aging(&retried,true,now,&target));
+        p4_rtc_finish_aging(&applying,true);
+        assert(applying.aging_adjustments==1 && !applying.aging_pending && !applying.aging_failed);
+        assert(!p4_rtc_begin_aging(&applying,true,now,&target));
+    }
     p4_rtc_t manually_trimmed=rtc;
     registers.aging=1;
     p4_rtc_update(&manually_trimmed,&registers,true,now);
@@ -184,14 +246,16 @@ static void long_window_trim_test(double ppm, uint64_t gps_bound, bool ready) {
 int main(void) {
     assert(P4_RTC_32K==2 && P4_RTC_SQW<0);
     codec_and_verified_bus();
+    verified_aging_and_conversion();
     qualified_counter_holdover(0.37,10,false);
     qualified_counter_holdover(0.00001,-10,false);
     qualified_counter_holdover(0.37,10,true);
     qualified_counter_holdover(0.37,-10,true);
     coarse_without_gps_and_requalification();
-    long_window_trim_test(-0.46,120000,true);
-    long_window_trim_test(0.31,120000,true);
-    long_window_trim_test(0,120000,true);
-    long_window_trim_test(-0.46,900000,false);
+    long_window_trim_test(-0.46,120000,true,-1);
+    long_window_trim_test(0.31,120000,true,1);
+    long_window_trim_test(0,120000,true,0);
+    long_window_trim_test(0.061,1000,true,0);
+    long_window_trim_test(-0.46,900000,false,0);
     puts("P4 32k-only RTC: SQW disabled, calendar/trim/OSF safety, GPS epoch alignment, +/-10 ppm rate, arbitrary phase, count wrap/gaps, signal/I2C/OSF faults, NTP holdover/expiry/recovery passed");
 }

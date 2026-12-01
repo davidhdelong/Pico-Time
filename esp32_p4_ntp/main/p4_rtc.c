@@ -60,6 +60,33 @@ bool p4_rtc_set_calendar(const p4_rtc_bus_t *b, int64_t epoch) {
     uint8_t status=(check.status & 0x0c)|3;
     return b->write(b->ctx,15,&status,1) && b->read(b->ctx,15,&status,1) && !(status&0x80);
 }
+static bool read_aging_control(const p4_rtc_bus_t *b, uint8_t regs[3]) {
+    return b->read(b->ctx,0x0e,regs,3) &&
+        (regs[0]&0xdf)==0x04 && (regs[1]&0x88)==0x08;
+}
+bool p4_rtc_write_aging(const p4_rtc_bus_t *b, int8_t current, int8_t target) {
+    uint8_t regs[3], verify, value=(uint8_t)target;
+    if (abs((int)target-current)!=1 ||
+        !read_aging_control(b,regs) || regs[2]!=(uint8_t)current) return false;
+    return b->write(b->ctx,0x10,&value,1) &&
+        b->read(b->ctx,0x10,&verify,1) && verify==value;
+}
+bool p4_rtc_aging_conversion(const p4_rtc_bus_t *b, int8_t target,
+                           bool *requested, bool *complete) {
+    uint8_t regs[3];
+    *complete=false;
+    if (!read_aging_control(b,regs) || regs[2]!=(uint8_t)target) return false;
+    if ((regs[0]&0x20) || (regs[1]&4)) return true;
+    if (*requested) {
+        *complete=true;
+        return true;
+    }
+    uint8_t control=regs[0]|0x20, verify;
+    if (!b->write(b->ctx,0x0e,&control,1) ||
+        !b->read(b->ctx,0x0e,&verify,1) || !(verify&0x20)) return false;
+    *requested=true;
+    return true;
+}
 static void reset_alignment(p4_rtc_t *r) {
     memset(&r->alignment,0,sizeof(r->alignment));r->epoch_valid=false;
     r->reference_ns=r->reference_pps_ns=0;r->gps_report_ns=r->gps_pps_ns=0;
@@ -88,7 +115,7 @@ void p4_rtc_update(p4_rtc_t *r, const p4_rtc_registers_t *v, bool ok, uint64_t n
     if (!r->calendar_valid || (v->control&0xdf)!=0x04 || !(v->status&8))p4_rtc_invalidate(r);
 }
 bool p4_rtc_qualified(const p4_rtc_t *r, uint64_t now) {
-    return r->present && r->calendar_valid && !r->osf && r->epoch_valid &&
+    return !r->aging_pending && r->present && r->calendar_valid && !r->osf && r->epoch_valid &&
         r->alignment.qualified && r->signal.valid && r->reference_ns &&
         timing_edge_fresh(now,r->edge_ns,2500000000ULL) &&
         timing_edge_fresh(now,r->calendar_ns,2500000000ULL) && r->period_ns;
@@ -137,7 +164,8 @@ static void observe_trim_test(p4_rtc_trim_test_t *t, uint64_t ns, uint32_t seque
 p4_rtc_trim_status_t p4_rtc_trim_status(const p4_rtc_t *r, bool gps_locked, uint64_t now) {
     const p4_rtc_trim_test_t *t=&r->trim_test;
     p4_rtc_trim_status_t s={0};
-    if (!gps_locked || !t->origin_utc_ns || !timing_edge_fresh(now,t->last_capture_ns,2500000000ULL))
+    if (r->aging_pending || !gps_locked || !t->origin_utc_ns ||
+        !timing_edge_fresh(now,t->last_capture_ns,2500000000ULL))
         return s;
     s.samples=t->fit.count;
     s.observed_s=(t->last_utc_ns-t->origin_utc_ns)/NS;
@@ -148,13 +176,37 @@ p4_rtc_trim_status_t p4_rtc_trim_status(const p4_rtc_t *r, bool gps_locked, uint
     s.uncertainty_ppm=t->fit.uncertainty_ppm+t->capture_uncertainty_ppm;
     s.ready=s.fit_span_s>=P4_RTC_TRIM_TEST_WINDOW_S &&
         s.uncertainty_ppm<=RTC_AGING_MAX_UNCERTAINTY_PPM;
-    if (s.ready && fabs(s.frequency_ppm)>=3*s.uncertainty_ppm)
+    /* A step must improve the nominal offset even at the closest end of
+     * the error interval. This avoids hunting around the half-LSB boundary. */
+    if (s.ready && fabs(s.frequency_ppm)>=3*s.uncertainty_ppm &&
+        fabs(s.frequency_ppm)-s.uncertainty_ppm>RTC_AGING_PPM_PER_LSB/2)
         s.candidate_delta=rtc_aging_delta(s.frequency_ppm,RTC_AGING_PPM_PER_LSB,1,r->aging);
     return s;
+}
+bool p4_rtc_begin_aging(p4_rtc_t *r, bool locked, uint64_t now, int8_t *target) {
+    if (r->aging_failed || !locked || !p4_rtc_qualified(r,now)) return false;
+    p4_rtc_trim_status_t trim=p4_rtc_trim_status(r,locked,now);
+    if (!trim.candidate_delta) return false;
+    *target=(int8_t)(r->aging+trim.candidate_delta);
+    r->aging_pending=true;
+    p4_rtc_invalidate(r);
+    return true;
+}
+void p4_rtc_finish_aging(p4_rtc_t *r, bool applied) {
+    if (!r->aging_pending) return;
+    p4_rtc_invalidate(r);
+    r->aging_pending=false;
+    if (applied) ++r->aging_adjustments;
+    else {
+        r->aging_failed=true;
+        ++r->aging_failures;
+    }
 }
 void p4_rtc_counter(p4_rtc_t *r,uint64_t ns,uint32_t sequence,uint64_t bound,
                    bool locked,uint64_t pps,int64_t epoch,uint32_t period,
                    uint32_t samples,uint64_t error) {
+    /* Neither rate model may learn across a physical trim/conversion. */
+    if (r->aging_pending) return;
     bool continuous=!r->signal.last_ns || (ns>r->signal.last_ns &&
         sequence-r->signal.sequence==1 && ns-r->signal.last_ns>=995000000ULL &&
         ns-r->signal.last_ns<=1005000000ULL);

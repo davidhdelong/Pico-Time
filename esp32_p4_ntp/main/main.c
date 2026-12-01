@@ -228,6 +228,18 @@ static void rtc_capture_task(void *arg) {
         xSemaphoreGive(state_mutex);
     }
 }
+static bool rtc_apply_aging(const p4_rtc_bus_t *bus, int8_t current, int8_t target) {
+    if (!p4_rtc_write_aging(bus,current,target)) return false;
+    uint64_t started=now_ns();
+    bool requested=false;
+    while (now_ns()-started<2000000000ULL) {
+        bool complete;
+        if (!p4_rtc_aging_conversion(bus,target,&requested,&complete)) return false;
+        if (complete) return true;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return false;
+}
 static void rtc_bus_task(void *arg) {
     (void)arg;p4_rtc_bus_t bus={.ctx=rtc_device,.read=rtc_read_adapter,.write=rtc_write_adapter};
     bool configured=false;
@@ -238,7 +250,8 @@ static void rtc_bus_task(void *arg) {
             changed=true;configured=p4_rtc_configure(&bus);ok=configured && p4_rtc_read(&bus,&v);
         }
         if (!ok) configured=false;
-        uint64_t now=now_ns();bool set=false;int64_t epoch=0;
+        uint64_t now=now_ns();bool set=false,trim=false;int64_t epoch=0;
+        int8_t target=0;
         xSemaphoreTake(state_mutex,portMAX_DELAY);
         if (changed) p4_rtc_invalidate(&clock_state.rtc);
         p4_rtc_update(&clock_state.rtc,&v,ok,now);
@@ -246,6 +259,8 @@ static void rtc_bus_task(void *arg) {
         if (ok && sample.locked && (!clock_state.rtc.calendar_valid || llabs(v.epoch_s-sample.time.unix_sec)>=5)) {
             epoch=sample.time.unix_sec;set=true;
             p4_rtc_invalidate(&clock_state.rtc);clock_state.rtc.calendar_valid=false;
+        } else if (ok) {
+            trim=p4_rtc_begin_aging(&clock_state.rtc,sample.locked,now_ns(),&target);
         }
         xSemaphoreGive(state_mutex);
         if (set) {
@@ -254,6 +269,14 @@ static void rtc_bus_task(void *arg) {
             xSemaphoreTake(state_mutex,portMAX_DELAY);
             if (ok) ++clock_state.rtc.writes;else ++clock_state.rtc.write_errors;
             p4_rtc_update(&clock_state.rtc,&v,ok,now_ns());
+            xSemaphoreGive(state_mutex);
+        } else if (trim) {
+            bool applied=rtc_apply_aging(&bus,v.aging,target);
+            ok=p4_rtc_read(&bus,&v);
+            xSemaphoreTake(state_mutex,portMAX_DELAY);
+            p4_rtc_update(&clock_state.rtc,&v,ok,now_ns());
+            p4_rtc_finish_aging(&clock_state.rtc,applied && ok && v.aging==target &&
+                clock_state.rtc.calendar_valid && v.control==0x04 && (v.status&0x8c)==0x08);
             xSemaphoreGive(state_mutex);
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -601,7 +624,8 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         int aging;double temperature,hz;uint32_t errors,writes,write_errors,phase_samples,capture_faults;
         uint64_t holdover_error,holdover_age,phase_jitter,frequency_duration,capture_bound;
         int64_t phase_offset;double frequency_ppm,frequency_uncertainty;
-        bool frequency_valid,phase_qualified;uint32_t phase_rejected,signal_samples;
+        bool frequency_valid,phase_qualified,aging_pending,aging_failed;
+        uint32_t phase_rejected,signal_samples,aging_adjustments,aging_failures;
     } rtc;
     p4_rtc_trim_status_t trim_test;
     char ip[16];
@@ -640,6 +664,8 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     rtc.signal_present=timing_edge_fresh(now,r->signal.last_ns,2500000000ULL);
     rtc.signal_qualified=rtc.signal_present && r->signal.valid;
     rtc.aging=r->aging;rtc.temperature=r->temperature;
+    rtc.aging_pending=r->aging_pending;rtc.aging_failed=r->aging_failed;
+    rtc.aging_adjustments=r->aging_adjustments;rtc.aging_failures=r->aging_failures;
     rtc.hz=rtc.signal_present && r->signal.samples ? 32768.0*(1.0+r->signal.frequency_error_ppm/1e6) : 0;
     rtc.errors=r->i2c_errors;rtc.writes=r->writes;rtc.write_errors=r->write_errors;
     rtc.phase_samples=r->alignment.sample_count;rtc.capture_faults=r->capture_faults;
@@ -800,7 +826,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         "\"ubx_nav_sat_messages\":%u,\"ubx_tim_tp_messages\":%u,\"nmea_gsa_messages\":%u,\"nmea_gsv_messages\":%u,"
         "\"tim_tp_valid\":%s,\"tim_tp_tow_ms\":%u,\"tim_tp_week\":%u,\"tim_tp_qerr_ps\":%ld,\"tim_tp_flags\":%u,\"tim_tp_ref_info\":%u,"
         "\"rtc_phase_qualified\":%s,\"rtc_phase_offset_ns\":%lld,\"rtc_phase_jitter_ns\":%llu,\"rtc_phase_rejected\":%u,"
-        "\"rtc_frequency_valid\":%s,\"rtc_frequency_uncertainty_ppm\":%.6f,\"rtc_observed_s\":%llu,\"rtc_32k_samples\":%u,\"rtc_aging_enabled\":false,"
+        "\"rtc_frequency_valid\":%s,\"rtc_frequency_uncertainty_ppm\":%.6f,\"rtc_observed_s\":%llu,\"rtc_32k_samples\":%u,\"rtc_aging_enabled\":true,"
         "\"uncertainty_capture_ns\":%llu,\"uncertainty_phase_ns\":%llu,\"uncertainty_growth_ns\":%llu,"
         "\"uncertainty_margin_ns\":%llu,\"uncertainty_slew_ns\":%llu,\"uncertainty_total_ns\":%llu,\"uncertainty_frequency_ppm\":%.6f,"
         "\"pps_placement_valid\":false,\"uart_fifo_overflows\":%u,\"uart_buffer_overflows\":%u,\"uart_frame_errors\":%u,\"uart_parity_errors\":%u,"
@@ -846,9 +872,12 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     extra=snprintf(body+n,capacity-(size_t)n,
         ",\"rtc_trim_test_samples\":%u,\"rtc_trim_test_observed_s\":%llu,\"rtc_trim_test_fit_span_s\":%llu,"
         "\"rtc_trim_test_ppm\":%s,\"rtc_trim_test_uncertainty_ppm\":%s,\"rtc_trim_test_ready\":%s,"
-        "\"rtc_trim_test_candidate_delta\":%d}",
+        "\"rtc_trim_test_candidate_delta\":%d,\"rtc_aging_pending\":%s,\"rtc_aging_failed\":%s,"
+        "\"rtc_aging_adjustments\":%u,\"rtc_aging_failures\":%u}",
         (unsigned)trim_test.samples,(unsigned long long)trim_test.observed_s,(unsigned long long)trim_test.fit_span_s,
-        trim_ppm,trim_uncertainty,trim_test.ready?"true":"false",trim_test.candidate_delta);
+        trim_ppm,trim_uncertainty,trim_test.ready?"true":"false",trim_test.candidate_delta,
+        rtc.aging_pending?"true":"false",rtc.aging_failed?"true":"false",
+        (unsigned)rtc.aging_adjustments,(unsigned)rtc.aging_failures);
     if (extra<0) return extra;
     n+=extra;
 #if P4_NTP_BROADCAST

@@ -1,6 +1,6 @@
 # ESP32-P4 PoE Ethernet NTP server
 
-ESP-IDF port (application 0.13.1) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
+ESP-IDF port (application 0.13.2) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
 The internal RMII MAC uses the onboard IP101 PHY, GPIO31 MDC, GPIO52 MDIO,
@@ -56,14 +56,13 @@ holdover policy remains, with a conservative 5 ppm frequency-uncertainty floor.
 No claim is made that all 24 hours will be usable.
 
 SQW is disabled at the DS3231 and has no P4 capture pin, timer, GPIO interrupt
-or epoch dependency. Automatic aging-register trimming remains unimplemented;
-the signed battery-retained trim is read and preserved. All calibration/epoch
-learning is in bounded RAM and must requalify after a restart. Local-time
-presentation retains the last known timezone during GNSS loss; RTC, GNSS,
-servo and NTP operations remain UTC. The RTC is optional, and no TM1637 display
-is required or driven.
+or epoch dependency. The DS3231 retains the signed aging register on backup
+power. Calibration and epoch learning are held in RAM and requalify after a
+restart. Local-time presentation retains the last known timezone during GNSS
+loss. RTC, GNSS, servo and NTP operations use UTC. The RTC is optional, and
+no TM1637 display is required or driven.
 
-### Long-window RTC trim test
+### Automatic RTC aging trim
 
 Version 0.13.1 measures the RTC's 32 kHz rate against GPS in parallel with
 the existing holdover estimator. Each hardware counter report represents
@@ -74,14 +73,29 @@ uncertainty. GPS loss, a discontinuity, RTC invalidation or a changed
 aging register starts a new observation window.
 
 The **RTC & holdover** panel and `rtc_trim_test_*` health fields report
-observation time, the rate estimate, uncertainty and a one-LSB candidate.
-A candidate requires at least six hours of fit data, uncertainty at most
-0.05 ppm and an offset at least three times its uncertainty. This is a
-read-only experiment. It never adjusts the RTC aging register or supplies
-a rate to the live holdover path. Allow at least six uninterrupted hours
-before judging the result.
+observation time, the rate estimate, uncertainty and the next eligible step.
+An adjustment requires fresh GPS lock, qualified RTC holdover data, at least
+six hours of fit data, uncertainty at most 0.05 ppm and an offset at least
+three times its uncertainty. The lower end of the estimated error magnitude
+must also exceed half the nominal 0.1 ppm trim step to avoid reversing trim
+near zero. The firmware changes the aging register by one LSB at a time.
 
-The first UBX rev3 deployment at `10.254.0.11` confirmed OTA slot `ota_0`,
+Version 0.13.2 reads each trim back and verifies a forced DS3231 temperature
+conversion. It relearns the holdover mapping and starts a new six-hour
+observation window after each adjustment. The separate holdover frequency
+estimator continues to compensate residual oscillator error. A failed write,
+readback or conversion pauses further automatic trim until reboot, and RTC
+holdover must requalify from fresh observations. The `rtc_aging_pending`,
+`rtc_aging_failed`, `rtc_aging_adjustments` and `rtc_aging_failures` fields
+show the operation state and counters.
+
+The 0.13.2 UBX rev3 deployment at `10.254.0.11` confirmed OTA slot `ota_1`
+and resumed GPS stratum 1. The new observation window started with aging
+offset zero and no trim faults. All 30 live NTP probes passed with hardware
+timestamps. The first automatic register adjustment awaits six hours of
+qualified measurements from this boot.
+
+The first read-only UBX rev3 deployment (0.13.1) at `10.254.0.11` confirmed OTA slot `ota_0`,
 GPS stratum 1, and qualified 32 kHz holdover. The trim test collected three
 points over its first 294 seconds. All 30 NTP checks returned GPS stratum 1
 with zero new capture faults, timestamp fallbacks or send errors.
@@ -116,9 +130,9 @@ retains existing fields and adds association learning/rejections, satellite/DOP,
 TIM-TP, RTC phase/frequency history, and UTC uncertainty components. The health
 and serial status responses use separate bounded 8 KiB static buffers rather
 than increasing task-stack use. Independent GPIO low/high placement brackets
-are still unavailable on P4 and are labelled as such. Automatic aging trim
-remains disabled. Version 0.7.0 uses 32 kHz-only RTC holdover on GPIO2. The optional physical
-display remains separate work.
+are still unavailable on P4 and are labelled as such. Version 0.7.0
+introduced 32 kHz-only RTC holdover on GPIO2. The optional physical display
+remains separate work.
 
 See [the 0.5.0 implementation and verification handoff](../docs/esp32-p4-parity-update.md).
 
@@ -128,7 +142,7 @@ Connect DS3231 **32K/32.768 kHz → GPIO2**. Leave INT/SQW unconnected.
 SDA→GPIO7, SCL→GPIO8, VCC→3V3 and shared GND remain unchanged. The independent
 32k output is enabled and verified over I2C. INTCN is enabled with both alarms
 disabled and battery SQW disabled, so INT/SQW does not produce a square wave.
-The aging register and oscillator-stop/alarm status are preserved; only a
+Output configuration and calendar writes preserve the aging register. Only a
 verified UTC calendar write can acknowledge OSF.
 
 GPIO2 is input-only with a weak pull-up; use the breakout's existing pull-up or
