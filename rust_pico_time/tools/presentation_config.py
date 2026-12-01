@@ -12,9 +12,9 @@ KEYS = (
     'PICO_TIMEZONE_CANDIDATE_COUNT', 'PICO_TM1637_BRIGHTNESS',
     'PICO_HEALTH_BROADCAST_ENABLE', 'PICO_HEALTH_BROADCAST_PORT', 'PICO_HEALTH_BROADCAST_CRC',
     'PICO_WIFI_RSSI_ENABLE',
-    'PICO_DEBUG_LOG', 'PICO_WWVB_GPIO',
+    'PICO_DEBUG_LOG', 'PICO_WWVB_GPIO', 'PICO_WWVB_EEPROM_ADDR',
 )
-DEFAULTS = dict(zip(KEYS, ('AUTO', 'UTC', 'LOCAL', '15', '3', '7', '0', '4040', '0', '1', '0', '20')))
+DEFAULTS = dict(zip(KEYS, ('AUTO', 'UTC', 'LOCAL', '15', '3', '7', '0', '4040', '0', '1', '0', '20', '0x57')))
 KEYS += tuple(runtime_config.DEFAULTS)
 DEFAULTS.update(runtime_config.DEFAULTS)
 SIGNAL_PINS = {
@@ -88,6 +88,12 @@ def settings(env, source):
             raise ValueError(f'{name} conflicts with {used[pin]} on GPIO{pin}')
         used[pin] = name
     wwvb_gpio = number('PICO_WWVB_GPIO', 20, 26)
+    try:
+        eeprom_addr = int(env['PICO_WWVB_EEPROM_ADDR'], 0)
+    except ValueError:
+        raise ValueError('PICO_WWVB_EEPROM_ADDR must be a 7-bit address from 0x50 to 0x57') from None
+    if not 0x50 <= eeprom_addr <= 0x57:
+        raise ValueError('PICO_WWVB_EEPROM_ADDR must be a 7-bit address from 0x50 to 0x57')
     if wwvb_gpio not in (2, 6, 8, 10, 12, 14, 16, 18, 20, 26):
         raise ValueError('PICO_WWVB_GPIO must start an exposed Pico PWM pin pair')
     if wwvb_enabled:
@@ -119,6 +125,7 @@ def settings(env, source):
         f'const RTC_32K_ENABLE: bool = {str(rtc32 >= 0).lower()};\n'
         f'macro_rules! signal_pins {{ ($p:ident) => {{ ($p.PIN_{pps}, $p.PIN_{sqw}, {rtc32_pin}) }}; }}\n'
         f'macro_rules! display_pins {{ ($p:ident) => {{ {display_pins} }}; }}\n'
+        f'#[cfg(feature = "wwvb")]\nconst WWVB_EEPROM_ADDR: u8 = {eeprom_addr};\n'
         '#[cfg(feature = "wwvb")]\n'
         'macro_rules! wwvb_pins { ($p:ident) => { '
         f'($p.PWM_SLICE{wwvb_gpio // 2 % 8}, $p.PIN_{wwvb_gpio}, $p.PIN_{wwvb_gpio + 1})'

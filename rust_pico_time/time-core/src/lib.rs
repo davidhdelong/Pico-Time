@@ -85,3 +85,4 @@ pub fn civil(seconds: i64) -> (u16, u8, u8, u8, u8, u8) {
         (rem % 60) as u8,
     )
 }
+pub mod wwvb_storage;

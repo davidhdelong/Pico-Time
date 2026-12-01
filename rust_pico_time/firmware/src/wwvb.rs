@@ -1,13 +1,19 @@
-//! Core-0 ownership of the PWM slice and envelope. Core 1 only changes settings.
+//! Core 0 owns the transmitter and EEPROM. Core 1 submits schedule saves.
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
 use embassy_futures::select::select;
 use embassy_rp::pwm::{Config, Pwm};
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
-use embassy_time::Timer;
+use embassy_sync::{
+    blocking_mutex::raw::{CriticalSectionRawMutex, ThreadModeRawMutex},
+    mutex::Mutex,
+    signal::Signal,
+};
+use embassy_time::{with_timeout, Timer};
+use embedded_hal_async::i2c::I2c as _;
 use pico_time_core::{
     timing::Quality,
     wwvb::{Envelope, Schedule},
+    wwvb_storage::{self, PageRecord, Storage, RECORD_BYTES},
     NS,
 };
 
@@ -15,7 +21,71 @@ static CONFIG: AtomicU32 = AtomicU32::new(0);
 static STATUS: AtomicU8 = AtomicU8::new(0);
 static CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-pub fn configure(schedule: Schedule) {
+// Only one HTTP worker can own the request/result pair at a time.
+static SAVE_LOCK: Mutex<ThreadModeRawMutex, ()> = Mutex::new(());
+static SAVE_REQUEST: Signal<CriticalSectionRawMutex, Schedule> = Signal::new();
+static SAVE_RESULT: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+
+// AT24C32 pages are 32 bytes. The legacy leap-data cache used offset zero.
+const SLOT_ADDRESSES: [u16; 2] = [0x0fc0, 0x0fe0];
+
+pub async fn save(schedule: Schedule) -> bool {
+    let _guard = SAVE_LOCK.lock().await;
+    SAVE_REQUEST.signal(schedule);
+    SAVE_RESULT.wait().await
+}
+
+struct Eeprom(&'static crate::SharedRtcBus);
+
+impl Storage for Eeprom {
+    async fn read(&mut self, slot: usize) -> Option<PageRecord> {
+        let mut bytes = [0; RECORD_BYTES];
+        let address = SLOT_ADDRESSES[slot].to_be_bytes();
+        let mut bus = self.0.lock().await;
+        with_timeout(
+            crate::RTC_DEADLINE,
+            bus.write_read(crate::WWVB_EEPROM_ADDR, &address, &mut bytes),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        Some(bytes)
+    }
+
+    async fn write(&mut self, slot: usize, record: &PageRecord) {
+        let mut bytes = [0; 2 + RECORD_BYTES];
+        bytes[..2].copy_from_slice(&SLOT_ADDRESSES[slot].to_be_bytes());
+        bytes[2..].copy_from_slice(record);
+        {
+            let mut bus = self.0.lock().await;
+            let _ = with_timeout(
+                crate::RTC_DEADLINE,
+                bus.write(crate::WWVB_EEPROM_ADDR, &bytes),
+            )
+            .await;
+        }
+        // Wait out the EEPROM's internal programming cycle with the RTC bus free.
+        Timer::after_millis(10).await;
+    }
+}
+
+#[embassy_executor::task]
+pub async fn storage_task(bus: &'static crate::SharedRtcBus) {
+    let mut eeprom = Eeprom(bus);
+    if let Some(saved) = wwvb_storage::restore(&mut eeprom).await {
+        configure(saved);
+    }
+    loop {
+        let request = SAVE_REQUEST.wait().await;
+        let verified = wwvb_storage::save(&mut eeprom, request).await;
+        if verified {
+            configure(request);
+        }
+        SAVE_RESULT.signal(verified);
+    }
+}
+
+fn configure(schedule: Schedule) {
     CONFIG.store(
         u32::from(schedule.start)
             | (u32::from(schedule.stop) << 11)

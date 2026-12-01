@@ -354,8 +354,19 @@ async fn http_task(stack: Stack<'static>) {
         } else if let Route::Wwvb(_schedule) = route {
             #[cfg(feature = "wwvb")]
             {
-                crate::wwvb::configure(_schedule);
-                ("200 OK", "text/plain", b"Schedule applied\n".as_slice())
+                if crate::wwvb::save(_schedule).await {
+                    (
+                        "200 OK",
+                        "text/plain",
+                        b"Schedule saved and verified\n".as_slice(),
+                    )
+                } else {
+                    (
+                        "503 Service Unavailable",
+                        "text/plain",
+                        b"EEPROM schedule save could not be verified\n".as_slice(),
+                    )
+                }
             }
             #[cfg(not(feature = "wwvb"))]
             {

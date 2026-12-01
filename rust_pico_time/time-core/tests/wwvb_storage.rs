@@ -1,0 +1,119 @@
+use pico_time_core::{
+    wwvb::Schedule,
+    wwvb_storage::{self, PageRecord, Storage, RECORD_BYTES},
+};
+use std::{
+    future::Future,
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
+
+struct Memory {
+    slots: [PageRecord; 2],
+    reads: Vec<usize>,
+    writes: Vec<usize>,
+    torn_write: bool,
+    read_failure: Option<usize>,
+    lose_verification_read: bool,
+}
+
+impl Memory {
+    fn blank() -> Self {
+        Self {
+            slots: [[0xff; RECORD_BYTES]; 2],
+            reads: vec![],
+            writes: vec![],
+            torn_write: false,
+            read_failure: None,
+            lose_verification_read: false,
+        }
+    }
+}
+
+impl Storage for Memory {
+    async fn read(&mut self, slot: usize) -> Option<PageRecord> {
+        self.reads.push(slot);
+        (self.read_failure != Some(slot)).then_some(self.slots[slot])
+    }
+
+    async fn write(&mut self, slot: usize, record: &PageRecord) {
+        self.writes.push(slot);
+        if self.torn_write {
+            self.slots[slot][..10].copy_from_slice(&record[..10]);
+        } else {
+            self.slots[slot] = *record;
+        }
+        if self.lose_verification_read {
+            self.read_failure = Some(slot);
+        }
+    }
+}
+
+fn run<T>(future: impl Future<Output = T>) -> T {
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("unexpected mock I/O wait"),
+    }
+}
+
+const OVERNIGHT: Schedule = Schedule {
+    enabled: true,
+    start: 1320,
+    stop: 360,
+};
+const DISABLED: Schedule = Schedule {
+    enabled: false,
+    ..OVERNIGHT
+};
+
+#[test]
+fn empty_and_unchanged_saves_read_back_without_extra_writes() {
+    let mut chip = Memory::blank();
+    assert_eq!(run(wwvb_storage::restore(&mut chip)), None);
+    chip.reads.clear();
+    assert!(run(wwvb_storage::save(&mut chip, OVERNIGHT)));
+    assert_eq!(chip.writes, [0]);
+    assert_eq!(chip.reads, [0, 1, 0]);
+    assert_eq!(run(wwvb_storage::restore(&mut chip)), Some(OVERNIGHT));
+    chip.reads.clear();
+    assert!(run(wwvb_storage::save(&mut chip, OVERNIGHT)));
+    assert_eq!(chip.reads, [0, 1]);
+    assert_eq!(chip.writes, [0]);
+}
+
+#[test]
+fn torn_write_fails_verification_and_reboot_loads_previous_record() {
+    let mut chip = Memory::blank();
+    assert!(run(wwvb_storage::save(&mut chip, OVERNIGHT)));
+    let previous = chip.slots[0];
+    chip.torn_write = true;
+    assert!(!run(wwvb_storage::save(&mut chip, DISABLED)));
+    assert_eq!(chip.writes, [0, 1]);
+    assert_eq!(chip.slots[0], previous);
+    assert_eq!(run(wwvb_storage::restore(&mut chip)), Some(OVERNIGHT));
+
+    chip.torn_write = false;
+    assert!(run(wwvb_storage::save(&mut chip, DISABLED)));
+    assert_eq!(run(wwvb_storage::restore(&mut chip)), Some(DISABLED));
+    chip.slots[1][16] ^= 1;
+    assert_eq!(run(wwvb_storage::restore(&mut chip)), Some(OVERNIGHT));
+}
+
+#[test]
+fn unreadable_storage_cannot_confirm_a_save() {
+    let mut chip = Memory::blank();
+    chip.read_failure = Some(0);
+    assert_eq!(run(wwvb_storage::restore(&mut chip)), None);
+    assert!(!run(wwvb_storage::save(&mut chip, OVERNIGHT)));
+    assert!(chip.writes.is_empty());
+
+    chip.read_failure = None;
+    chip.lose_verification_read = true;
+    assert!(!run(wwvb_storage::save(&mut chip, OVERNIGHT)));
+    assert_eq!(chip.writes, [0]);
+    // A retried save can verify a record that reached EEPROM before the
+    // first readback failed. It needs no second programming cycle.
+    chip.read_failure = None;
+    assert!(run(wwvb_storage::save(&mut chip, OVERNIGHT)));
+    assert_eq!(chip.writes, [0]);
+}

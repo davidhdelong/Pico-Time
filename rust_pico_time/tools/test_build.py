@@ -261,6 +261,14 @@ class PresentationConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'requires PICO_HTTP_SERVER_ENABLE=1'):
             self.render(CARGO_FEATURE_WWVB='1', PICO_HTTP_SERVER_ENABLE='0')
 
+    def test_wwvb_eeprom_uses_a_seven_bit_at24c32_address(self):
+        self.assertIn('const WWVB_EEPROM_ADDR: u8 = 87;', self.render())
+        self.assertIn('const WWVB_EEPROM_ADDR: u8 = 80;', self.render(
+            PICO_WWVB_EEPROM_ADDR='0x50'))
+        for bad in ('0x4f', '0x58', '0xae', 'rtc'):
+            with self.subTest(address=bad), self.assertRaises(ValueError):
+                self.render(PICO_WWVB_EEPROM_ADDR=bad)
+
     def test_timing_and_display_pin_overrides_preserve_unique_ownership(self):
         output = self.render(CARGO_FEATURE_WWVB='1', PICO_WWVB_GPIO='16',
                              PICO_GPS_PPS_PIN='8', PICO_RTC_SQW_PIN='27',

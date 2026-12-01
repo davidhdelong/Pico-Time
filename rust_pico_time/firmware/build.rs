@@ -23,6 +23,7 @@ fn main() {
         "PICO_WIFI_RSSI_ENABLE",
         "PICO_DEBUG_LOG",
         "PICO_WWVB_GPIO",
+        "PICO_WWVB_EEPROM_ADDR",
         "PICO_GPS_PPS_PIN",
         "PICO_RTC_SQW_PIN",
         "PICO_RTC_32KHZ_GPIO",

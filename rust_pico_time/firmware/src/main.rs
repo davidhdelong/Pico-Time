@@ -425,6 +425,7 @@ async fn gnss_task(mut uart: TimestampedUart) {
 }
 
 type RtcBus = i2c::I2c<'static, I2C0, i2c::Async>;
+type SharedRtcBus = embassy_sync::mutex::Mutex<ThreadModeRawMutex, RtcBus>;
 
 #[embassy_executor::task]
 async fn timezone_task() {
@@ -444,19 +445,21 @@ async fn timezone_task() {
     }
 }
 const RTC_DEADLINE: Duration = Duration::from_millis(20);
-async fn rtc_read(bus: &mut RtcBus, register: u8, bytes: &mut [u8]) -> bool {
+async fn rtc_read(bus: &SharedRtcBus, register: u8, bytes: &mut [u8]) -> bool {
+    let mut bus = bus.lock().await;
     matches!(
         with_timeout(RTC_DEADLINE, bus.write_read(0x68u8, &[register], bytes)).await,
         Ok(Ok(()))
     )
 }
-async fn rtc_write(bus: &mut RtcBus, bytes: &[u8]) -> bool {
+async fn rtc_write(bus: &SharedRtcBus, bytes: &[u8]) -> bool {
+    let mut bus = bus.lock().await;
     matches!(
         with_timeout(RTC_DEADLINE, bus.write(0x68u8, bytes)).await,
         Ok(Ok(()))
     )
 }
-async fn rtc_apply_conversion(bus: &mut RtcBus) -> bool {
+async fn rtc_apply_conversion(bus: &SharedRtcBus) -> bool {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut started = false;
     while Instant::now() < deadline {
@@ -473,10 +476,10 @@ async fn rtc_apply_conversion(bus: &mut RtcBus) -> bool {
 }
 
 #[embassy_executor::task]
-async fn rtc_task(mut bus: RtcBus) {
+async fn rtc_task(bus: &'static SharedRtcBus) {
     let mut data = [0; 19];
     loop {
-        let ok = rtc_read(&mut bus, 0, &mut data).await;
+        let ok = rtc_read(bus, 0, &mut data).await;
         let t = now_ns();
         let calendar = if ok && data[15] & 0x80 == 0 {
             rtc::decode(data[..7].try_into().unwrap())
@@ -509,11 +512,11 @@ async fn rtc_task(mut bus: RtcBus) {
         if ok {
             let control = data[14] & !0x9c;
             if data[14] != control {
-                let _ = rtc_write(&mut bus, &[14, control]).await;
+                let _ = rtc_write(bus, &[14, control]).await;
             }
             if (data[15] & 8 != 0) != RTC_32K_ENABLE {
                 let status = timing::status_output_bits(data[15], RTC_32K_ENABLE);
-                let _ = rtc_write(&mut bus, &[15, status]).await;
+                let _ = rtc_write(bus, &[15, status]).await;
             }
             let set = state(|s| {
                 if s.clock.gps_locked(t) {
@@ -547,15 +550,15 @@ async fn rtc_task(mut bus: RtcBus) {
                 });
                 let mut verified = false;
                 if let Some(write) = rtc::encode(utc) {
-                    if rtc_write(&mut bus, &write).await {
+                    if rtc_write(bus, &write).await {
                         let mut back = [0; 7];
                         let mut status = [0; 1];
-                        if rtc_read(&mut bus, 0, &mut back).await
+                        if rtc_read(bus, 0, &mut back).await
                             && rtc::decode(&back).is_some_and(|r| (r - utc).abs() <= 1)
-                            && rtc_read(&mut bus, 15, &mut status).await
+                            && rtc_read(bus, 15, &mut status).await
                         {
                             let status = timing::status_output_bits(status[0], RTC_32K_ENABLE);
-                            verified = rtc_write(&mut bus, &[15, status & !0x80]).await;
+                            verified = rtc_write(bus, &[15, status & !0x80]).await;
                         }
                     }
                 }
@@ -586,11 +589,11 @@ async fn rtc_task(mut bus: RtcBus) {
                     s.signal.reset();
                     s.rtc_conversion_pending = true;
                 });
-                let written = rtc_write(&mut bus, &[16, target as u8]).await;
+                let written = rtc_write(bus, &[16, target as u8]).await;
                 if written {
                     let mut verify = [0; 1];
                     let matched =
-                        rtc_read(&mut bus, 16, &mut verify).await && verify[0] as i8 == target;
+                        rtc_read(bus, 16, &mut verify).await && verify[0] as i8 == target;
                     state(|s| {
                         s.rtc_conversion_pending = matched;
                         s.rtc_conversion_failed = !matched;
@@ -600,7 +603,7 @@ async fn rtc_task(mut bus: RtcBus) {
                         }
                     });
                     if matched {
-                        let applied = rtc_apply_conversion(&mut bus).await;
+                        let applied = rtc_apply_conversion(bus).await;
                         state(|s| {
                             s.rtc_conversion_pending = false;
                             s.rtc_conversion_failed = !applied;
@@ -714,6 +717,8 @@ async fn main(spawner: Spawner) {
     let uart = TimestampedUart::new(p.UART0, p.PIN_0, p.PIN_1, Irqs, uc).await;
     spawner.spawn(gnss_task(uart).unwrap());
     let bus = i2c::I2c::new_async(p.I2C0, p.PIN_5, p.PIN_4, Irqs, i2c::Config::default());
+    static RTC_BUS: StaticCell<SharedRtcBus> = StaticCell::new();
+    let bus: &'static SharedRtcBus = RTC_BUS.init(SharedRtcBus::new(bus));
     spawner.spawn(rtc_task(bus).unwrap());
     spawner.spawn(timezone_task().unwrap());
     #[cfg(feature = "wwvb")]
@@ -723,6 +728,7 @@ async fn main(spawner: Spawner) {
         let (slice, a, b) = wwvb_pins!(p);
         let pwm = Pwm::new_output_ab(slice, a, b, wwvb::pwm_config());
         spawner.spawn(wwvb::task(pwm).unwrap());
+        spawner.spawn(wwvb::storage_task(bus).unwrap());
     }
     if let Some((clk, dio)) = display_pins!(p) {
         spawner.spawn(
