@@ -97,6 +97,8 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
     rows = [json.loads(line) for line in subprocess.check_output([str(exe)], text=True).splitlines()]
     nav, stale, locked, holdover, unavailable, stable, expired = rows
     assert all(r['ntp_broadcast_sent']==4 and r['ntp_broadcast_errors']==1 for r in rows)
+    assert nav['rtc_trim_test_ppm'] is None and nav['rtc_trim_test_uncertainty_ppm'] is None
+    assert holdover['rtc_trim_test_ready'] is False and holdover['rtc_trim_test_candidate_delta']==0
     assert nav['stability_adev_ppb']==[None]*4
     assert locked['stability_adev_ppb'][:2]==[0,0] and locked['stability_adev_ppb'][2:]==[None,None]
     assert stable['stability_tau_s']==[1,10,100,1000] and stable['stability_adev_ppb']==[0]*4

@@ -1,6 +1,6 @@
 # ESP32-P4 PoE Ethernet NTP server
 
-ESP-IDF port (application 0.13.0) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
+ESP-IDF port (application 0.13.1) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
 The internal RMII MAC uses the onboard IP101 PHY, GPIO31 MDC, GPIO52 MDIO,
@@ -62,6 +62,29 @@ learning is in bounded RAM and must requalify after a restart. Local-time
 presentation retains the last known timezone during GNSS loss; RTC, GNSS,
 servo and NTP operations remain UTC. The RTC is optional, and no TM1637 display
 is required or driven.
+
+### Long-window RTC trim test
+
+Version 0.13.1 measures the RTC's 32 kHz rate against GPS in parallel with
+the existing holdover estimator. Each hardware counter report represents
+32,768 oscillator cycles. The test fits the change in accumulated phase
+against GPS UTC using up to 192 points, spaced at least 120 seconds apart.
+It adds a bound for correlated capture and GPS timing errors to the fit
+uncertainty. GPS loss, a discontinuity, RTC invalidation or a changed
+aging register starts a new observation window.
+
+The **RTC & holdover** panel and `rtc_trim_test_*` health fields report
+observation time, the rate estimate, uncertainty and a one-LSB candidate.
+A candidate requires at least six hours of fit data, uncertainty at most
+0.05 ppm and an offset at least three times its uncertainty. This is a
+read-only experiment. It never adjusts the RTC aging register or supplies
+a rate to the live holdover path. Allow at least six uninterrupted hours
+before judging the result.
+
+The first UBX rev3 deployment at `10.254.0.11` confirmed OTA slot `ota_0`,
+GPS stratum 1, and qualified 32 kHz holdover. The trim test collected three
+points over its first 294 seconds. All 30 NTP checks returned GPS stratum 1
+with zero new capture faults, timestamp fallbacks or send errors.
 
 NTP uses MAC RX/TX timestamps when its MAC-to-UTC mapping is qualified,
 with interleaved NTP and software fallback. It is not a PTP grandmaster.

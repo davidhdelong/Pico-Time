@@ -603,6 +603,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         int64_t phase_offset;double frequency_ppm,frequency_uncertainty;
         bool frequency_valid,phase_qualified;uint32_t phase_rejected,signal_samples;
     } rtc;
+    p4_rtc_trim_status_t trim_test;
     char ip[16];
     xSemaphoreTake(state_mutex, portMAX_DELAY);
     now=now_ns(); /* A PPS published while waiting for the lock cannot be in the future. */
@@ -649,6 +650,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     rtc.phase_rejected=r->alignment.reject_count;rtc.phase_qualified=r->epoch_valid;
     rtc.frequency_valid=r->signal.valid;rtc.frequency_uncertainty=r->signal.uncertainty_ppm;
     rtc.frequency_duration=(uint64_t)r->signal.samples*64;rtc.signal_samples=r->signal.samples;
+    trim_test=p4_rtc_trim_status(r,sample.locked,now);
     xSemaphoreGive(state_mutex);
     bool satellite_valid=diagnostics.satellite_valid && timing_edge_fresh(now,diagnostics.satellite_ns,10000000000ULL);
     bool satellite_used_valid=satellite_valid;
@@ -834,6 +836,21 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         (unsigned long long)rtc.capture_bound,(long long)rtc.phase_offset);
     if (extra < 0) return extra;
     n += extra;
+    if ((size_t)n >= capacity) return n;
+    char trim_ppm[24]="null", trim_uncertainty[24]="null";
+    if (trim_test.estimate_valid) {
+        snprintf(trim_ppm,sizeof(trim_ppm),"%.6f",trim_test.frequency_ppm);
+        snprintf(trim_uncertainty,sizeof(trim_uncertainty),"%.6f",trim_test.uncertainty_ppm);
+    }
+    --n;
+    extra=snprintf(body+n,capacity-(size_t)n,
+        ",\"rtc_trim_test_samples\":%u,\"rtc_trim_test_observed_s\":%llu,\"rtc_trim_test_fit_span_s\":%llu,"
+        "\"rtc_trim_test_ppm\":%s,\"rtc_trim_test_uncertainty_ppm\":%s,\"rtc_trim_test_ready\":%s,"
+        "\"rtc_trim_test_candidate_delta\":%d}",
+        (unsigned)trim_test.samples,(unsigned long long)trim_test.observed_s,(unsigned long long)trim_test.fit_span_s,
+        trim_ppm,trim_uncertainty,trim_test.ready?"true":"false",trim_test.candidate_delta);
+    if (extra<0) return extra;
+    n+=extra;
 #if P4_NTP_BROADCAST
     if ((size_t)n >= capacity) return n;
     /* Replace the final brace and append counters only on enabled builds. */

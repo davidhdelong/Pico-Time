@@ -145,6 +145,42 @@ static void coarse_without_gps_and_requalification(void) {
     for(unsigned i=1;i<=420;++i)now=report(&s,i,true,0.25,0);
     assert(s.c.rtc.epoch_valid && s.c.rtc.signal.valid); /* Report sequence wraps safely. */
 }
+static void long_window_trim_test(double ppm, uint64_t gps_bound, bool ready) {
+    p4_rtc_t rtc={0};
+    p4_rtc_registers_t registers={.epoch_s=BASE,.control=4,.status=8,.calendar_valid=true};
+    p4_rtc_update(&rtc,&registers,true,NS);
+    uint64_t now=0;
+    for (unsigned i=1;i<=23400;++i) {
+        uint64_t physical=(uint64_t)llround(0.23e9+i*1e9/(1.0+ppm/1e6));
+        /* Deliberately correlate bounded capture error with time. Residuals
+         * alone cannot detect this false slope. */
+        now=physical+(uint64_t)i*2;
+        uint64_t pps=now/NS*NS;
+        p4_rtc_counter(&rtc,now,UINT32_MAX-100u+i,50000,true,pps,BASE+(int64_t)(pps/NS),
+                       (uint32_t)NS,100,gps_bound);
+        if (i==21500) {
+            p4_rtc_trim_status_t early=p4_rtc_trim_status(&rtc,true,now);
+            assert(early.estimate_valid && !early.ready && early.candidate_delta==0);
+        }
+    }
+    p4_rtc_trim_status_t s=p4_rtc_trim_status(&rtc,true,now);
+    assert(s.samples==RTC_SLOPE_WINDOW && s.fit_span_s>=P4_RTC_TRIM_TEST_WINDOW_S);
+    assert(s.estimate_valid && fabs(s.frequency_ppm-ppm)<0.003);
+    assert(s.uncertainty_ppm>0.01 && s.ready==ready);
+    assert(s.candidate_delta==(ready && ppm!=0.0 ? (ppm<0 ? -1 : 1) : 0));
+    assert(rtc.aging==0);
+    p4_rtc_update(&rtc,&registers,true,now);
+    assert(rtc.signal.valid && p4_rtc_qualified(&rtc,now));
+    p4_rtc_t manually_trimmed=rtc;
+    registers.aging=1;
+    p4_rtc_update(&manually_trimmed,&registers,true,now);
+    assert(!p4_rtc_trim_status(&manually_trimmed,true,now).samples);
+    assert(!p4_rtc_trim_status(&rtc,false,now).estimate_valid);
+    assert(!p4_rtc_trim_status(&rtc,true,now+3*NS).estimate_valid);
+    p4_rtc_counter(&rtc,now+NS,UINT32_MAX-100u+23401u,50000,false,0,0,0,0,0);
+    assert(!p4_rtc_trim_status(&rtc,true,now+NS).samples);
+    assert(rtc.epoch_valid && rtc.signal.valid); /* Holdover keeps its own model. */
+}
 int main(void) {
     assert(P4_RTC_32K==2 && P4_RTC_SQW<0);
     codec_and_verified_bus();
@@ -153,5 +189,9 @@ int main(void) {
     qualified_counter_holdover(0.37,10,true);
     qualified_counter_holdover(0.37,-10,true);
     coarse_without_gps_and_requalification();
+    long_window_trim_test(-0.46,120000,true);
+    long_window_trim_test(0.31,120000,true);
+    long_window_trim_test(0,120000,true);
+    long_window_trim_test(-0.46,900000,false);
     puts("P4 32k-only RTC: SQW disabled, calendar/trim/OSF safety, GPS epoch alignment, +/-10 ppm rate, arbitrary phase, count wrap/gaps, signal/I2C/OSF faults, NTP holdover/expiry/recovery passed");
 }

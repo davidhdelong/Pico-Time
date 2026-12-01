@@ -64,13 +64,24 @@ static void reset_alignment(p4_rtc_t *r) {
     memset(&r->alignment,0,sizeof(r->alignment));r->epoch_valid=false;
     r->reference_ns=r->reference_pps_ns=0;r->gps_report_ns=r->gps_pps_ns=0;
 }
+static void reset_trim_test(p4_rtc_trim_test_t *t) {
+    /* Reset the fit metadata. Its ring entries are rewritten before use. */
+    t->fit.count=0;
+    t->fit.index=0;
+    t->fit.valid=false;
+    t->fit.duration_ns=0;
+    t->origin_utc_ns=0;
+    t->last_capture_ns=0;
+}
 void p4_rtc_invalidate(p4_rtc_t *r) {
     reset_alignment(r);memset(&r->signal,0,sizeof(r->signal));
+    reset_trim_test(&r->trim_test);
     r->edge_ns=r->raw_edge_ns=0;r->period_ns=0;r->fraction_ns=0;
 }
 void p4_rtc_update(p4_rtc_t *r, const p4_rtc_registers_t *v, bool ok, uint64_t now) {
     r->present=ok;
     if (!ok) { ++r->i2c_errors;r->calendar_valid=false;p4_rtc_invalidate(r);return; }
+    if (r->aging!=v->aging) reset_trim_test(&r->trim_test);
     r->osf=(v->status&0x80)!=0;r->aging=v->aging;r->temperature=v->temperature;
     r->calendar_valid=v->calendar_valid && !r->osf && !(v->control&0x80);
     r->calendar_s=v->epoch_s;r->calendar_ns=now;
@@ -81,6 +92,65 @@ bool p4_rtc_qualified(const p4_rtc_t *r, uint64_t now) {
         r->alignment.qualified && r->signal.valid && r->reference_ns &&
         timing_edge_fresh(now,r->edge_ns,2500000000ULL) &&
         timing_edge_fresh(now,r->calendar_ns,2500000000ULL) && r->period_ns;
+}
+static double trim_capture_uncertainty(const p4_rtc_trim_test_t *t) {
+    const rtc_frequency_filter_t *f=&t->fit;
+    uint64_t base=f->time_ns[f->count==RTC_SLOPE_WINDOW ? f->index : 0];
+    double mean=0;
+    for (unsigned i=0;i<f->count;++i) mean+=(double)(f->time_ns[i]-base)/1e9;
+    mean/=f->count;
+    double sum_sq=0, budget=0;
+    for (unsigned i=0;i<f->count;++i) {
+        double x=(double)(f->time_ns[i]-base)/1e9-mean;
+        sum_sq+=x*x;
+        /* OLS slope is linear in measured phase. Bound timing error even
+         * when the errors correlate with time and evade the residual test. */
+        budget+=fabs(x)*((double)t->bounds_ns[i]/1000.0);
+    }
+    return budget/sum_sq;
+}
+static void observe_trim_test(p4_rtc_trim_test_t *t, uint64_t ns, uint32_t sequence,
+                             uint64_t utc, uint32_t bound_ns) {
+    if (t->last_capture_ns) {
+        uint32_t reports=sequence-t->last_sequence;
+        if (ns<=t->last_capture_ns || ns-t->last_capture_ns>=2500000000ULL ||
+            utc<=t->last_utc_ns || reports<1 || reports>2 ||
+            llabs((int64_t)(utc-t->last_utc_ns)-(int64_t)reports*(int64_t)NS)>1000000)
+            reset_trim_test(t);
+    }
+    if (!t->origin_utc_ns) {
+        t->origin_utc_ns=utc;
+        t->origin_sequence=sequence;
+    }
+    t->last_utc_ns=utc;
+    t->last_capture_ns=ns;
+    t->last_sequence=sequence;
+    /* One nominal RTC second elapsed per 32768 physical cycles. A rising
+     * (late) phase means the RTC oscillator is slow. UTC elapsed is x. */
+    int64_t phase=(int64_t)(utc-t->origin_utc_ns)-(int64_t)(sequence-t->origin_sequence)*(int64_t)NS;
+    unsigned index=t->fit.index;
+    if (rtc_frequency_observe(&t->fit,utc,phase)) {
+        t->bounds_ns[index]=bound_ns;
+        if (t->fit.valid) t->capture_uncertainty_ppm=trim_capture_uncertainty(t);
+    }
+}
+p4_rtc_trim_status_t p4_rtc_trim_status(const p4_rtc_t *r, bool gps_locked, uint64_t now) {
+    const p4_rtc_trim_test_t *t=&r->trim_test;
+    p4_rtc_trim_status_t s={0};
+    if (!gps_locked || !t->origin_utc_ns || !timing_edge_fresh(now,t->last_capture_ns,2500000000ULL))
+        return s;
+    s.samples=t->fit.count;
+    s.observed_s=(t->last_utc_ns-t->origin_utc_ns)/NS;
+    s.fit_span_s=t->fit.duration_ns/NS;
+    s.estimate_valid=t->fit.valid && isfinite(t->capture_uncertainty_ppm);
+    if (!s.estimate_valid) return s;
+    s.frequency_ppm=t->fit.frequency_error_ppm;
+    s.uncertainty_ppm=t->fit.uncertainty_ppm+t->capture_uncertainty_ppm;
+    s.ready=s.fit_span_s>=P4_RTC_TRIM_TEST_WINDOW_S &&
+        s.uncertainty_ppm<=RTC_AGING_MAX_UNCERTAINTY_PPM;
+    if (s.ready && fabs(s.frequency_ppm)>=3*s.uncertainty_ppm)
+        s.candidate_delta=rtc_aging_delta(s.frequency_ppm,RTC_AGING_PPM_PER_LSB,1,r->aging);
+    return s;
 }
 void p4_rtc_counter(p4_rtc_t *r,uint64_t ns,uint32_t sequence,uint64_t bound,
                    bool locked,uint64_t pps,int64_t epoch,uint32_t period,
@@ -108,8 +178,14 @@ void p4_rtc_counter(p4_rtc_t *r,uint64_t ns,uint32_t sequence,uint64_t bound,
     r->sequence=sequence;r->edge_ns=ns;
     if(r->signal.pico_period_ns>0 && r->signal.pico_period_ns<=UINT32_MAX)
         r->period_ns=(uint32_t)llround(r->signal.pico_period_ns);
+    if(!r->present || !r->calendar_valid || r->osf || !locked)
+        reset_trim_test(&r->trim_test);
     if(!r->present || !r->calendar_valid || r->osf || !reference)return;
     int64_t utc=epoch*(int64_t)NS+(int64_t)llround((double)(ns-pps)*1e9/period);
+    if (error<=1000000ULL)
+        observe_trim_test(&r->trim_test,ns,sequence,(uint64_t)utc,(uint32_t)(bound+error));
+    else
+        reset_trim_test(&r->trim_test);
     if(r->signal.valid) {
         uint32_t reports=sequence-r->gps_sequence;
         bool aligned=r->gps_report_ns && ns>r->gps_report_ns && ns-r->gps_report_ns<2500000000ULL &&

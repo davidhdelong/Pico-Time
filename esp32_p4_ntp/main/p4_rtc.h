@@ -17,6 +17,21 @@ typedef struct {
     double temperature;
     bool calendar_valid;
 } p4_rtc_registers_t;
+#define P4_RTC_TRIM_TEST_WINDOW_S 21600u
+typedef struct {
+    rtc_frequency_filter_t fit;
+    uint32_t bounds_ns[RTC_SLOPE_WINDOW];
+    uint64_t origin_utc_ns, last_utc_ns, last_capture_ns;
+    uint32_t origin_sequence, last_sequence;
+    double capture_uncertainty_ppm;
+} p4_rtc_trim_test_t;
+typedef struct {
+    uint32_t samples;
+    uint64_t observed_s, fit_span_s;
+    double frequency_ppm, uncertainty_ppm;
+    bool estimate_valid, ready;
+    int candidate_delta;
+} p4_rtc_trim_status_t;
 typedef struct {
     bool present, osf, calendar_valid, epoch_valid;
     int8_t aging;
@@ -30,6 +45,7 @@ typedef struct {
     uint64_t capture_bound_ns, reference_error_ns;
     rtc_phase_filter_t alignment;
     rtc_32k_t signal;
+    p4_rtc_trim_test_t trim_test;
 } p4_rtc_t;
 bool p4_rtc_decode(const uint8_t regs[7], int64_t *epoch);
 bool p4_rtc_encode(int64_t epoch, uint8_t regs[7]);
@@ -63,3 +79,4 @@ void p4_rtc_counter(p4_rtc_t *r, uint64_t ns, uint32_t sequence, uint64_t bound_
     bool gps_locked, uint64_t pps_ns, int64_t pps_epoch,
     uint32_t pps_period_ns, uint32_t pps_samples, uint64_t error_ns);
 bool p4_rtc_qualified(const p4_rtc_t *r, uint64_t now);
+p4_rtc_trim_status_t p4_rtc_trim_status(const p4_rtc_t *r, bool gps_locked, uint64_t now);
