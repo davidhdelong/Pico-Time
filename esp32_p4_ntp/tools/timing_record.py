@@ -25,6 +25,7 @@ FIELDS = ('version', 'uptime_s', 'clock_state', 'pps_sequence', 'pps_raw_edge_ns
           'pps_capture_faults', 'pps_rejected', 'queue_drops', 'uart_errors',
           'http_errors', 'ntp_timestamp_faults', 'ntp_timestamp_fallbacks',
           'rtc_capture_faults', 'rtc_qualified', 'rtc_counter_read_errors',
+          'rtc_aging', 'rtc_temperature_c', 'rtc_aging_adjustments', 'rtc_aging_failures',
           'rtc_trim_test_samples', 'rtc_trim_test_observed_s', 'rtc_trim_test_fit_span_s',
           'rtc_trim_test_ppm', 'rtc_trim_test_uncertainty_ppm', 'rtc_trim_test_ready',
           'rtc_trim_test_candidate_delta',

@@ -1,6 +1,6 @@
 # ESP32-P4 PoE Ethernet NTP server
 
-ESP-IDF port (application 0.13.2) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
+ESP-IDF port (application 0.13.3) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
 The internal RMII MAC uses the onboard IP101 PHY, GPIO31 MDC, GPIO52 MDIO,
@@ -624,7 +624,10 @@ python3 esp32_p4_ntp/tools/timing_record.py analyze build/p4-timing.jsonl
 The load option alternates quiet and modest dashboard traffic every minute.
 Each PPS is recorded at most once; gaps, reboots and unqualified samples are
 excluded from causal prediction comparisons. Longer runs are useful for thermal
-changes. These measurements cannot establish absolute UTC accuracy or remove
+changes. The recorder includes the RTC aging register, temperature, and trim
+success and failure counters alongside the long-window frequency fit. Use these
+fields to compare settled readings at similar temperatures before and after
+an adjustment. These measurements cannot establish absolute UTC accuracy or remove
 client-side Wi-Fi asymmetry. See [the 0.8.0 handoff](../docs/esp32-p4-precision.md).
 
 ## RTC capture under load (0.8.1+)
