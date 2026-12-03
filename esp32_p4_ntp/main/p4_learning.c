@@ -2,13 +2,18 @@
 #include <math.h>
 #include <string.h>
 
+#define LEARNING_ENTRY_MSE_RATIO 0.85
+#define LEARNING_EXIT_MSE_RATIO 0.95
+#define LEARNING_TRANSITION_SAMPLES 30u
+#define LEARNING_SLEW_NS 25.0
+
 void p4_learning_reset(p4_learning_t *l) { memset(l,0,sizeof(*l)); }
 static bool plausible(double period) {
     return isfinite(period) && period>=995000000.0 && period<=1005000000.0;
 }
 static void clear_validation(p4_learning_t *l) {
     l->validation_count=l->validation_next=0;l->sum_ml=l->sum_ab=0;
-    l->active=false;l->correction_ns=0;
+    l->active=false;l->correction_ns=0;l->transition_streak=0;
 }
 static void fit(p4_learning_t *l) {
     /* Recenter time on the most recent block center and frequency on 1e9.
@@ -70,21 +75,28 @@ uint32_t p4_learning_observe(p4_learning_t *l,uint32_t measured,int64_t ab_predi
     }
     if(!l->prediction_valid)clear_validation(l);
     double delta=l->prediction_ns-ab_period;
-    l->active=l->prediction_valid && l->validation_count==P4_LEARN_VALIDATION &&
-        l->sum_ab>0 && l->sum_ml>=0 && l->sum_ml<0.9*l->sum_ab &&
+    bool valid=l->prediction_valid && l->validation_count==P4_LEARN_VALIDATION &&
+        isfinite(l->sum_ab) && isfinite(l->sum_ml) && l->sum_ab>=0 && l->sum_ml>=0 &&
         isfinite(delta) && fabs(delta)<=4*P4_LEARN_MAX_CORRECTION_NS;
-    if(l->active) {
-        double target=delta*0.25;
-        double step=target-l->correction_ns;
-        if(step>25)step=25;
-        if(step< -25)step= -25;
-        l->correction_ns+=step;
-        if(l->correction_ns>P4_LEARN_MAX_CORRECTION_NS)l->correction_ns=P4_LEARN_MAX_CORRECTION_NS;
-        if(l->correction_ns< -P4_LEARN_MAX_CORRECTION_NS)l->correction_ns= -P4_LEARN_MAX_CORRECTION_NS;
-    } else l->correction_ns=0;
+    if(!valid) {
+        l->active=false;l->correction_ns=0;l->transition_streak=0;
+        return ab_period;
+    }
+    bool change=l->active ? l->sum_ml>=LEARNING_EXIT_MSE_RATIO*l->sum_ab :
+        l->sum_ml<LEARNING_ENTRY_MSE_RATIO*l->sum_ab;
+    if(!change)l->transition_streak=0;
+    else if(++l->transition_streak>=LEARNING_TRANSITION_SAMPLES) {
+        l->active=!l->active;
+        l->transition_streak=0;
+    }
+    /* Score-driven transitions slew. Invalid inputs and guard failures clear
+     * the correction immediately. The delta gate bounds the active target. */
+    double target=l->active?delta*0.25:0.0;
+    double step=target-l->correction_ns;
+    l->correction_ns+=fmax(-LEARNING_SLEW_NS,fmin(LEARNING_SLEW_NS,step));
     int64_t result=(int64_t)ab_period+llround(l->correction_ns);
     if(result<995000000 || result>1005000000) {
-        l->active=false;l->correction_ns=0;return ab_period;
+        l->active=false;l->correction_ns=0;l->transition_streak=0;return ab_period;
     }
     return (uint32_t)result;
 }

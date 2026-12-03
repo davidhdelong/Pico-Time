@@ -15,7 +15,7 @@ typedef struct {
     double sum_ml, sum_ab, intercept_ns, slope_ns_s, prediction_ns, correction_ns;
     uint64_t samples, fit_sample, block_sum;
     uint32_t blocks_total, block_samples, count, next, validation_count, validation_next;
-    uint32_t guard_rejections;
+    uint32_t guard_rejections, transition_streak;
     bool fitted, prediction_valid, active;
 } p4_learning_t;
 typedef struct {
