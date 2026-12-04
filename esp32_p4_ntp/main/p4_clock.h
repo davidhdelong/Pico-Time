@@ -68,4 +68,6 @@ typedef struct {
     uint32_t generation;
 } p4_clock_view_t;
 p4_clock_view_t p4_clock_view(p4_clock_t *clock,uint64_t now);
+/* Project the same current-time view without advancing shared model state. */
+p4_clock_view_t p4_clock_read_view(const p4_clock_t *clock,uint64_t now);
 bool p4_clock_stamp(const p4_clock_view_t *view,uint64_t event_ns,uint64_t *ntp);

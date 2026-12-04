@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Pico Time · PTP</title>
+<style>
+:root{--bg:#0b1018;--panel:#121b27;--border:#263446;--text:#eef3f9;--muted:#97a9be;--green:#7ae0b1;--blue:#8abaff;font:15px/1.5 system-ui,sans-serif;color:var(--text);color-scheme:dark;background:var(--bg)}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 20% 0%,#14283b 0,transparent 52%)}
+main,header{max-width:1260px;margin:auto;padding:22px clamp(16px,4vw,40px)}header{display:flex;justify-content:space-between;gap:15px;border-bottom:1px solid var(--border)}
+nav{display:flex;gap:17px;flex-wrap:wrap}a{color:var(--text)}a:hover{color:var(--green)}h1{font-size:clamp(29px,6vw,48px);margin:8px 0}
+h2{font-size:19px;margin:0 0 16px}p{color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:16px;margin:18px 0}
+section,details{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:20px;min-width:0}details{margin-bottom:16px}
+summary{cursor:pointer;font-weight:650}dl{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:8px 12px;margin:0}dt{color:var(--muted)}dd{margin:0;text-align:right;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+label{display:grid;gap:3px;color:var(--muted)}input,select,button{font:inherit;background:#152130;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:7px 10px;max-width:100%}
+button{cursor:pointer}button:hover{border-color:var(--green)}.actions{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.actions label{min-width:min(100%,270px)}
+canvas{display:block;width:100%;height:120px}.chart-label{color:var(--muted);font-size:13px}.chart-title{margin:0 0 4px;font-weight:650}.chart{padding:12px;border:1px solid var(--border);border-radius:8px}
+#message{min-height:1.5em}#peers{overflow-wrap:anywhere}.pill{color:var(--green);font-weight:650}
+</style>
+</head>
+<body>
+<header><strong>Pico Time</strong><nav aria-label="Device links"><a href="/">Overview</a><a href="/ptp" aria-current="page">PTP</a><a href="/update">Update</a></nav></header>
+<main>
+<h1>Precision Time Protocol</h1><p class="pill" id="service" role="status">Connecting</p>
+<div class="grid">
+<section><h2>Grandmaster</h2><dl id="overview"></dl></section>
+<section><h2>Clock details</h2><dl id="clock"></dl></section>
+<section><h2>Protocol statistics</h2><dl id="stats"></dl></section>
+</div>
+<section><div class="actions"><h2>Timing history</h2><label>Range
+<select id="range"><option value="1">1 minute</option><option value="15">15 minutes</option><option value="60" selected>1 hour</option><option value="1440">24 hours</option><option value="10080">7 days</option></select>
+</label></div><div class="grid" id="charts"></div></section>
+<div class="grid"><section><h2>Foreign masters</h2><div id="peers"></div></section></div>
+<details open><summary>Configuration</summary>
+<form id="config"><div class="grid" id="fields"></div>
+<div class="actions"><label>Update key<input id="key" type="password" autocomplete="off"></label>
+<button type="submit">Save PTP settings</button><button type="button" id="reset">Reset PTP statistics</button></div>
+<p id="message" role="status"></p></form></details>
+</main>
+<script>
+'use strict';
+const node=id=>document.getElementById(id);
+const labels={
+last_pps_ns:'Last PPS (monotonic ns)',last_gnss_utc_seconds:'Last GNSS UTC second',clock_class:'Advertised clock class',
+hardware_timestamp_resolution_ns:'EMAC tick (ns)',management_get_supported:'Read-only PTP management',clock_accuracy:'Clock accuracy code',hardware_timestamp_resolution_ns:'EMAC timestamp increment (ns)',gnss_phase_ns:'GNSS phase error (ns)',filtered_phase_ns:'Filtered phase (ns)',
+phase_rms_ns:'RMS phase error (ns)',phase_peak_to_peak_ns:'Peak-to-peak phase (ns)',local_clock_identity:'Local clock identity',
+grandmaster_identity:'Grandmaster identity',current_utc_offset:'TAI − UTC (s)',emac_correlation_ppb:'EMAC rate conversion (ppb)',
+uncertainty_ns:'Estimated uncertainty (ns)',cross_timestamp_uncertainty_ns:'Cross-timestamp uncertainty (ns)',
+holdover_seconds:'Holdover (s)',remaining_holdover_seconds:'Qualified holdover remaining (s)',
+silicon_revision:'Silicon revision code',pps_output_supported:'Precision PPS output supported',utc_valid_until:'UTC offset expiry (Unix seconds)',
+log_sync:'Log₂ Sync interval',log_announce:'Log₂ Announce interval',log_delay:'Log₂ minimum Delay_Req interval',
+antenna_ns:'Antenna cable delay (ns)',input_ns:'PPS input delay (ns)',tx_ns:'TX path correction (ns)',rx_ns:'RX path correction (ns)',
+holdover_s:'Maximum holdover (s)',max_error_ns:'Maximum qualified uncertainty (ns)',utc_offset:'Manual TAI − UTC (s, 0 clears)',
+};
+const label=name=>labels[name]||name.replaceAll('_',' ').replace(/^./,c=>c.toUpperCase());
+const shown=value=>value==null?'—':typeof value==='boolean'?(value?'Yes':'No'):String(value);
+function rows(id,data){const dl=node(id),children=[];for(const [k,v] of Object.entries(data)){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label(k);dd.textContent=shown(v);children.push(dt,dd);}dl.replaceChildren(...children);}
+async function get(path,options){const res=await fetch('/api/ptp/'+path,{cache:'no-store',...options});const data=await res.json();if(!res.ok)throw Error(data.error||res.statusText);return data;}
+const fields=[
+ ['enabled',0,1,['Disabled','Enabled']],['automatic',0,1,['Grandmaster only','Automatic election']],['domain',0,127],
+ ['priority1',0,255],['priority2',0,255],['log_sync',-3,1],['log_announce',-1,2],['announce_timeout',2,10],['log_delay',0,4],
+ ['antenna_ns',0,100000],['input_ns',-100000,100000],['tx_ns',-100000,100000],['rx_ns',-100000,100000],
+ ['holdover_s',0,3600],['max_error_ns',1000,10000000],['utc_offset',0,99],['utc_valid_until',0,4294967295]
+];
+for(const [name,min,max,choices] of fields){
+ const l=document.createElement('label');l.textContent=name==='automatic'?'Operating mode':label(name);
+ const input=document.createElement(choices?'select':'input');input.name=name;
+ if(choices)choices.forEach((choice,i)=>input.add(new Option(choice,i)));
+ else{input.type='number';input.min=min;input.max=max;input.required=true;}
+ l.append(input);node('fields').append(l);
+}
+function loadConfig(c){for(const [name] of fields)node('config').elements.namedItem(name).value=c[name];}
+get('config').then(loadConfig).catch(e=>node('message').textContent=e.message);
+node('config').addEventListener('submit',async e=>{
+ e.preventDefault();const headers={'Content-Type':'application/x-www-form-urlencoded','X-Update-Key':node('key').value};
+ try{loadConfig(await get('config',{method:'PUT',headers,body:new URLSearchParams(new FormData(node('config')))}));node('message').textContent='PTP settings saved.';}
+ catch(error){node('message').textContent=error.message;}
+});
+node('reset').addEventListener('click',async()=>{
+ try{await get('stats/reset',{method:'POST',headers:{'X-Update-Key':node('key').value}});node('message').textContent='PTP statistics reset.';}
+ catch(error){node('message').textContent=error.message;}
+});
+const series={phase_ns:'GNSS phase error (ns)',phase_rms_ns:'RMS phase error (ns)',emac_correlation_ppb:'EMAC rate conversion (ppb)',
+ cross_timestamp_uncertainty_ns:'Cross-timestamp uncertainty (ns)',holdover_uncertainty_ns:'Holdover uncertainty (ns)'};
+const charts={};
+for(const [key,title] of Object.entries(series)){
+ const group=document.createElement('div'),heading=document.createElement('p'),canvas=document.createElement('canvas'),info=document.createElement('div');
+ group.className='chart';heading.className='chart-title';heading.textContent=title;
+ info.className='chart-label';canvas.setAttribute('role','img');canvas.setAttribute('aria-label',title);
+ group.append(heading,canvas,info);node('charts').append(group);charts[key]={canvas,info};
+}
+let history=[],lastHistory=0;
+function draw(){
+ for(const [key,{canvas,info}] of Object.entries(charts)){
+  const w=canvas.width=Math.max(1,canvas.clientWidth*devicePixelRatio),h=canvas.height=120*devicePixelRatio;
+  const ctx=canvas.getContext('2d'),valid=history.filter(p=>Number.isFinite(p[key]));
+  if(!valid.length){info.textContent='No measurements';continue;}
+  const low=Math.min(...valid.map(p=>p[key])),high=Math.max(...valid.map(p=>p[key]));
+  const start=history[0].uptime_seconds,end=history.at(-1).uptime_seconds;
+  info.textContent='Range '+low+' to '+high+' · latest '+valid.at(-1)[key];
+  ctx.strokeStyle='#8abaff';ctx.fillStyle='#8abaff';ctx.lineWidth=2*devicePixelRatio;ctx.beginPath();let pen=false;
+  for(const p of history){
+   if(!Number.isFinite(p[key])){pen=false;continue;}
+   const x=5+(w-10)*(p.uptime_seconds-start)/Math.max(1,end-start);
+   const y=5+(h-10)*(high-p[key])/Math.max(1,high-low);
+   if(pen)ctx.lineTo(x,y);else{ctx.moveTo(x,y);ctx.fillRect(x-1,y-1,3,3);}pen=true;
+  }ctx.stroke();
+ }
+}
+node('range').addEventListener('change',()=>{lastHistory=0;});
+window.addEventListener('resize',draw);
+async function update(){
+ try{
+  const s=await get('status'),c=await get('clock'),stats=await get('stats'),peers=await get('peers');
+  node('service').textContent=s.enabled?s.state.replaceAll('_',' ')+' · '+s.role:'PTP disabled';
+  rows('overview',{grandmaster_identity:s.grandmaster_identity,clock_class:s.clock_class,clock_accuracy:s.clock_accuracy,
+   gnss_phase_ns:c.gnss_phase_ns,phase_rms_ns:c.phase_rms_ns,emac_correlation_ppb:c.emac_correlation_ppb,
+   uncertainty_ns:s.uncertainty_ns,cross_timestamp_uncertainty_ns:s.cross_timestamp_uncertainty_ns,
+   holdover_seconds:s.holdover_seconds,remaining_holdover_seconds:s.remaining_holdover_seconds,hardware_timestamping:s.hardware_timestamping});
+  rows('clock',{local_clock_identity:s.local_clock_identity,port_number:s.port_number,ptp_version:s.ptp_version,domain:s.domain,transport:s.transport,
+   delay_mechanism:s.delay_mechanism,two_step:s.two_step,ptp_timescale:s.ptp_timescale,current_utc_offset:s.current_utc_offset,
+   current_utc_offset_valid:s.current_utc_offset_valid,utc_offset_source:s.utc_offset_source,time_traceable:s.time_traceable,frequency_traceable:s.frequency_traceable,
+   time_source:s.time_source,hardware_timestamp_resolution_ns:s.hardware_timestamp_resolution_ns,management_get_supported:s.management_get_supported,silicon_revision:s.silicon_revision,pps_output_supported:s.pps_output_supported,hardware_timestamp_resolution_ns:s.hardware_timestamp_resolution_ns});
+  rows('stats',stats);
+  node('peers').replaceChildren(...(peers.length?peers.map(p=>{
+   const line=document.createElement('p');line.textContent=p.grandmaster_identity+' · port '+p.port_identity+
+     ' · class '+p.clock_class+(p.qualified?'':' · qualifying');return line;
+  }):[document.createTextNode('No foreign masters observed.')]));
+  if(Date.now()-lastHistory>9000){history=await get('history?minutes='+node('range').value);lastHistory=Date.now();draw();}
+ }catch(error){node('service').textContent='Telemetry unavailable';}
+ finally{setTimeout(update,2500);}
+}update();
+</script>
+</body>
+</html>

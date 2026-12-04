@@ -138,4 +138,10 @@ static void test_protocol(void){
     assert(!p4_clock_stamp(&v,v.now_ns-300000000,&stamp));
     assert(!p4_clock_stamp(&v,v.now_ns+100000,&stamp));
 }
-int main(void){test_frames();test_map();test_regression();test_protocol();puts("P4 hardware NTP: frame checksums/bounds/fuzz, affine mapping, UTC conversion, interleave cookies, replay/IP/version/failure/expiry/quality and era rollover passed");}
+int main(void){
+    assert(p4_mac_read_pair_valid(1999999990ULL,2000000020ULL,300,50));
+    assert(!p4_mac_read_pair_valid(1000000010ULL,2000000020ULL,300,50));
+    assert(!p4_mac_read_pair_valid(2999999990ULL,2000000020ULL,300,50));
+    assert(!p4_mac_read_pair_valid(1000000000ULL,1000020100ULL,20001,50));
+    assert(p4_mac_read_pair_valid(1000000000ULL,1000000540ULL,100,0));
+test_frames();test_map();test_regression();test_protocol();puts("P4 hardware NTP: frame checksums/bounds/fuzz, affine mapping, UTC conversion, interleave cookies, replay/IP/version/failure/expiry/quality and era rollover passed");}

@@ -20,6 +20,7 @@ size_t p4_net_response(const p4_net_request_t *request,const uint8_t payload[48]
 
 typedef struct {uint64_t mac_ns, system_ns, bound_ns;} p4_cross_stamp_t;
 #define P4_MAP_SAMPLES 32u
+#define P4_MAC_BRACKET_MAX_NS 20000u
 typedef struct {
     p4_cross_stamp_t a,b,history[P4_MAP_SAMPLES];
     unsigned count,next,outliers;
@@ -27,6 +28,7 @@ typedef struct {
     bool have,valid;
     double rate,intercept_ns,mean_x,sxx,residual_ns;
 } p4_clock_map_t;
+bool p4_mac_read_pair_valid(uint64_t first, uint64_t next, uint64_t bracket_ns, uint32_t increment_ns);
 bool p4_clock_map_observe(p4_clock_map_t *map,uint64_t mac_ns,uint64_t before,uint64_t after);
 bool p4_clock_map_convert(const p4_clock_map_t *map,uint64_t mac_ns,uint64_t now,
                            uint64_t *system_ns,uint64_t *bound_ns);

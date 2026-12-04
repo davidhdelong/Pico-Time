@@ -58,8 +58,15 @@ static void map_restart(p4_clock_map_t *m,p4_cross_stamp_t p) {
     m->a=m->b=p;m->history[0]=p;m->intercept_ns=0;m->residual_ns=0;
     ++m->resets;
 }
+bool p4_mac_read_pair_valid(uint64_t first, uint64_t next, uint64_t bracket, uint32_t increment) {
+    /* Bound the elapsed counter advance with room for quantization and the
+     * local timer's 100 ns increments. Both readings belong to one bracket. */
+    uint64_t tolerance = increment > 250 ? increment : 250;
+    return first && next >= first && bracket <= P4_MAC_BRACKET_MAX_NS &&
+           increment <= P4_MAC_BRACKET_MAX_NS && next-first <= bracket + tolerance * 2;
+}
 bool p4_clock_map_observe(p4_clock_map_t *m,uint64_t mac,uint64_t before,uint64_t after){
-    if(!mac||after<before||after-before>20000)return false;
+    if(!mac||after<before||after-before>P4_MAC_BRACKET_MAX_NS)return false;
     p4_cross_stamp_t p={mac,before+(after-before)/2,(after-before+1)/2+250};
     if(!m->have){map_restart(m,p);return false;}
     if(p.mac_ns<=m->b.mac_ns||p.system_ns<=m->b.system_ns ||

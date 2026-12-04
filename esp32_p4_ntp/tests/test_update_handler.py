@@ -9,6 +9,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 source = (root / 'esp32_p4_ntp/main/p4_ota.c').read_text()
+auth = source[source.index('bool p4_ota_authenticated('):source.index('static esp_err_t update_post(')]
 reject = source[source.index('static esp_err_t reject('):source.index('static esp_err_t update_info(')]
 handler = source[source.index('static esp_err_t update_post('):source.index('esp_err_t p4_ota_register(')]
 prelude = r'''
@@ -113,7 +114,7 @@ int main(void){
 '''
 with tempfile.TemporaryDirectory(prefix='p4-update-test-') as folder:
     c = Path(folder) / 'test.c'
-    c.write_text(prelude + reject + handler + cases)
+    c.write_text(prelude + reject + auth + handler + cases)
     for flags in [[], ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']]:
         exe = str(Path(folder) / 'test')
         subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', *flags,

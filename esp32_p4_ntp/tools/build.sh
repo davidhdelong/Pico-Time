@@ -4,9 +4,14 @@ receiver=${1:-l76k}
 silicon=${2:-rev1}
 case "$receiver" in l76k) protocol=0;; ubx) protocol=1;; *) echo 'Receiver must be l76k or ubx' >&2; exit 2;; esac
 case "$silicon" in rev1|rev3) ;; *) echo 'Silicon must be rev1 (0.x/1.x) or rev3 (3.x)' >&2; exit 2;; esac
-: "${IDF_PATH:?Activate ESP-IDF 6.0.x with its export.sh first}"
+: "${IDF_PATH:?Activate ESP-IDF v6.1.1 with its export.sh first}"
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
-build_dir="$project_root/build-p4-$receiver-$silicon"
+sdk_version=$(idf.py --version | sed -nE 's/^ESP-IDF v?([0-9]+\.[0-9]+(\.[0-9]+)?)([- ].*)?$/\1/p')
+if [[ -z "$sdk_version" ]]; then
+    echo 'Could not determine the active ESP-IDF release' >&2
+    exit 2
+fi
+build_dir="$project_root/build-p4-$receiver-$silicon-idf$sdk_version"
 case "${3:-}" in
     "") broadcast=0 ;;
     --ntp-broadcast) broadcast=1; build_dir="$build_dir-broadcast" ;;

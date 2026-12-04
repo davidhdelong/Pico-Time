@@ -1,6 +1,8 @@
-# ESP32-P4 PoE Ethernet NTP server
+# ESP32-P4 PoE Ethernet timing appliance
 
-ESP-IDF port (application 0.13.5) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
+PTP grandmaster operation is available on wired Ethernet and disabled by default. See [PTP architecture and configuration](PTP.md).
+
+ESP-IDF 6.1.1 firmware (application 0.15.0) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
 The internal RMII MAC uses the onboard IP101 PHY, GPIO31 MDC, GPIO52 MDIO,
@@ -10,6 +12,10 @@ handled by the board/module; Ethernet firmware needs no separate PoE setting.
 
 This project is separate from the Pico firmware and ESP32-C6 comparison
 monitor. No existing device needs an update to use the P4 server.
+
+## 0.15.0 deployment check
+
+The UBX rev3 appliance was updated over Ethernet with the NTP broadcast build. The boot supervisor confirmed OTA slot `ota_1`, and the appliance locked to GNSS PPS. Eight unicast NTP probes returned stratum 1 GPS replies. The appliance recorded hardware NTP timestamps and sent its first scheduled broadcast with zero broadcast errors. The PTP dashboard and status API were reachable and PTP stayed disabled. On-wire PTP accuracy and RTC holdover were outside this deployment check.
 
 ## Features and limits
 
@@ -312,11 +318,11 @@ the UART driver owns that TX pad; this does not mean it is a flash-memory pin.
 
 ## Build
 
-Tested with **ESP-IDF 6.0.1**, using its native CMake/Ninja build and official
+Tested with **ESP-IDF 6.1.1**, using its native CMake/Ninja build and official
 ESP32-P4 toolchain. PlatformIO's installed platform lacks a P4 board definition;
 the C6 monitor's PlatformIO target is not reused or modified.
 
-Activate your ESP-IDF 6.0.1 environment, then run from the repository root:
+Check out Espressif tag v6.1.1, install its ESP32-P4 tools, and source export.sh. Then run from the repository root:
 
 ```sh
 . /path/to/esp-idf/export.sh
@@ -332,9 +338,9 @@ for the two families. Check the chip revision before choosing a flash image.
 The previously tested board is silicon **3.2**, which uses `rev3`.
 Version 0.12.0 was deployed over authenticated OTA to that UBX rev3.2 board.
 Live checks covered GPS/PPS lock, RTC qualification, MAC timestamps, chrony
-interleaving, and NTP service during repeated history requests. [Espressif chip revision configuration](https://github.com/espressif/esp-idf/blob/v6.0.1/components/esp_hw_support/port/esp32p4/Kconfig.hw_support).
+interleaving, and NTP service during repeated history requests. [Espressif chip revision configuration](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_hw_support/port/esp32p4/Kconfig.hw_support).
 
-Outputs live under `build-p4-<receiver>-<silicon>/`. Defaults use DIO, 40 MHz,
+Outputs live under `build-p4-<receiver>-<silicon>-idf6.1.1/`. Defaults use DIO, 40 MHz,
 a conservative 4 MB flash layout, no PSRAM, and no credential files. The
 timezone database remains in flash. Larger physical flash does not need to
 be enabled for this layout.
@@ -454,7 +460,7 @@ bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast
 Use the normal receiver and silicon arguments for your appliance. The
 opt-in application is in the corresponding build directory with the
 `-broadcast` suffix. The example produces
-`build-p4-ubx-rev3-broadcast/pico_time_p4.bin`. For a direct IDF build the
+`build-p4-ubx-rev3-idf6.1.1-broadcast/pico_time_p4.bin`. For a direct IDF build the
 equivalent setting is `-DP4_NTP_BROADCAST=1`.
 
 The existing NTP task sends an unauthenticated UDP/123 packet about every
@@ -530,7 +536,7 @@ An optional host uploader avoids putting the key in shell history:
 
 ```sh
 python3 esp32_p4_ntp/tools/upload.py http://10.254.0.152 \
-  build-p4-ubx-rev3/pico_time_p4.bin --key-file /private/path/p4-update-key
+  build-p4-ubx-rev3-idf6.1.1/pico_time_p4.bin --key-file /private/path/p4-update-key
 ```
 
 Omit `--key-file` to enter the key through a hidden prompt. The host tool

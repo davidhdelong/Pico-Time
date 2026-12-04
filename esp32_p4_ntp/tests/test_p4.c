@@ -29,6 +29,16 @@ int main(void) {
     p4_sample_t s=p4_clock_sample(&c,80500000000ULL);
     assert(s.locked&&s.time.unix_sec==base+80&&s.time.fraction==0x80000000u);
     assert(s.uncertainty.total_ns>=102000&&s.uncertainty.frequency_uncertainty_ppm>=15);
+    const utc_continuity_t original=c.continuity;
+    const uint64_t preview_at=80509000000ULL;
+    p4_clock_view_t preview=p4_clock_read_view(&c,preview_at);
+    assert(preview.sample.locked && c.continuity.counter_ns==original.counter_ns &&
+           c.continuity.utc_ns==original.utc_ns && c.continuity.rate==original.rate);
+    p4_clock_view_t committed=p4_clock_view(&c,preview_at);
+    assert(preview.sample.time.unix_sec==committed.sample.time.unix_sec &&
+           preview.sample.time.fraction==committed.sample.time.fraction &&
+           preview.sample.uncertainty.total_ns==committed.sample.uncertainty.total_ns &&
+           preview.utc_rate==committed.utc_rate && c.continuity.counter_ns==preview_at);
     assert(p4_ntp_reply(&c,request,48,80510000000ULL,80511000000ULL,reply));
     assert(reply[1]==1&&(reply[0]&7)==4&&(reply[0]>>6)==0);
     assert(!memcmp(reply+12,"GPS ",4)&&!memcmp(reply+24,request+40,8));

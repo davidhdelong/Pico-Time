@@ -39,6 +39,7 @@
 #include "p4_capture.h"
 #include "p4_ota.h"
 #include "p4_hwntp.h"
+#include "p4_ptp.h"
 #include "p4_interleave.h"
 #include "../../timezone_lookup.h"
 #include "../../generated/timezone_data.h"
@@ -136,6 +137,7 @@ static void start_timers(void) {
 }
 static void timing_task(void *arg) {
     (void)arg; uint32_t previous_drops = 0;
+    int32_t previous_compensation = 0;
     for (;;) {
         p4_ota_heartbeat(P4_UPDATE_PPS_LIVE);
         uint64_t ticks;
@@ -147,7 +149,15 @@ static void timing_task(void *arg) {
             p4_clock_fault(&clock_state); previous_drops = drops;
             /* Retire the whole untrusted stream, not just its last entry. */
             while (xQueueReceive(pps_queue, &ticks, 0) == pdTRUE) {}
-        } else p4_clock_pps(&clock_state, ns);
+        } else {
+            int32_t compensation = p4_ptp_pps_compensation();
+            if (compensation != previous_compensation) {
+                p4_clock_fault(&clock_state);
+                previous_compensation = compensation;
+            }
+            if (compensation <= 0 || ns >= (uint64_t)compensation)
+                p4_clock_pps(&clock_state, ns - (int64_t)compensation);
+        }
         xSemaphoreGive(state_mutex);
     }
 }
@@ -308,12 +318,29 @@ static void start_rtc(void) {
     assert(xTaskCreate(rtc_bus_task,"rtc-i2c",4096,NULL,8,NULL)==pdPASS);
 }
 
+static p4_ptp_reference_t ptp_reference(void) {
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    uint64_t now = now_ns();
+    p4_ptp_reference_t p = {.view=p4_clock_read_view(&clock_state,now),
+        .last_pps_ns=clock_state.trusted_raw_ns,.last_gnss_ns=clock_state.message_ns,
+        .gnss_epoch=clock_state.trusted_epoch_s,.rejected=clock_state.rejected,
+        .phase_ns=clock_state.innovation_ns,.filtered_ns=clock_state.phase.displacement_ns,
+        .raw_ppb=(int32_t)((int64_t)clock_state.period_ns - 1000000000LL),
+        .phase_valid=clock_state.servo_valid};
+    const p4_rtc_t *r = &clock_state.rtc;
+    p.calendar_conflict = p.view.sample.locked && r->calendar_valid && now >= r->calendar_ns &&
+        now - r->calendar_ns < 2500000000ULL && r->calendar_s > p.view.sample.time.unix_sec + 86400;
+    p.phase_valid &= p.view.sample.locked;
+    xSemaphoreGive(state_mutex);
+    return p;
+}
 static void ethernet_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
     (void)arg;
     xSemaphoreTake(state_mutex, portMAX_DELAY);
     if (base == ETH_EVENT) {
-        if (id == ETHERNET_EVENT_CONNECTED) link_up = true;
+        if (id == ETHERNET_EVENT_CONNECTED) {link_up = true;p4_ptp_link(true);}
         if (id == ETHERNET_EVENT_DISCONNECTED || id == ETHERNET_EVENT_STOP) {
+            p4_ptp_link(false);
             link_up = ip_ready = false; strcpy(ip_address, "0.0.0.0");p4_hwntp_set_ip(0);
         }
     } else if (base == IP_EVENT && id == IP_EVENT_ETH_GOT_IP) {
@@ -348,6 +375,7 @@ static void start_ethernet(void) {
     ESP_ERROR_CHECK(esp_netif_attach(netif, esp_eth_new_netif_glue(eth)));
     esp_err_t timestamping=p4_hwntp_init(eth,mac,netif,now_ns);
     if(timestamping!=ESP_OK)ESP_LOGW(TAG,"MAC timestamping unavailable (%s); using socket timestamps",esp_err_to_name(timestamping));
+    p4_ptp_init(eth,timestamping == ESP_OK,now_ns,ptp_reference);
     ESP_ERROR_CHECK(esp_eth_start(eth));
 }
 static void accept_gnss(p4_gnss_t msg, uint64_t first_ns) {
@@ -400,13 +428,18 @@ static void gnss_task(void *arg) {
     ubx_parser_init(&parser);
     char line[192]; size_t used = 0; uint64_t first_ns = 0;
 #if P4_GNSS_UBX
-    uint64_t last_config=now_ns();
+    uint64_t last_config=now_ns(), last_leap_poll=0;
 #endif
     for (;;) {
         p4_ota_heartbeat(P4_UPDATE_GNSS_LIVE);
         if (__atomic_exchange_n(&receiver_probe_requested,0,__ATOMIC_RELAXED)) probe_receiver();
 #if P4_GNSS_UBX
         uint64_t tick=now_ns();
+        if (p4_ptp_enabled() && (!last_leap_poll || tick-last_leap_poll >= 60ULL * P4_PTP_NS)) {
+            static const uint8_t poll[] = {0xb5,0x62,0x01,0x26,0,0,0x27,0x76};
+            uart_write_bytes(UART_NUM_1,poll,sizeof(poll));
+            last_leap_poll=tick;
+        }
         if (tick-last_config>=5000000000ULL) {
             last_config=tick;
             xSemaphoreTake(state_mutex,portMAX_DELAY);bool configured=receiver_configured;xSemaphoreGive(state_mutex);
@@ -451,6 +484,17 @@ static void gnss_task(void *arg) {
                 ubx_tim_tp_t pulse;
                 if(receiver_configured && ubx_decode_tim_tp(&frame,&pulse))
                     (void)p4_clock_tim_tp(&clock_state,&pulse,frame.first_byte_ns);
+                bool leap_message = P4_GNSS_UBX && frame.cls == 0x01 && frame.id == 0x26 &&
+                                    receiver_configured && clock_state.trusted_epoch_s >= P4_PTP_MIN_EPOCH &&
+                                    frame.first_byte_ns >= clock_state.trusted_raw_ns &&
+                                    frame.first_byte_ns-clock_state.trusted_raw_ns < 2500000000ULL;
+                if (leap_message && p4_ptp_observe_leap(frame.payload, frame.len, clock_state.trusted_epoch_s)) {
+                    /* Withdraw inherited epochs while re-acquiring after a confirmed leap.
+                     * The time step occurs with both precision services unavailable. */
+                    p4_clock_fault(&clock_state);
+                    p4_rtc_invalidate(&clock_state.rtc);
+                    memset(&clock_state.continuity,0,sizeof(clock_state.continuity));
+                }
                 xSemaphoreGive(state_mutex);
                 p4_gnss_t msg; if (p4_gnss_ubx(&frame, &msg)) accept_gnss(msg, frame.first_byte_ns);
             }
@@ -516,10 +560,13 @@ static void ntp_process(p4_interleave_t *state,rate_entry_t *rates,int fd,
     uint64_t rx=rx_software,rx_bound=0;
     bool hw_rx=raw&&p4_hwntp_map(raw->rx_mac_ns,&rx,&rx_bound);
     xSemaphoreTake(state_mutex,portMAX_DELAY);p4_clock_view_t view=p4_clock_view(&clock_state,now_ns());xSemaphoreGive(state_mutex);
+    unsigned leap = p4_ptp_ntp_leap();
+    if (leap == 3) view.sample.time.quality = SNTP_QUALITY_COARSE_GPS;
     uint8_t reply[48];p4_interleave_ticket_t ticket;
     if(!p4_interleave_prepare(state,peer->sin_addr.s_addr,request,length,&view,rx,rx_bound,hw_rx,reply,&ticket)){
         __atomic_add_fetch(&ntp_bad,1,__ATOMIC_RELAXED);return;
     }
+    if (leap && leap < 3 && !(reply[0] & 0xc0)) reply[0] |= leap << 6;
     uint64_t mac_tx=0,tx=0,tx_bound=0;bool sent;
     if(raw)sent=p4_hwntp_send(raw,reply,&mac_tx)==ESP_OK;
     else sent=sendto(fd,reply,sizeof(reply),0,(struct sockaddr *)peer,sizeof(*peer))==sizeof(reply);
@@ -542,7 +589,9 @@ static void ntp_broadcast_send(int fd) {
     xSemaphoreGive(state_mutex);
 
     uint8_t packet[48];
-    if (!p4_broadcast_packet(&clock, packet)) return;
+    unsigned leap = p4_ptp_ntp_leap();
+    if (leap == 3 || !p4_broadcast_packet(&clock, packet)) return;
+    if (leap && !(packet[0] & 0xc0)) packet[0] |= leap << 6;
     bool sent = sendto(fd, packet, sizeof(packet), MSG_DONTWAIT,
         (struct sockaddr *)&destination, sizeof(destination)) == sizeof(packet);
     if (sent) __atomic_add_fetch(&ntp_broadcast_sent, 1, __ATOMIC_RELAXED);
@@ -1097,6 +1146,7 @@ void app_main(void) {
     start_ethernet();
     assert(xTaskCreate(ntp_task, "ntp-server", 6144, NULL, 10, NULL) == pdPASS);
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG(); cfg.stack_size = 8192; cfg.max_open_sockets = 4;
+    cfg.max_uri_handlers = 20;
     cfg.lru_purge_enable = true; cfg.recv_wait_timeout = cfg.send_wait_timeout = 3;
     httpd_handle_t http; ESP_ERROR_CHECK(httpd_start(&http, &cfg));
     httpd_uri_t home = {.uri = "/", .method = HTTP_GET, .handler = page_handler};
@@ -1105,5 +1155,6 @@ void app_main(void) {
     const httpd_uri_t history = {.uri = "/api/history", .method = HTTP_GET, .handler = history_handler};
     ESP_ERROR_CHECK(httpd_register_uri_handler(http, &history));
     ESP_ERROR_CHECK(p4_ota_register(http));
+    ESP_ERROR_CHECK(p4_ptp_register(http));
     ESP_LOGI(TAG, "GNSS %s: RX GPIO%d TX GPIO%d PPS GPIO%d; Ethernet only", P4_GNSS_UBX ? "UBX" : "L76K", P4_GPS_RX, P4_GPS_TX, P4_GPS_PPS);
 }

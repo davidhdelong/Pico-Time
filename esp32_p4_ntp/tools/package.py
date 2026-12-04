@@ -43,7 +43,8 @@ for offset, name in manifest["flash_files"].items():
     data = (folder / name).read_bytes()
     assert factory[int(offset, 16):int(offset, 16)+len(data)] == data
 description = json.loads((folder / "project_description.json").read_text())
-release = {"version": description["project_version"], "receiver": "UBX" if receiver else "L76K",
+release = {"version": description["project_version"], "idf_version": description["git_revision"],
+           "receiver": "UBX" if receiver else "L76K",
            "layout": layout, "min_chip_revision": struct.unpack_from("<H", app, 15)[0],
            "max_chip_revision": struct.unpack_from("<H", app, 17)[0], "app_offset": "0x20000",
            "max_image_bytes": 0x1E0000, "app_bytes": len(app),

@@ -1,4 +1,5 @@
 #include "p4_hwntp.h"
+#include "p4_ptp.h"
 #include <stdlib.h>
 #include <string.h>
 #include "driver/gpio.h"
@@ -15,6 +16,7 @@ static uint64_t (*clock_now)(void);
 static uint8_t local_mac[6];
 static uint32_t local_ip;
 static bool enabled;
+static uint32_t timestamp_resolution_ns;
 /* The NTP worker exclusively owns the affine model and TX operations. */
 static p4_clock_map_t clock_map;
 static uint64_t last_refresh,map_snapshot_ns;
@@ -25,6 +27,7 @@ static p4_net_stats_t statistics;
 void p4_hwntp_set_ip(uint32_t ip){__atomic_store_n(&local_ip,ip,__ATOMIC_RELAXED);}
 static esp_err_t input(esp_eth_handle_t eth,uint8_t *buffer,uint32_t length,void *priv,void *info){
     (void)eth;(void)priv;
+    if(p4_ptp_ingest(buffer,length,info)){free(buffer);return ESP_OK;}
     uint32_t ip=__atomic_load_n(&local_ip,__ATOMIC_RELAXED);
     p4_net_request_t r;
     if(ip&&p4_net_parse(buffer,length,local_mac,(const uint8_t *)&ip,&r)){
@@ -56,24 +59,53 @@ esp_err_t p4_hwntp_init(esp_eth_handle_t eth,esp_eth_mac_t *mac,esp_netif_t *net
     if(err==ESP_OK)err=esp_eth_mac_enable_ts4all(mac,true);
     if(err==ESP_OK)err=esp_eth_update_input_path_info(eth,input,NULL);
     if(err!=ESP_OK){esp_eth_mac_ptp_disable(mac);vQueueDelete(requests);requests=NULL;return err;}
+    timestamp_resolution_ns=esp_eth_mac_get_ts_resolution(mac);
     enabled=true;statistics.enabled=true;return ESP_OK;
 #else
     (void)input;return ESP_ERR_NOT_SUPPORTED;
 #endif
 }
+uint32_t p4_hwntp_timestamp_resolution_ns(void){return timestamp_resolution_ns;}
 bool p4_hwntp_receive(p4_net_request_t *r){
     return enabled&&xQueueReceive(requests,r,pdMS_TO_TICKS(10))==pdTRUE;
+}
+uint64_t p4_hwntp_cross_observe(p4_clock_map_t *map){
+#if SOC_EMAC_IEEE1588V2_SUPPORTED
+    if(!enabled)return 0;
+    uint64_t best=UINT64_MAX,before=0,after=0,mac=0;
+    for (unsigned i = 0; i < 8; ++i) {
+        eth_mac_time_t first, confirmation;
+        uint64_t a = clock_now();
+        if (esp_eth_mac_get_ptp_time(ethernet_mac, &first) != ESP_OK) continue;
+        uint64_t b = clock_now();
+        if (b < a || b-a >= best || b-a > P4_MAC_BRACKET_MAX_NS) continue;
+        /* The SDK reads seconds and subseconds separately. A second read can
+         * detect a torn rollover without widening the retained bracket. */
+        if (esp_eth_mac_get_ptp_time(ethernet_mac, &confirmation) != ESP_OK) continue;
+        uint64_t confirmed_at = clock_now();
+        if (confirmed_at < b || first.nanoseconds >= 1000000000u ||
+            confirmation.nanoseconds >= 1000000000u) continue;
+        uint64_t value = (uint64_t)first.seconds * 1000000000ULL + first.nanoseconds;
+        uint64_t confirmed = (uint64_t)confirmation.seconds * 1000000000ULL + confirmation.nanoseconds;
+        if (!p4_mac_read_pair_valid(value, confirmed, confirmed_at-a, timestamp_resolution_ns)) continue;
+        best = b-a;
+        before = a;
+        after = b;
+        mac = value;
+    }
+    if(best!=UINT64_MAX)p4_clock_map_observe(map,mac,before,after);
+    return mac;
+#else
+    (void)map;
+    return 0;
+#endif
 }
 void p4_hwntp_refresh(void){
 #if SOC_EMAC_IEEE1588V2_SUPPORTED
     if(!enabled)return;
     uint64_t now=clock_now();if(last_refresh&&now-last_refresh<250000000ULL)return;
-    last_refresh=now;uint64_t best=UINT64_MAX,before=0,after=0,mac=0;
-    for(unsigned i=0;i<8;++i){
-        eth_mac_time_t t;uint64_t a=clock_now();esp_err_t err=esp_eth_mac_get_ptp_time(ethernet_mac,&t);uint64_t b=clock_now();
-        if(err==ESP_OK&&t.nanoseconds<1000000000u&&b>=a&&b-a<best){best=b-a;before=a;after=b;mac=(uint64_t)t.seconds*1000000000ULL+t.nanoseconds;}
-    }
-    if(best!=UINT64_MAX)p4_clock_map_observe(&clock_map,mac,before,after);
+    last_refresh=now;
+    uint64_t mac=p4_hwntp_cross_observe(&clock_map);
     uint64_t value,bound=0;bool valid=p4_clock_map_convert(&clock_map,mac,clock_now(),&value,&bound);
     uint64_t observed=clock_now();
     portENTER_CRITICAL(&stats_mux);

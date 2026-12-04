@@ -31,8 +31,12 @@ static int requests=1,network=2,ethernet=3,stats_mux;
 static bool enabled=true,queue_full,send_error;
 static p4_net_stats_t statistics;
 static p4_net_request_t queued;
-static unsigned forwarded,frees,sends;static uint16_t packet_id;
+static unsigned forwarded,frees,sends,ptp_packets;static uint16_t packet_id;
 static uint8_t wire[P4_NET_FRAME_MAX];
+static bool p4_ptp_ingest(const uint8_t *frame,uint32_t length,const void *ts){
+ if(length < 14 || frame[12]!=0x88 || frame[13]!=0xf7)return false;
+ assert(ts);++ptp_packets;return true;
+}
 static uint64_t clock_now(void){return 123456789;}
 static int xQueueSend(int queue,const void *data,int timeout){assert(queue==1&&timeout==0);queued=*(const p4_net_request_t *)data;return !queue_full;}
 static void release(void *buffer){++frees;free(buffer);}
@@ -66,6 +70,8 @@ int main(void){
  local_ip=0;assert(p4_hwntp_send(&queued,payload,&tx)==ESP_ERR_INVALID_STATE&&sends==2);
  memcpy(&local_ip,reversed.peer_ip,4);local_ip^=1;
  assert(p4_hwntp_send(&queued,payload,&tx)==ESP_ERR_INVALID_STATE&&sends==2);
+ frame=calloc(1,60);frame[12]=0x88;frame[13]=0xf7;
+ assert(input(ethernet,frame,60,NULL,&ts)==ESP_OK&&ptp_packets==1&&frees==4&&forwarded==2);
  puts("P4 actual Ethernet adapter: copied RX timestamp, buffer ownership, queue fallback, TX capture/error and IP-change guard passed");
 }
 '''

@@ -134,12 +134,17 @@ static esp_err_t update_get(httpd_req_t *req) {
     httpd_resp_set_hdr(req,"X-Frame-Options","DENY");
     return httpd_resp_sendstr(req,update_page);
 }
+bool p4_ota_authenticated(httpd_req_t *req) {
+    char key[P4_UPDATE_KEY_SIZE + 1];
+    size_t len = httpd_req_get_hdr_value_len(req, "X-Update-Key");
+    return enabled && len == P4_UPDATE_KEY_SIZE &&
+        httpd_req_get_hdr_value_str(req, "X-Update-Key", key, sizeof(key)) == ESP_OK &&
+        p4_update_key_matches(upload_key, key, len);
+}
 static esp_err_t update_post(httpd_req_t *req) {
     if (!enabled || !supervisor || pending_verify)
         return reject(req,"503 Service Unavailable","Updates unavailable or startup checks pending");
-    char key[P4_UPDATE_KEY_SIZE+1];size_t key_size=httpd_req_get_hdr_value_len(req,"X-Update-Key");
-    if (key_size!=P4_UPDATE_KEY_SIZE || httpd_req_get_hdr_value_str(req,"X-Update-Key",key,sizeof(key))!=ESP_OK ||
-        !p4_update_key_matches(upload_key,key,key_size))
+    if (!p4_ota_authenticated(req))
         return reject(req,"401 Unauthorized","Invalid update key");
     char type[48];
     if (httpd_req_get_hdr_value_str(req,"Content-Type",type,sizeof(type))!=ESP_OK || strcmp(type,"application/octet-stream"))

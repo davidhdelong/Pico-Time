@@ -4,17 +4,18 @@
 [Rust Pico 2 W firmware](rust_pico_time/README.md) is its successor and has
 L76K and UBX builds. Review the Rust hardware validation status before flashing.
 
-The **ESP32-P4 PoE Ethernet NTP server** has separate L76K and UBX builds.
-Version **0.13.2** supports hardware PPS capture, bounded PPS phase and frequency
-tracking, optional DS3231 holdover from its 32.768 kHz output on GPIO2, and
-Ethernet MAC timestamps with interleaved NTP. The P4 uses a long-window RTC
-frequency estimate for automatic aging trim. The local dashboard shows
-GPS-referenced Allan deviation and retains up to 24 hours of timing summaries
-in RAM. An opt-in build also supports NTPv4 broadcasts. Authenticated Ethernet
-updates use an OTA layout that supports rollback.
+The **ESP32-P4 PoE timing appliance** has separate L76K and UBX builds.
+Firmware **0.15.0** uses ESP-IDF 6.1.1 and serves NTP with hardware
+Ethernet timestamps and interleaved mode. It captures GNSS PPS in hardware
+and can use the DS3231 32.768 kHz output on GPIO2 for calibrated holdover
+and automatic aging trim. The dashboard shows GPS-referenced Allan deviation
+and retains up to 24 hours of timing summaries in RAM. An opt-in build also sends NTPv4 broadcasts. Ethernet firmware updates use
+authenticated OTA with rollback.
 
-For P4 wiring, build selection, OTA instructions, and measured chrony results,
-see the [ESP32-P4 guide](esp32_p4_ntp/README.md).
+The firmware also supports a hardware-timestamped, two-step Layer 2 PTP
+grandmaster with end-to-end delay measurement. PTP shares the GNSS-disciplined
+clock with NTP and is disabled by default. When enabled, it requires a valid
+TAI–UTC offset before serving time. [P4 wiring, builds, and OTA](esp32_p4_ntp/README.md) · [PTP configuration and test status](esp32_p4_ntp/PTP.md)
 
 ## Deprecated C firmware for Pico 2 W
 

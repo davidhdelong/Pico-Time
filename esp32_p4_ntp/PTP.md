@@ -1,0 +1,86 @@
+# ESP32-P4 hardware-timestamped PTP
+
+Pico Time P4 firmware 0.15.0 adds an optional IEEE 1588-2008 ordinary clock on wired Ethernet. PTP is disabled for new installations. NTP and the dashboard keep their existing addresses and ports. The P4 firmware and this feature use C with ESP-IDF 6.1.1.
+
+## Timing path
+
+1. The NEO-F10N or L76K supplies UTC labels. GPIO14 uses ETM to capture the 10 MHz GPTimer at the physical PPS edge. UART arrival bounds second association. Only the hardware edge supplies the precision timestamp. The existing receiver validation, PPS dropout detection, outlier rejection, fractional alpha-beta servo, phase PLL, adaptive filtering, and receiver-provided quantization corrections feed the authoritative UTC clock.
+2. The DS3231 calendar backs startup and helps detect a backwards GNSS date. The RTC's GPIO2 32.768 kHz oscillator, PCNT capture, aging calibration, and qualified holdover remain the same clock's backup. The square wave stays disabled.
+3. The EMAC counter is initialized once by the existing hardware NTP adapter and runs in digital rollover mode. ESP-IDF 6.1.1 exports no external GNSS-edge capture task for this EMAC counter. While PTP is enabled the worker takes eight bracketed EMAC reads four times per second, checks each candidate with a second MAC read to reject torn seconds/subseconds at rollover, and feeds the narrowest bracket into the existing bounded affine fit. The fit rejects delayed brackets, rate discontinuity, stale models and excessive uncertainty. NTP keeps its existing worker and fit of the same counters. Both protocols use the same protected UTC clock model. PTP projects a read-only snapshot, so its cadence does not advance NTP's continuity state.
+4. The affine fit dates each EMAC event against the PPS timer. A protected, immutable UTC snapshot projects the event to UTC. The PTP encoder adds the valid TAI offset and writes a 48-bit seconds field and 32-bit nanoseconds. Absolute Unix timestamps use integers. Floating point applies only to short differences, rates and error statistics.
+5. Sync uses the timestamp returned for its TX descriptor. The worker checks the transmission window, clock generation and link/configuration generation before emitting Follow_Up with the same sequence identifier. Delay_Resp uses the timestamp delivered with the Delay_Req RX descriptor and returns its sequence, requesting port identity and correction field. Zero timestamps, driver failures, excess uncertainty and stale associations suppress the paired message.
+
+The free-running MAC counter preserves NTP's in-flight hardware timestamps and leaves the existing GNSS/RTC servo in control. A physical PPS output would require a disciplined MAC epoch and validation of a board GPIO. The UI and API report precision PPS output and direct external EMAC capture as unsupported. Runtime PTP configuration uses the existing servo gains and capture pins.
+
+## ESP-IDF and upstream provenance
+
+Espressif's [esp_ptp 0.1.0](https://components.espressif.com/components/espressif/esp_ptp/versions/0.1.0/readme) can build with the migrated SDK. Its L2 TAP daemon configures the clock itself, uses build-time datasets, and can steer the clock when elected a client. The project pins its wire definitions and adapts its dataset ordering from [Espressif commit 2cb9469](https://github.com/espressif/esp-ptp/tree/2cb9469f9ab26eb56fe7529afd797f1a162b2341/esp_ptp). The vendored header, license and notice are in [main/ptp_upstream](main/ptp_upstream/). The build has no new managed dependency or download.
+
+The hardware NTP adapter already uses the SDK's esp_eth_mac_ptp_enable, esp_eth_mac_set_ptp_time, esp_eth_mac_get_ptp_time, esp_eth_mac_enable_ts4all and esp_eth_update_input_path_info APIs. The PTP adapter uses the same RX callback and synchronous esp_eth_transmit_ctrl_vargs descriptor path, plus the add/delete MAC filter ioctls. A failed RX timestamp or timed-out TX timestamp is zero. The driver's TX wait is limited to 50 descriptor checks. The SDK's esp_eth_mac_get_ts_resolution registers its subsecond increment in the PTP status API. When available, one increment is added to the existing uncertainty budget. The increment describes timestamp granularity. The absolute error is reported separately. The SDK also exposes esp_eth_mac_adj_ptp_freq_ppb for relative addend changes. The shared clock continues to correlate the free-running counter without a second servo.
+
+The P4 pre-3.0 and 3.x builds are separate. Hardware support uses the SDK's SOC_EMAC_IEEE1588V2_SUPPORTED capability and successful initialization of the timestamp engine. The firmware reports the runtime silicon revision code and fails closed when timestamping or the multicast filter is unavailable. The existing RMII PHY, pinout and IP configuration stay in place.
+
+## Profile and election
+
+The appliance uses a local Layer 2 E2E profile. The requested 125 ms default is outside the IEEE 1588-2008 Annex J Delay Request-Response default profile's 0.5–2 second Sync range. For devices restricted to that profile, use log_sync 0 or −1 and log_announce 1, and verify the full profile during interoperability testing. See the [UNH InterOperability Laboratory profile summary](https://www.iol.unh.edu/sites/default/files/knowledgebase/1588/ptp_overview.pdf#page=8).
+
+- PTPv2 over IEEE 802.3 Layer 2, EtherType 0x88F7, multicast MAC 01:1B:19:00:00:00, two-step Sync and E2E delay requests and responses.
+- The stable clock identity inserts ff:fe into the permanent Ethernet MAC. The single port number is 1.
+- Automatic mode initially listens. Up to eight foreign sources are tracked by port identity. Two distinct, advancing Announce sequences qualify a source. Election compares priority 1, clock class, accuracy, variance, priority 2 and grandmaster identity. Candidates for the same foreign grandmaster favor the shorter path and then the port identity. A better source places the local port in passive state while GNSS continues to discipline the clock.
+- Grandmaster-only mode uses the locally qualified reference. Select distinct domains or automatic mode for multiple potential providers. This is a single-port E2E implementation. Read-only PTP Management GET handles DEFAULT_DATA_SET, TIME_PROPERTIES_DATA_SET and PORT_DATA_SET. Queries must target the exact local clock and port. The response is unicast and limited to four messages per second. Unsupported GET IDs return a management error. SET, COMMAND and unicast negotiation do not change clock configuration.
+
+An active provider advertises class 248 and unknown offset-scaled variance. Live GNSS accuracy is rounded upward from the estimated uncertainty with a floor of 1 ms. During holdover accuracy is unknown and traceability is cleared. A live GNSS peer with otherwise equal higher-priority properties wins before priority 2 is considered. Steps removed is zero when the local device transmits. The advertised category has not been measured on the wire.
+
+The uncertainty estimate adds the GNSS or RTC allowance, the cross-timestamp allowance, a 10 µs allowance for uncharacterized PHY timing, and the SDK-reported timestamp increment. Holdover uses the existing calibrated RTC-assisted clock. PTP stops when the configured age or uncertainty limit expires. A reboot during a GNSS outage does not make calendar time eligible to serve as a grandmaster.
+
+## UTC, TAI and leap seconds
+
+UBX builds poll NAV-TIMELS after PTP is enabled. The firmware derives TAI minus UTC by adding the fixed GPS-to-TAI offset of 19 seconds to the validated GPS-minus-UTC value. It checks the announced event week/date against the trusted UTC epoch and the reported time to the event. Receiver default and unknown sources are insufficient for qualification. NVS stores validated metadata when the offset or scheduled event changes, or when refreshing the record after seven days. Routine measurements are held in RAM.
+
+An administrator can enter a verified TAI-minus-UTC value with an expiry when a receiver does not provide this metadata. Supply both values. There is no default 37-second offset. Stale manual values cannot override a known leap guard. The GNSS date must be within the supported epoch range. A backwards GNSS date that contradicts the fresh RTC date by more than one day prevents PTP qualification.
+
+Validated leap flags are announced during the last UTC day preceding the event. PTP withdraws across the transition and NTP replies advertise unsynchronized status. Once UBX confirms the expected offset change, both services retire the old epoch and reacquire. Neither service smears time. A manually configured L76K offset cannot discover new leap events.
+
+## Configuration and API
+
+Open **PTP** from the appliance navigation. Saves and statistics resets require the existing update key in the X-Update-Key header. Existing appliance HTTP does not encrypt this key in transit. Use the trusted management network. Ordinary PTPv2 does not authenticate foreign grandmasters. A peer can influence automatic election but cannot steer the local clock.
+
+| Setting | Default | Range |
+|---|---:|---|
+| enabled | 0 | 0 or 1 |
+| automatic | 1 | 0 grandmaster only, 1 automatic |
+| domain | 0 | 0–127 |
+| priority1, priority2 | 128, 100 | 0–255 |
+| log_sync | −3 | −3 to 1, base-2 seconds |
+| log_announce | 0 | −1 to 2, base-2 seconds |
+| announce_timeout | 3 | 2–10 received announce intervals |
+| log_delay | 0 | 0–4, advertised minimum Delay_Req interval |
+| antenna_ns | 0 | 0–100,000 ns |
+| input_ns | 0 | ±100,000 ns |
+| tx_ns, rx_ns | 0 | ±100,000 ns |
+| holdover_s | 300 | 0–3,600 s, 0 disables PTP holdover |
+| max_error_ns | 1,000,000 | 1,000–10,000,000 ns |
+| utc_offset, utc_valid_until | 0, 0 | Clear both, or supply 19–99 s and a Unix UTC expiry |
+
+The antenna and input corrections subtract their sum from the shared PPS measurement when PTP is enabled. Changing the combined correction causes both protocols to reacquire the reference. TX correction adds to the TX timestamp and RX correction subtracts from the RX timestamp. Apply corrections based on measured path delays. Configuration is persisted before it takes effect.
+
+| Endpoint | Purpose |
+|---|---|
+| GET /api/ptp/status | Reference state, role, identities, PTP properties, hardware capabilities and uncertainty |
+| GET /api/ptp/clock | GNSS residuals, rate conversion, UTC and TAI view, resource diagnostics |
+| GET /api/ptp/config | Stored settings |
+| PUT /api/ptp/config | Authenticated partial update using application/x-www-form-urlencoded |
+| GET /api/ptp/stats | PTP, timestamp, election, queue and link counters |
+| GET /api/ptp/peers | Recently observed foreign masters |
+| GET /api/ptp/history?minutes=60 | Bounded snapshots for 1, 15, 60, 1,440, or 10,080 minutes |
+| POST /api/ptp/stats/reset | Authenticated reset with an empty body |
+
+Unavailable measurements are JSON null. The web UI distinguishes the measured EMAC rate conversion from the applied hardware frequency correction, which is zero. The 1-minute ring samples each second and the 24-hour ring samples each minute. Up to 60 points are copied out and serialized per response. The firmware has no seven-day or secondary PPS history.
+
+The priority-7 unpinned PTP worker sits below the existing priority-18 PPS, priority-17 RTC capture, priority-12 GNSS and priority-10 NTP tasks. The Ethernet RX task copies bounded frames and timestamps into a 16-entry queue without blocking. The worker handles up to four frames per pass and replies to at most 32 Delay_Req messages per second. Disabled mode removes the multicast filter and sleeps the worker. Timing measurements and chart rendering stay outside the PPS interrupt path.
+
+## Validation and deferred work
+
+Run the internal suites with bash esp32_p4_ntp/tools/test.sh. PTP tests cover UTC/TAI arithmetic, invalid and expired metadata, leap directions and rollover, wire encoding and parsing, configuration, foreign master qualification and expiry, and holdover states. The adapter harness exercises the actual Sync/Follow_Up and Delay_Req/Delay_Resp paths against simulated descriptor timestamps, including missing and stale timestamps, generation changes, and link loss.
+
+Build with ESP-IDF tag v6.1.1 (commit 051e4c4eb20346e043cdd47bc388fde75ff8af63) and esp32_p4_ntp/tools/build.sh for the appropriate receiver and silicon family. The SDK version is included in the artifact directory name. UDP PTP, signaling and management writes, multiport/transparent-clock behavior, secondary GNSS, and precision hardware PPS output are deferred. Hardware timestamp behavior, interoperability, holdover performance and physical accuracy need independent validation. No external clients, switches, or other devices were configured for this implementation.

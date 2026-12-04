@@ -225,24 +225,21 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
     }
     return good;
 }
-p4_sample_t p4_clock_sample(p4_clock_t *c, uint64_t now) {
-    p4_sample_t s = {0};
-    s.pps_present = timing_edge_fresh(now, c->raw_edge_ns, 2500000000ULL);
-    s.message_fresh = timing_edge_fresh(now, c->message_ns, 3000000000ULL);
-    if((c->learning.samples || c->learning.active || c->stability.count || c->adaptive.have_prediction) &&
-       ((now>=c->edge_ns && !s.pps_present) || (now>=c->message_ns && !s.message_fresh))) {
-        p4_learning_reset(&c->learning);c->period_ns=c->servo_period_ns;
-        p4_stability_reset(&c->stability);p4_adaptive_reset(&c->adaptive);p4_phase_reset(&c->phase);c->phase_previous_outlier=false;c->frequency_suspects=0;
-    }
+static p4_sample_t clock_freshness(const p4_clock_t *c, uint64_t now) {
+    return (p4_sample_t){
+        .pps_present=timing_edge_fresh(now,c->raw_edge_ns,2500000000ULL),
+        .message_fresh=timing_edge_fresh(now,c->message_ns,3000000000ULL),
+    };
+}
+static p4_sample_t clock_sample(const p4_clock_t *c, uint64_t now, p4_sample_t s,
+                                rtc_holdover_t *holdover, utc_continuity_t *continuity) {
     /* Freshness uses the physical capture, including an early (negative qErr)
      * pulse. Its signed UTC phase is applied separately so a corrected ideal
      * anchor in the near future cannot briefly demote an otherwise locked clock. */
     timing_observation_t o = {.now_ns = now, .pps_ns = s.message_fresh && c->trusted_ns ? c->trusted_raw_ns : 0,
         .pps_timeout_ns = 2500000000ULL, .pps_epoch_s = c->trusted_epoch_s,
         .pps_period_ns = c->period_ns};
-    p4_rtc_t *r = &c->rtc;
-    if (r->edge_ns && now>=r->edge_ns && !timing_edge_fresh(now,r->edge_ns,2500000000ULL))
-        p4_rtc_invalidate(r);
+    const p4_rtc_t *r = &c->rtc;
     o.rtc_valid=p4_rtc_qualified(r,now);o.rtc_edge_ns=r->edge_ns;o.rtc_timeout_ns=2500000000ULL;
     o.rtc_qualified_ns=r->reference_ns;o.rtc_epoch_s=r->epoch_s;o.rtc_phase_ns=r->fraction_ns;
     o.rtc_period_ns=r->period_ns;o.rtc_jitter_ns=r->alignment.jitter_ns+r->capture_bound_ns;
@@ -260,7 +257,7 @@ p4_sample_t p4_clock_sample(p4_clock_t *c, uint64_t now) {
             -(int64_t)(c->phase.anchor_ns-c->trusted_raw_ns);
         phase=llround((double)local*1e9/c->period_ns);
     }
-    s.time = timing_select_pps_phase(&o, &c->holdover, &c->continuity,phase);
+    s.time = timing_select_pps_phase(&o, holdover, continuity,phase);
     s.locked = s.time.valid && s.time.quality == SNTP_QUALITY_PPS;
     if (s.locked) {
         uint32_t center = c->count ? median(c->intervals, c->count) : c->period_ns;
@@ -270,7 +267,7 @@ p4_sample_t p4_clock_sample(p4_clock_t *c, uint64_t now) {
         }
         s.uncertainty = ntp_pps_uncertainty(now - c->trusted_raw_ns, c->capture_bound_ns,
             c->count ? (uint64_t)sqrt(square / c->count) : 0,
-            c->count ? mad(c, center) : 0, c->innovation_ns, c->samples, c->continuity.residual_ns);
+            c->count ? mad(c, center) : 0, c->innovation_ns, c->samples, continuity->residual_ns);
         /* Neither learner nor adaptive filter reduces the baseline allowance. Account for
          * the exact served-period departure, including integer rounding. */
         uint64_t departure=(uint64_t)llabs((int64_t)c->period_ns-c->servo_period_ns);
@@ -286,11 +283,22 @@ p4_sample_t p4_clock_sample(p4_clock_t *c, uint64_t now) {
         }
     } else if (s.time.quality==SNTP_QUALITY_RTC_SQW) {
         s.uncertainty.age_ns=now>=r->reference_ns ? now-r->reference_ns : 0;
-        s.uncertainty.frequency_uncertainty_ppm=c->holdover.frequency_uncertainty_ppm;
-        s.uncertainty.total_ns=ntp_saturating_add(rtc_holdover_error_ns(&c->holdover,now),
-            (uint64_t)llabs(c->continuity.residual_ns));
+        s.uncertainty.frequency_uncertainty_ppm=holdover->frequency_uncertainty_ppm;
+        s.uncertainty.total_ns=ntp_saturating_add(rtc_holdover_error_ns(holdover,now),
+            (uint64_t)llabs(continuity->residual_ns));
     } else s.uncertainty.total_ns = UINT64_MAX;
     return s;
+}
+p4_sample_t p4_clock_sample(p4_clock_t *c, uint64_t now) {
+    p4_sample_t s = clock_freshness(c,now);
+    if((c->learning.samples || c->learning.active || c->stability.count || c->adaptive.have_prediction) &&
+       ((now>=c->edge_ns && !s.pps_present) || (now>=c->message_ns && !s.message_fresh))) {
+        p4_learning_reset(&c->learning);c->period_ns=c->servo_period_ns;
+        p4_stability_reset(&c->stability);p4_adaptive_reset(&c->adaptive);p4_phase_reset(&c->phase);c->phase_previous_outlier=false;c->frequency_suspects=0;
+    }
+    if (c->rtc.edge_ns && now>=c->rtc.edge_ns && !timing_edge_fresh(now,c->rtc.edge_ns,2500000000ULL))
+        p4_rtc_invalidate(&c->rtc);
+    return clock_sample(c,now,s,&c->holdover,&c->continuity);
 }
 static void stamp(uint8_t *p, selected_time_t s) {
     if (!s.valid) { memset(p, 0, 8); return; }
@@ -316,6 +324,15 @@ p4_clock_view_t p4_clock_view(p4_clock_t *c,uint64_t now) {
     p4_clock_view_t v={.sample=p4_clock_sample(c,now),.now_ns=now,.generation=c->generation};
     v.utc_rate=c->continuity.initialized?c->continuity.rate:1.0;
     v.reference_s=v.sample.locked?c->trusted_epoch_s:c->rtc.reference_s;
+    return v;
+}
+p4_clock_view_t p4_clock_read_view(const p4_clock_t *c,uint64_t now) {
+    rtc_holdover_t holdover = c->holdover;
+    utc_continuity_t continuity = c->continuity;
+    p4_clock_view_t v = {.sample=clock_sample(c,now,clock_freshness(c,now),&holdover,&continuity),
+                         .now_ns=now,.generation=c->generation};
+    v.utc_rate = continuity.initialized ? continuity.rate : 1.0;
+    v.reference_s = v.sample.locked ? c->trusted_epoch_s : c->rtc.reference_s;
     return v;
 }
 bool p4_clock_stamp(const p4_clock_view_t *v,uint64_t event,uint64_t *ntp) {
