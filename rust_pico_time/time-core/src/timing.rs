@@ -223,8 +223,24 @@ pub struct Holdover {
     pub initial_error_ns: u64,
     pub frequency_uncertainty_ppm: f64,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct HoldoverPolicy {
+    pub max_seconds: u64,
+    pub max_error_ns: u64,
+    pub margin_ns: u64,
+}
+impl HoldoverPolicy {
+    pub const DEFAULT: Self = Self {
+        max_seconds: HOLDOVER_MAX_SECONDS,
+        max_error_ns: MAX_ERROR_NS,
+        margin_ns: HOLDOVER_MARGIN_NS,
+    };
+}
 impl Holdover {
     pub fn error_ns(&self, now: u64) -> u64 {
+        self.error_with_margin(now, HOLDOVER_MARGIN_NS)
+    }
+    pub fn error_with_margin(&self, now: u64, margin_ns: u64) -> u64 {
         if !self.frequency_uncertainty_ppm.is_finite() || self.frequency_uncertainty_ppm < 0. {
             return u64::MAX;
         }
@@ -234,7 +250,7 @@ impl Holdover {
             0
         };
         let total = self.initial_error_ns as f64
-            + HOLDOVER_MARGIN_NS as f64
+            + margin_ns as f64
             + age as f64 * self.frequency_uncertainty_ppm / 1e6;
         if !total.is_finite() || total < 0. || total >= u64::MAX as f64 {
             u64::MAX
@@ -243,10 +259,13 @@ impl Holdover {
         }
     }
     pub fn within_policy(&self, now: u64) -> bool {
+        self.within_limits(now, HoldoverPolicy::DEFAULT)
+    }
+    fn within_limits(&self, now: u64, policy: HoldoverPolicy) -> bool {
         self.active
             && now >= self.start_ns
-            && (now - self.start_ns) / (NS as u64) < HOLDOVER_MAX_SECONDS
-            && self.error_ns(now) <= MAX_ERROR_NS
+            && (now - self.start_ns) / (NS as u64) < policy.max_seconds
+            && self.error_with_margin(now, policy.margin_ns) <= policy.max_error_ns
     }
 }
 
@@ -368,6 +387,15 @@ pub struct Observation {
 }
 
 pub fn select(o: &Observation, h: &mut Holdover, c: &mut Continuity) -> SelectedTime {
+    select_with_policy(o, h, c, HoldoverPolicy::DEFAULT)
+}
+
+pub fn select_with_policy(
+    o: &Observation,
+    h: &mut Holdover,
+    c: &mut Continuity,
+    policy: HoldoverPolicy,
+) -> SelectedTime {
     let mut out = SelectedTime::default();
     let mut target = 0;
     if edge_fresh(o.now_ns, o.pps_ns, o.pps_timeout_ns) && o.pps_period_ns > 0 {
@@ -391,7 +419,7 @@ pub fn select(o: &Observation, h: &mut Holdover, c: &mut Continuity) -> Selected
         elapsed -= (o.now_ns.saturating_sub(h.start_ns) as f64 * o.rtc_fast_ppm / 1e6) as i64;
         target = o.rtc_epoch_s * NS + elapsed;
         out.valid = true;
-        out.quality = if h.within_policy(o.now_ns) {
+        out.quality = if h.within_limits(o.now_ns, policy) {
             Quality::RtcSqw
         } else {
             Quality::CoarseRtc
@@ -409,12 +437,15 @@ pub fn select(o: &Observation, h: &mut Holdover, c: &mut Continuity) -> Selected
         if c.initialized || matches!(out.quality, Quality::Pps | Quality::RtcSqw) {
             target = c.update(o.now_ns, target);
             let residual = c.residual_ns.unsigned_abs();
-            let reference = if out.quality == Quality::RtcSqw {
-                h.error_ns(o.now_ns)
+            let (reference, limit) = if out.quality == Quality::RtcSqw {
+                (
+                    h.error_with_margin(o.now_ns, policy.margin_ns),
+                    policy.max_error_ns,
+                )
             } else {
-                0
+                (0, MAX_ERROR_NS)
             };
-            if residual > MAX_ERROR_NS || reference > MAX_ERROR_NS.saturating_sub(residual) {
+            if residual > limit || reference > limit.saturating_sub(residual) {
                 out.quality = if matches!(out.quality, Quality::Pps | Quality::CoarseGps) {
                     Quality::CoarseGps
                 } else {

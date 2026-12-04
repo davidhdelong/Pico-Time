@@ -40,11 +40,36 @@ fn main() {
         "PICO_RTC_AGING_MAX_STEP",
         "PICO_RTC_AGING_PPM_PER_LSB",
         "PICO_RTC_AGING_MAX_UNCERTAINTY_PPM",
+        "PICO_GPS_UART_ID",
+        "PICO_GPS_UART_TX_PIN",
+        "PICO_GPS_UART_RX_PIN",
+        "PICO_GPS_CONFIGURE_MODULE",
+        "PICO_GPS_UART_BOOT_BAUD",
+        "PICO_GPS_UART_BAUD",
+        "PICO_RTC_I2C_ID",
+        "PICO_RTC_SDA_PIN",
+        "PICO_RTC_SCL_PIN",
+        "PICO_RTC_I2C_BAUD",
+        "PICO_PPS_AB_ALPHA_SHIFT",
+        "PICO_PPS_AB_BETA_SHIFT",
+        "PICO_RTC_HOLDOVER_MAX_DURATION_S",
+        "PICO_RTC_HOLDOVER_MAX_ERROR_NS",
+        "PICO_RTC_HOLDOVER_MARGIN_NS",
+        "PICO_RTC_SYNC_INTERVAL_MS",
+        "PICO_RTC_SYNC_EXTENDED_MS",
+        "PICO_RTC_SYNC_FORCE_SET_SEC",
+        "PICO_WIFI_CONNECT_TIMEOUT_MS",
+        "PICO_WIFI_RETRY_MIN_MS",
+        "PICO_WIFI_RETRY_MAX_MS",
+        "PICO_WATCHDOG_TIMEOUT_MS",
+        "PICO_WIFI_AUTH",
+        "PICO_WIFI_NO_POWERSAVE",
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
     println!("cargo:rerun-if-changed=../tools/presentation_config.py");
     println!("cargo:rerun-if-changed=../tools/runtime_config.py");
+    println!("cargo:rerun-if-changed=../tools/hardware_config.py");
     println!("cargo:rerun-if-changed=../../generated/timezone_data.c");
     let settings = std::process::Command::new("python3")
         .args([
@@ -83,7 +108,11 @@ fn main() {
         println!("cargo:rerun-if-env-changed={key}");
     }
     let ssid = env::var("PICO_WIFI_SSID").expect("Set PICO_WIFI_SSID (see README)");
-    let pass = env::var("PICO_WIFI_PASSWORD").expect("Set PICO_WIFI_PASSWORD (see README)");
+    let pass = if env::var("PICO_WIFI_AUTH").as_deref() == Ok("OPEN") {
+        String::new()
+    } else {
+        env::var("PICO_WIFI_PASSWORD").expect("Set PICO_WIFI_PASSWORD (see README)")
+    };
     println!("cargo:rerun-if-env-changed=PICO_WIFI_HOSTNAME");
     let hostname = env::var("PICO_WIFI_HOSTNAME").unwrap_or_else(|_| "ntp1".into());
     assert!(

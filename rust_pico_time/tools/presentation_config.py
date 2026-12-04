@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 import re
 import sys
+import hardware_config
 import runtime_config
 
 KEYS = (
@@ -15,8 +16,9 @@ KEYS = (
     'PICO_DEBUG_LOG', 'PICO_WWVB_GPIO', 'PICO_WWVB_EEPROM_ADDR',
 )
 DEFAULTS = dict(zip(KEYS, ('AUTO', 'UTC', 'LOCAL', '15', '3', '7', '0', '4040', '0', '1', '0', '20', '0x57')))
-KEYS += tuple(runtime_config.DEFAULTS)
+KEYS += tuple(runtime_config.DEFAULTS) + tuple(runtime_config.CONTROL_DEFAULTS)
 DEFAULTS.update(runtime_config.DEFAULTS)
+DEFAULTS.update(runtime_config.CONTROL_DEFAULTS)
 SIGNAL_PINS = {
     'PICO_GPS_PPS_PIN': '16',
     'PICO_RTC_SQW_PIN': '17',
@@ -24,8 +26,9 @@ SIGNAL_PINS = {
     'PICO_TM1637_CLK_PIN': '14',
     'PICO_TM1637_DIO_PIN': '15',
 }
-KEYS += tuple(SIGNAL_PINS)
+KEYS += tuple(SIGNAL_PINS) + tuple(hardware_config.DEFAULTS)
 DEFAULTS.update(SIGNAL_PINS)
+DEFAULTS.update(hardware_config.DEFAULTS)
 
 
 def configuration(env):
@@ -35,6 +38,7 @@ def configuration(env):
 
 def settings(env, source):
     wwvb_enabled = 'CARGO_FEATURE_WWVB' in env
+    ubx = 'CARGO_FEATURE_UBX' in env
     env = configuration(env)
     mode = env.get('PICO_TIMEZONE_MODE', 'AUTO')
     display = env.get('PICO_DISPLAY_TIME_MODE', 'LOCAL')
@@ -80,8 +84,10 @@ def settings(env, source):
     if not display_enabled:
         del active_pins['PICO_TM1637_CLK_PIN']
         del active_pins['PICO_TM1637_DIO_PIN']
-    used = {0: 'GPS UART TX', 1: 'GPS UART RX', 4: 'RTC I2C SDA', 5: 'RTC I2C SCL'}
-    for name, pin in active_pins.items():
+    bus_pins, bus_settings = hardware_config.settings(
+        env, lambda key, maximum, minimum=0: number(key, DEFAULTS[key], maximum, minimum), ubx)
+    used = {}
+    for name, pin in [*bus_pins, *active_pins.items()]:
         if pin in (23, 24, 25):
             raise ValueError(f'{name} selects unexposed GPIO{pin}')
         if pin in used:
@@ -130,7 +136,7 @@ def settings(env, source):
         'macro_rules! wwvb_pins { ($p:ident) => { '
         f'($p.PWM_SLICE{wwvb_gpio // 2 % 8}, $p.PIN_{wwvb_gpio}, $p.PIN_{wwvb_gpio + 1})'
         ' }; }\n'
-    ) + runtime_config.settings(env)
+    ) + bus_settings + runtime_config.settings(env) + runtime_config.deployment_settings(env, number)
 
 
 if __name__ == '__main__':

@@ -1,14 +1,9 @@
-//! Dedicated UART0 ingress. Embassy configures and owns UART/pins; only this
+//! Dedicated GPS UART ingress. Embassy configures and owns UART/pins; only this
 //! handler reads RXDR. The task uses TXDR/baud control and never HAL RX reads.
 use core::cell::RefCell;
 use embassy_rp::{
-    interrupt::{
-        self,
-        typelevel::{Binding, Handler},
-        InterruptExt,
-    },
+    interrupt::typelevel::{Binding, Handler, Interrupt},
     pac,
-    peripherals::{PIN_0, PIN_1, UART0},
     uart::{self, Config},
     Peri,
 };
@@ -24,10 +19,20 @@ static INPUT: Mutex<CriticalSectionRawMutex, RefCell<Ingress>> =
     Mutex::new(RefCell::new(Ingress::configuring()));
 static QUEUE: Channel<CriticalSectionRawMutex, StampedByte, 4096> = Channel::new();
 static READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+type GpsIrq = <crate::GpsUart as uart::Instance>::Interrupt;
+
+fn registers() -> pac::uart::Uart {
+    if crate::GPS_UART_INDEX == 0 {
+        pac::UART0
+    } else {
+        pac::UART1
+    }
+}
+
 pub struct RxInterrupt;
-impl Handler<interrupt::typelevel::UART0_IRQ> for RxInterrupt {
+impl Handler<GpsIrq> for RxInterrupt {
     unsafe fn on_interrupt() {
-        let r = pac::UART0;
+        let r = registers();
         let status = r.uartris().read();
         let mut word_error = false;
         while !r.uartfr().read().rxfe() {
@@ -70,7 +75,7 @@ pub struct TimestampedUart {
 }
 impl TimestampedUart {
     fn discard_startup(&mut self) {
-        let r = pac::UART0;
+        let r = registers();
         INPUT.lock(|input| {
             let mut input = input.borrow_mut();
             while !r.uartfr().read().rxfe() {
@@ -82,16 +87,16 @@ impl TimestampedUart {
         r.uarticr().write_value(pac::uart::regs::Uarticr(0x7ff));
     }
     pub async fn new(
-        uart: Peri<'static, UART0>,
-        tx: Peri<'static, PIN_0>,
-        rx: Peri<'static, PIN_1>,
-        _binding: impl Binding<interrupt::typelevel::UART0_IRQ, RxInterrupt>,
+        uart: Peri<'static, crate::GpsUart>,
+        tx: Peri<'static, impl uart::TxPin<crate::GpsUart>>,
+        rx: Peri<'static, impl uart::RxPin<crate::GpsUart>>,
+        _binding: impl Binding<GpsIrq, RxInterrupt>,
         config: Config,
     ) -> Self {
-        interrupt::UART0_IRQ.disable();
+        GpsIrq::disable();
         let hardware = uart::Uart::new_blocking(uart, tx, rx, config);
         let mut driver = Self { hardware };
-        let r = pac::UART0;
+        let r = registers();
         let control = r.uartcr().read();
         r.uartcr().modify(|w| {
             w.set_uarten(false);
@@ -105,7 +110,7 @@ impl TimestampedUart {
         driver.discard_startup();
         r.uartcr().write_value(control);
         r.uartimsc().write_value(pac::uart::regs::Uartimsc(0));
-        interrupt::UART0_IRQ.unpend();
+        GpsIrq::unpend();
         driver
     }
     pub fn start_receive(&mut self) {
@@ -115,7 +120,7 @@ impl TimestampedUart {
             QUEUE.clear();
             assert!(s.borrow_mut().start_receive(super::now_ns()));
         });
-        let r = pac::UART0;
+        let r = registers();
         r.uartimsc().write(|w| {
             w.set_rxim(true);
             w.set_rtim(true);
@@ -124,14 +129,14 @@ impl TimestampedUart {
             w.set_beim(true);
             w.set_oeim(true);
         });
-        interrupt::UART0_IRQ.unpend();
+        GpsIrq::unpend();
         // The typed binding above proves the vector runs our sole RX owner.
         unsafe {
-            interrupt::UART0_IRQ.enable();
+            GpsIrq::enable();
         }
     }
     pub fn set_baudrate(&mut self, baudrate: u32) {
-        interrupt::UART0_IRQ.disable();
+        GpsIrq::disable();
         assert!(!statistics().receiving, "baud changes are startup-only");
         self.discard_startup();
         // Startup-only HAL change retains FEN=false. Its short baud settle
@@ -142,7 +147,7 @@ impl TimestampedUart {
             QUEUE.clear();
             s.borrow_mut().recovered();
         });
-        interrupt::UART0_IRQ.unpend();
+        GpsIrq::unpend();
     }
     pub async fn receive(&mut self) -> Result<StampedByte, ()> {
         loop {
@@ -170,10 +175,10 @@ impl TimestampedUart {
     pub async fn write_all(&mut self, data: &[u8]) -> Result<(), ()> {
         with_timeout(Duration::from_secs(2), async {
             for &byte in data {
-                while pac::UART0.uartfr().read().txff() {
+                while registers().uartfr().read().txff() {
                     Timer::after_micros(20).await;
                 }
-                pac::UART0.uartdr().write(|w| w.set_data(byte));
+                registers().uartdr().write(|w| w.set_data(byte));
             }
         })
         .await
@@ -181,7 +186,7 @@ impl TimestampedUart {
     }
     pub async fn flush(&mut self) -> Result<(), ()> {
         with_timeout(Duration::from_secs(2), async {
-            while !pac::UART0.uartfr().read().txfe() || pac::UART0.uartfr().read().busy() {
+            while !registers().uartfr().read().txfe() || registers().uartfr().read().busy() {
                 Timer::after_micros(20).await;
             }
         })

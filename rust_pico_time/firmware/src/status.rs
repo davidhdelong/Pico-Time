@@ -8,6 +8,8 @@ pub(crate) struct State {
     pub(crate) clock: Clock,
     pub(crate) snapshot_published_ns: u64,
     pub(crate) signal: rtc::Signal32k,
+    pub(crate) trim32k: pico_time_core::trim32k::TrimStatus,
+    pub(crate) learning: pico_time_core::frequency_learning::Status,
     pub(crate) position: Option<timezone_policy::Position>,
     pub(crate) timezone: timezone_policy::View,
     pub(crate) display_local: bool,
@@ -42,6 +44,7 @@ pub(crate) struct State {
     pub(crate) gps_checksum_errors: u64,
     pub(crate) ip_address: [u8; 4],
     pub(crate) wifi_link: bool,
+    pub(crate) wifi_auth: &'static str,
     pub(crate) last_network_poll: u64,
     pub(crate) network_ready: bool,
     pub(crate) wifi_joins: u64,
@@ -105,6 +108,8 @@ impl State {
             clock: Clock::new(),
             snapshot_published_ns: 0,
             signal: rtc::Signal32k::new(),
+            trim32k: pico_time_core::trim32k::TrimStatus::EMPTY,
+            learning: pico_time_core::frequency_learning::Status::EMPTY,
             position: None,
             timezone: timezone_policy::Policy::new(timezone_policy::Config::DEFAULT).view(),
             display_local: true,
@@ -139,6 +144,7 @@ impl State {
             gps_checksum_errors: 0,
             ip_address: [0; 4],
             wifi_link: false,
+            wifi_auth: "WPA2_AES",
             last_network_poll: 0,
             network_ready: false,
             wifi_joins: 0,
@@ -239,35 +245,71 @@ pub(crate) fn health(
     // the full C health schema is ported. No timekeeping calls into timezone code.
     let indicator = Indicators::snapshot(&s.clock, t);
     out.pop();
-    write!(out,",\"wifi_auth\":\"WPA2_AES\",\"wifi_hostname\":\"{}\",\"wifi_join_attempts\":{},\"wifi_join_failures\":{},\"wifi_join_timeouts\":{}",hostname,s.wifi_join_attempts,s.wifi_join_failures,s.wifi_join_timeouts)?;
+    write!(out,",\"wifi_auth\":\"{}\",\"wifi_hostname\":\"{}\",\"wifi_join_attempts\":{},\"wifi_join_failures\":{},\"wifi_join_timeouts\":{}",s.wifi_auth,hostname,s.wifi_join_attempts,s.wifi_join_failures,s.wifi_join_timeouts)?;
     write!(out,",\"led_mode\":\"{}\",\"indicator_phase\":{},\"indicator_pps_epoch\":{},\"led_command_on\":{},\"led_updates\":{},\"led_pps_latency_us\":{},\"tm1637_errors\":{},\"display_updates\":{},\"display_pps_latency_us\":{},\"rust_version\":\"{}\"}}",indicator.mode.name(),indicator.on,s.clock.pps_epoch().unwrap_or(0),s.led_on,s.led_updates,s.led_pps_latency_us,s.display_errors,s.display_updates,s.display_pps_latency_us,rustc)?;
     out.pop();
     let quality = s.clock.source_quality(t);
     let (frequency_valid, fast_ppm, frequency_uncertainty) = s.clock.rtc_frequency_report();
     let error = s.clock.uncertainty_detail(t);
-    let calibration = s.clock.calibration_status(
+    let mut calibration = s.clock.calibration_status(
         t,
         s.aging_config,
         s.rtc_conversion_pending,
         s.rtc_conversion_failed,
     );
+    let mut calibration_observed = s.clock.rtc_frequency.duration_ns / 1_000_000_000;
     let aging_enabled = s.aging_config.enabled;
-    let calibration_required = s.aging_config.window_seconds;
+    let max_aging_step = if s.signal.enabled {
+        s.aging_config.max_step.min(1)
+    } else {
+        s.aging_config.max_step
+    };
+    let mut calibration_required = s.aging_config.window_seconds;
     let aging_per_lsb = s.aging_config.ppm_per_lsb;
+    let trim = s.trim32k;
+    let trim_ready = s.signal.qualified(t) && s.clock.rtc_qualified(t) && trim.ready;
+    if s.signal.enabled {
+        calibration_observed = trim.seconds;
+        if aging_enabled {
+            calibration_required = calibration_required.max(21_600);
+        }
+        if aging_enabled && s.aging_config.valid() && !s.rtc_conversion_pending
+            && !s.rtc_conversion_failed && s.clock.gps_locked(t)
+        {
+            calibration = if trim_ready {
+                if trim.candidate.is_some() { "Qualified" } else { "Holding trim" }
+            } else if trim.seconds >= u64::from(calibration_required) {
+                "Learning / uncertainty"
+            } else {
+                "Learning / 32 kHz"
+            };
+        }
+    }
 
     write!(out,",\"clock_quality\":\"{}\",\"time_valid\":{},\"unix\":{utc},\"version\":\"{version}-rust-test\",\"synced\":{},\"src\":\"{}\",\"sntp_quality\":\"{}\",\"sntp_stratum\":{},\"pps\":{pps},\"pps_age_ms\":{},\"rmc_age_ms\":{},\"rtc_conversion_pending\":{},\"rtc_conversion_failed\":{},\"rtc_calendar_writes\":{},\"rtc_aging_adjustments\":{},\"rtc_phase_ns\":{},\"rtc_phase_rejects\":{},\"rtc_frequency_valid\":{},\"rtc_frequency_error_ppm\":{:.9},\"rtc_frequency_uncertainty_ppm\":{:.9},\"rtc_calibration_status\":\"{calibration}\",\"rtc_calibration_observed_s\":{},\"rtc_32k_samples\":{},\"rtc_32k_rejects\":{},\"rtc_32k_uncertainty_ppm\":{:.6},\"gnss_recovery_good_pulses\":{},\"slew_residual_ns\":{},\"time_source_changes\":{},\"pps_capture_bound_ns\":{},\"pps_placement_window_ns\":{},\"pps_placement_offset_ns\":{},\"pps_placement_valid\":{},\"uncertainty_valid\":{}}}",
         quality.name(),s.clock.utc_ns(t).is_some(),s.clock.stratum(t)<16,if quality.is_rtc(){"RTC"}else if quality!=timing::Quality::None{"GPS"}else{"NONE"},quality.name(),s.clock.stratum(t),
         if s.clock.last_pps>0{(t.saturating_sub(s.clock.last_pps)/1_000_000) as i64}else{-1},if s.clock.last_utc_message_ns>0{(t.saturating_sub(s.clock.last_utc_message_ns)/1_000_000) as i64}else{-1},
         s.rtc_conversion_pending,s.rtc_conversion_failed,s.rtc_calendar_writes,s.rtc_aging_adjustments,s.clock.rtc_phase.offset_ns,s.clock.rtc_phase.reject_count,frequency_valid,
-        fast_ppm,frequency_uncertainty,s.clock.rtc_frequency.duration_ns/1_000_000_000,s.signal.samples,s.signal.rejects,s.signal.uncertainty_ppm,
+        fast_ppm,frequency_uncertainty,calibration_observed,s.signal.samples,s.signal.rejects,s.signal.uncertainty_ppm,
         s.clock.recovery.good_pulses,s.clock.continuity.residual_ns,s.clock.source_changes,error.capture_ns,error.placement_window_ns,error.placement_offset_ns,error.placement_valid,error.total_ns!=u64::MAX)?;
     out.pop();
+    let learning = s.learning;
+    write!(out,",\"frequency_learning_active\":{},\"frequency_learning_samples\":{},\"frequency_learning_switches\":{},\"frequency_learning_guard_rejections\":{},\"frequency_learning_correction_ns\":{:.3},\"frequency_learning_rmse_ns\":{:.3},\"frequency_baseline_rmse_ns\":{:.3},\"rtc_trim_32k_samples\":{},\"rtc_trim_32k_ready\":{},\"rtc_trim_32k_ppm\":",
+        learning.active && quality == timing::Quality::Pps,learning.validation_samples,learning.switches,
+        learning.guard_rejections,learning.correction_ns,learning.learned_rmse_ns,learning.baseline_rmse_ns,
+        trim.samples,trim_ready)?;
+    if let Some(ppm) = trim.ppm {
+        write!(out, "{ppm:.6},\"rtc_trim_32k_uncertainty_ppm\":{:.6}", trim.uncertainty_ppm)?;
+    } else {
+        out.write_str("null,\"rtc_trim_32k_uncertainty_ppm\":null")?;
+    }
     let servo = &s.clock.servo;
+    let (alpha_shift, beta_shift) = servo.gains();
     let (minimum, maximum) = servo.jitter_range_ns();
     write!(out,",\"discipline_mode\":\"{}\",\"ab_servo_valid\":{},\"ab_period_ns\":{},\"ab_rate_ns_per_sec\":{},\"ab_innovation_ns\":{},\"ab_median_ns\":{},\"ab_mad_ns\":{},\"ab_outlier_threshold_ns\":{},\"ab_rejected\":{},\"ab_alpha_shift\":{},\"ab_beta_shift\":{},\"pps_jitter_ns\":{},\"pps_jitter_min_ns\":{minimum},\"pps_jitter_max_ns\":{maximum},\"pps_jitter_rms_ns\":{},\"pps_jitter_samples\":{},\"pps_period_error_ns\":{}}}",
         if !pps { "NO_PPS" } else if servo.valid { "TRACKING" } else { "ACQUIRE" },
         servo.valid,servo.period_ns,servo.rate_ns_per_sec,servo.innovation_ns,servo.median_ns(),servo.mad_ns(),servo.threshold_ns(),servo.rejected,
-        pico_time_core::servo::ALPHA_SHIFT,pico_time_core::servo::BETA_SHIFT,servo.jitter_last_ns,servo.jitter_rms_ns(),servo.jitter_count,servo.period_error_ns)?;
+        alpha_shift,beta_shift,servo.jitter_last_ns,servo.jitter_rms_ns(),servo.jitter_count,servo.period_error_ns)?;
     out.pop();
     write!(out,",\"sntp_requests\":{},\"sntp_responses\":{},\"sntp_errors\":{},\"sntp_malformed\":{},\"sntp_rate_limited\":{},\"ntp_malformed\":{}}}",
         s.ntp_requests,s.ntp_responses,s.ntp_errors,s.ntp_malformed,s.ntp_limited,s.ntp_malformed)?;
@@ -464,7 +506,7 @@ pub(crate) fn health(
         s.usb_configured,s.usb_serial_valid,s.usb_debug_log,s.usb_rx_bytes,s.usb_reset_requests,s.usb_reset_failures)?;
     out.pop();
     write!(out,",\"tm1637_enabled\":{},\"http_server_enabled\":{},\"http_server_port\":{},\"ntp_requests_per_second\":{},\"rtc_aging_invert\":{},\"rtc_aging_max_step\":{},\"rtc_aging_min_samples\":{},\"rtc_aging_max_uncertainty_ppm\":{:.6}}}",
-        s.display_enabled,s.http_enabled,s.http_port,s.ntp_request_limit,s.aging_config.invert,s.aging_config.max_step,s.aging_config.min_samples,s.aging_config.max_uncertainty_ppm)?;
+        s.display_enabled,s.http_enabled,s.http_port,s.ntp_request_limit,s.aging_config.invert,max_aging_step,s.aging_config.min_samples,s.aging_config.max_uncertainty_ppm)?;
     out.pop();
     write!(
         out,
@@ -478,4 +520,4 @@ pub(crate) fn health(
     Ok(())
 }
 
-pub(crate) const HEALTH_CAPACITY: usize = 8192;
+pub(crate) const HEALTH_CAPACITY: usize = 8704;

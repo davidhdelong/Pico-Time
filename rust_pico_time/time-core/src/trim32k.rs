@@ -1,0 +1,155 @@
+//! Long-window, capture-bounded RTC calibration against GPS PPS.
+use crate::aging::Config;
+use crate::{
+    timing::{self, FrequencyFilter, SLOPE_WINDOW},
+    NS,
+};
+
+/// Public fit summary. The sample ring stays on the timing core.
+#[derive(Clone, Copy)]
+pub struct TrimStatus {
+    pub seconds: u64,
+    pub samples: u32,
+    pub ppm: Option<f64>,
+    pub uncertainty_ppm: f64,
+    pub ready: bool,
+    pub candidate: Option<i8>,
+}
+impl TrimStatus {
+    pub const EMPTY: Self = Self {
+        seconds: 0,
+        samples: 0,
+        ppm: None,
+        uncertainty_ppm: 0.,
+        ready: false,
+        candidate: None,
+    };
+}
+
+pub struct Trim32k {
+    fit: FrequencyFilter,
+    bounds_ns: [u32; SLOPE_WINDOW],
+    origin_utc: i64,
+    origin_sequence: u32,
+    last_utc: i64,
+    last_capture: u64,
+    last_sequence: u32,
+    capture_uncertainty: f64,
+}
+impl Trim32k {
+    pub const fn new() -> Self {
+        Self {
+            fit: FrequencyFilter::new(),
+            bounds_ns: [0; SLOPE_WINDOW],
+            origin_utc: 0,
+            origin_sequence: 0,
+            last_utc: 0,
+            last_capture: 0,
+            last_sequence: 0,
+            capture_uncertainty: 0.,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_capture = 0;
+        self.fit.count = 0;
+        self.fit.index = 0;
+        self.fit.valid = false;
+        self.fit.duration_ns = 0;
+    }
+
+    pub fn observe(&mut self, sequence: u32, capture: u64, utc: i64, bound: u64) {
+        if capture == 0 || utc <= 0 || bound == 0 || bound > 2_000_000 {
+            return;
+        }
+        let reports = sequence.wrapping_sub(self.last_sequence);
+        if self.last_capture != 0
+            && (capture <= self.last_capture
+                || !timing::edge_fresh(capture, self.last_capture, 2_500_000_000)
+                || !(1..=2).contains(&reports)
+                || (utc - self.last_utc - i64::from(reports) * NS).abs() > 2_000_000)
+        {
+            self.reset();
+        }
+        if self.last_capture == 0 {
+            self.origin_utc = utc;
+            self.origin_sequence = sequence;
+        }
+        self.last_utc = utc;
+        self.last_capture = capture;
+        self.last_sequence = sequence;
+
+        // Each report represents 32768 physical cycles. Late reports indicate
+        // a slow oscillator. UTC, derived from baseline PPS, is the fit axis.
+        let phase =
+            utc - self.origin_utc - i64::from(sequence.wrapping_sub(self.origin_sequence)) * NS;
+        let index = self.fit.index as usize;
+        if self.fit.observe(utc as u64, phase) {
+            self.bounds_ns[index] = bound as u32;
+            if self.fit.valid {
+                let count = self.fit.count as usize;
+                let start = if count == SLOPE_WINDOW {
+                    self.fit.index as usize
+                } else {
+                    0
+                };
+                let base = self.fit.time_ns[start];
+                let relative = |t: u64| (t - base) as f64 / 1e9;
+                let times = &self.fit.time_ns[..count];
+                let mean = times.iter().map(|&t| relative(t)).sum::<f64>() / count as f64;
+                let (mut sum_sq, mut error) = (0., 0.);
+                for (&t, &bound) in times.iter().zip(&self.bounds_ns) {
+                    let x = relative(t) - mean;
+                    sum_sq += x * x;
+                    error += x.abs() * (f64::from(bound) / 1000.);
+                }
+                // An endpoint bias can change the slope without increasing
+                // regression residuals, so add a separate capture bound.
+                self.capture_uncertainty = error / sum_sq;
+            }
+        }
+    }
+
+    pub fn status(&self, now: u64, current: i8, config: Config) -> TrimStatus {
+        if !timing::edge_fresh(now, self.last_capture, 2_500_000_000) {
+            return TrimStatus::EMPTY;
+        }
+        let mut status = TrimStatus {
+            seconds: self.fit.duration_ns / NS as u64,
+            samples: self.fit.count,
+            ..TrimStatus::EMPTY
+        };
+        if !self.fit.valid || !self.capture_uncertainty.is_finite() {
+            return status;
+        }
+        let ppm = self.fit.frequency_error_ppm;
+        let uncertainty = self.fit.uncertainty_ppm + self.capture_uncertainty;
+        status.ppm = Some(ppm);
+        status.uncertainty_ppm = uncertainty;
+        status.ready = config.enabled
+            && config.valid()
+            && self.fit.duration_ns >= config.window_ns().max(21_600 * NS as u64)
+            && self.fit.count >= config.min_samples
+            && uncertainty <= config.max_uncertainty_ppm.min(0.05);
+        if status.ready
+            && ppm.abs() >= 3. * uncertainty
+            && ppm.abs() - uncertainty > config.ppm_per_lsb / 2.
+        {
+            let corrected = if config.invert { -ppm } else { ppm };
+            let delta = timing::aging_delta(
+                corrected,
+                config.ppm_per_lsb,
+                config.max_step.min(1),
+                current,
+            );
+            status.candidate = (delta != 0).then_some((i32::from(current) + delta) as i8);
+        }
+        status
+    }
+}
+
+impl Default for Trim32k {
+    fn default() -> Self {
+        Self::new()
+    }
+}

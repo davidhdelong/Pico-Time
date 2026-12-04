@@ -6,7 +6,8 @@ use crate::{
     status::{health, BuildInfo, State, HEALTH_CAPACITY},
     Irqs, HEALTH_BROADCAST_CRC, HEALTH_BROADCAST_ENABLE, HEALTH_BROADCAST_PORT, HTTP_SERVER_ENABLE,
     HTTP_SERVER_PORT, LED_WAKE, SNTP_MAX_REQUESTS_PER_SECOND, VARIANT, WIFI_HOSTNAME,
-    WIFI_PASSWORD, WIFI_RSSI_ENABLE, WIFI_SSID,
+    WIFI_AUTH_NAME, WIFI_CONNECT_TIMEOUT_MS, WIFI_NO_POWERSAVE, WIFI_PASSWORD, WIFI_RETRY_MAX_MS,
+    WIFI_RETRY_MIN_MS, WIFI_RSSI_ENABLE, WIFI_SSID,
 };
 use core::cell::RefCell;
 use core::fmt::Write as _;
@@ -94,9 +95,9 @@ async fn drive_led(control: &mut cyw43::Control<'static>, last: &mut Option<bool
 async fn wait_wifi_retry(
     control: &mut cyw43::Control<'static>,
     last: &mut Option<bool>,
-    seconds: u64,
+    delay_ms: u64,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let deadline = Instant::now() + Duration::from_millis(delay_ms);
     while Instant::now() < deadline {
         drive_led(control, last).await;
         let _ = with_timeout(Duration::from_millis(100), LED_WAKE.wait()).await;
@@ -444,7 +445,11 @@ async fn boot(hw: Hardware, spawner: Spawner) {
         )))
         .await;
     control
-        .set_power_management(cyw43::PowerManagementMode::None)
+        .set_power_management(if WIFI_NO_POWERSAVE {
+            cyw43::PowerManagementMode::None
+        } else {
+            cyw43::PowerManagementMode::PowerSave
+        })
         .await;
     // Keep listeners available while earlier responses await ACK/FIN. DHCP,
     // NTP and eight HTTP workers leave two spare socket resource slots.
@@ -471,12 +476,22 @@ async fn boot(hw: Hardware, spawner: Spawner) {
     }
     let mut last_led = None;
     let mut last_rssi = 0;
-    let mut retry_seconds = 30;
+    let auth = match WIFI_AUTH_NAME {
+        "OPEN" => cyw43::JoinAuth::Open,
+        "WPA3" => cyw43::JoinAuth::Wpa3,
+        "WPA2_WPA3" => cyw43::JoinAuth::Wpa2Wpa3,
+        _ => cyw43::JoinAuth::Wpa2,
+    };
+    let mut retry_ms = WIFI_RETRY_MIN_MS;
     loop {
-        let mut options = cyw43::JoinOptions::new(WIFI_PASSWORD.as_bytes());
-        options.auth = cyw43::JoinAuth::Wpa2; // C's CYW43_AUTH_WPA2_AES_PSK
+        let mut options = if auth == cyw43::JoinAuth::Open {
+            cyw43::JoinOptions::new_open()
+        } else {
+            cyw43::JoinOptions::new(WIFI_PASSWORD.as_bytes())
+        };
+        options.auth = auth;
         update(|s| s.wifi_join_attempts += 1);
-        let joined = with_timeout(Duration::from_secs(30), control.join(WIFI_SSID, options)).await;
+        let joined = with_timeout(Duration::from_millis(WIFI_CONNECT_TIMEOUT_MS), control.join(WIFI_SSID, options)).await;
         if !matches!(joined, Ok(Ok(()))) {
             update(|s| {
                 s.wifi_join_failures += 1;
@@ -487,11 +502,11 @@ async fn boot(hw: Hardware, spawner: Spawner) {
             // The driver explicitly cancels outstanding IOCTLs/subscriptions
             // on drop. Disassociate before retrying an incomplete join.
             let _ = with_timeout(Duration::from_secs(2), control.leave()).await;
-            wait_wifi_retry(&mut control, &mut last_led, retry_seconds).await;
-            retry_seconds = (retry_seconds * 2).min(600);
+            wait_wifi_retry(&mut control, &mut last_led, retry_ms).await;
+            retry_ms = retry_ms.saturating_mul(2).min(WIFI_RETRY_MAX_MS);
             continue;
         }
-        retry_seconds = 30;
+        retry_ms = WIFI_RETRY_MIN_MS;
         update(|s| {
             s.wifi_joins += 1;
             s.network_ready = true;
@@ -529,6 +544,6 @@ async fn boot(hw: Hardware, spawner: Spawner) {
             }
         }
         update(|s| s.network_ready = false);
-        wait_wifi_retry(&mut control, &mut last_led, 30).await;
+        wait_wifi_retry(&mut control, &mut last_led, WIFI_RETRY_MIN_MS).await;
     }
 }

@@ -1,9 +1,10 @@
 use crate::{
+    frequency_learning::Learner,
     message_phase::MessagePhase,
     servo::{Accuracy, Servo},
     timing::{
-        self, Continuity, FrequencyFilter, Holdover, Observation, PhaseFilter, Quality, Recovery,
-        SelectedTime,
+        self, Continuity, FrequencyFilter, Holdover, HoldoverPolicy, Observation, PhaseFilter,
+        Quality, Recovery, SelectedTime,
     },
     uncertainty::{self, EdgeBracket, Uncertainty},
     NS,
@@ -30,6 +31,7 @@ struct PendingPps {
     edge_ns: u64,
     epoch_s: i64,
     period_ns: u32,
+    baseline_period_ns: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +83,7 @@ pub struct Clock {
     pub trusted_pps: u64,
     trusted_epoch: i64,
     trusted_period: u32,
+    trusted_baseline_period: u32,
     pending_pps: Option<PendingPps>,
     pub pps_bound_deferrals: u64,
     utc_anchor_valid: bool,
@@ -97,6 +100,7 @@ pub struct Clock {
     pub rtc_phase: PhaseFilter,
     pub rtc_frequency: FrequencyFilter,
     pub holdover: Holdover,
+    pub holdover_policy: HoldoverPolicy,
     pub continuity: Continuity,
     pub recovery: Recovery,
     rtc_epoch: i64,
@@ -152,6 +156,7 @@ impl Clock {
             trusted_pps: 0,
             trusted_epoch: 0,
             trusted_period: 1_000_000_000,
+            trusted_baseline_period: 1_000_000_000,
             pending_pps: None,
             pps_bound_deferrals: 0,
             utc_anchor_valid: false,
@@ -173,6 +178,7 @@ impl Clock {
                 initial_error_ns: 0,
                 frequency_uncertainty_ppm: 0.,
             },
+            holdover_policy: HoldoverPolicy::DEFAULT,
             continuity: Continuity {
                 initialized: false,
                 counter_ns: 0,
@@ -299,6 +305,12 @@ impl Clock {
         self.pulse_at(mono, mono);
     }
     pub fn pulse_at(&mut self, mono: u64, observed: u64) {
+        self.pulse_at_inner(mono, observed, None);
+    }
+    pub fn pulse_with_learning(&mut self, mono: u64, observed: u64, learning: &mut Learner) {
+        self.pulse_at_inner(mono, observed, Some(learning));
+    }
+    fn pulse_at_inner(&mut self, mono: u64, observed: u64, learning: Option<&mut Learner>) {
         // Finish the previous source/rate segment before changing its period.
         self.tick(observed);
         self.pending_pps = None;
@@ -329,14 +341,30 @@ impl Clock {
         if self.samples > 0 && self.message_phase.consecutive >= 2 {
             self.utc_anchor_valid = true;
         }
+        let prediction = self.servo.period_ns as i64 + self.servo.rate_ns_per_sec;
         let servo_accepted = valid_interval
             && previous != 0
             && self.last_fix_pps != 0
-            && self.servo.update(mono.saturating_sub(previous));
+            && if learning.is_some() {
+                self.servo.update_fractional(mono - previous)
+            } else {
+                self.servo.update(mono - previous)
+            };
         if servo_accepted {
             self.frequency_ppb = self.servo.frequency_ppb();
         }
         let accepted = servo_accepted && self.raw_pps_locked(mono);
+        let baseline = self.pps_period_ns();
+        let mut served = baseline;
+        if let Some(learner) = learning {
+            // Training requires a consecutive interval from a previously
+            // published PPS. The new estimate goes through normal edge proof.
+            if accepted && previous == self.trusted_pps && self.recovery.locked {
+                served = learner.observe(mono - previous, prediction, u64::from(baseline));
+            } else {
+                learner.reset();
+            }
+        }
         if self.recovery.observe(mono, accepted) {
             if self.physical_bounds_required
                 && (mono > observed || !uncertainty::placement(mono, &self.pps_brackets).valid)
@@ -346,7 +374,8 @@ impl Clock {
             self.pending_pps = Some(PendingPps {
                 edge_ns: mono,
                 epoch_s: self.pps_epoch().unwrap_or(0),
-                period_ns: self.pps_period_ns(),
+                period_ns: served,
+                baseline_period_ns: baseline,
             });
         }
         if self.pps_timing_ticks & 3 == 0 {
@@ -455,6 +484,26 @@ impl Clock {
     }
     pub fn pps_period_ns(&self) -> u32 {
         self.servo.period_ns as u32
+    }
+
+    /// Project an RTC capture against the published raw PPS and baseline rate.
+    pub fn rtc_trim_reference(&self, capture_ns: u64, observed_ns: u64) -> Option<(i64, u64)> {
+        if !self.gps_locked(observed_ns)
+            || self.pps_timing_ticks < 60
+            || !timing::edge_fresh(observed_ns, self.trusted_pps, 1_500_000_000)
+            || capture_ns > observed_ns
+        {
+            return None;
+        }
+        let bound =
+            self.gps_uncertainty_ns(observed_ns + self.trusted_pps.saturating_sub(capture_ns));
+        if bound > 1_000_000 {
+            return None;
+        }
+        let elapsed = capture_ns as i64 - self.trusted_pps as i64;
+        let period = i64::from(self.trusted_baseline_period);
+        let fraction = (elapsed * NS + elapsed.signum() * (period / 2)) / period;
+        Some((self.trusted_epoch * NS + fraction, bound))
     }
 
     /// Both polarities are observed, as in C. Discovery selects one consistent
@@ -641,7 +690,12 @@ impl Clock {
             self.invalidate_rtc();
         }
         let observation = self.observation(now);
-        let mut selected = timing::select(&observation, &mut self.holdover, &mut self.continuity);
+        let mut selected = timing::select_with_policy(
+            &observation,
+            &mut self.holdover,
+            &mut self.continuity,
+            self.holdover_policy,
+        );
         // Commit the previous served segment first. Independent GPIO and PIO
         // notifications can arrive in either order: don't replace a bounded
         // reference with an edge whose physical bound has not arrived yet.
@@ -656,11 +710,13 @@ impl Clock {
                 self.trusted_pps = pending.edge_ns;
                 self.trusted_epoch = pending.epoch_s;
                 self.trusted_period = pending.period_ns;
+                self.trusted_baseline_period = pending.baseline_period_ns;
                 self.pending_pps = None;
-                selected = timing::select(
+                selected = timing::select_with_policy(
                     &self.observation(now),
                     &mut self.holdover,
                     &mut self.continuity,
+                    self.holdover_policy,
                 );
             } else if now.saturating_sub(pending.edge_ns) >= 1_500_000_000 {
                 self.pending_pps = None;
@@ -679,7 +735,12 @@ impl Clock {
     fn selection_state(&self, now: u64) -> (SelectedTime, Holdover, Continuity) {
         let mut h = self.holdover;
         let mut c = self.continuity;
-        let selected = timing::select(&self.observation(now), &mut h, &mut c);
+        let selected = timing::select_with_policy(
+            &self.observation(now),
+            &mut h,
+            &mut c,
+            self.holdover_policy,
+        );
         (selected, h, c)
     }
     pub fn stratum(&self, now: u64) -> u8 {
@@ -836,18 +897,32 @@ impl Clock {
                 u.placement_window_ns = p.window_ns;
                 u.placement_offset_ns = p.offset_ns;
                 u.placement_valid = p.valid;
+                let departure = self.trusted_period.abs_diff(self.trusted_baseline_period);
+                if departure != 0 {
+                    let extra_rate = NS as f64 * f64::from(departure)
+                        / (f64::from(self.trusted_period)
+                            * f64::from(self.trusted_baseline_period));
+                    let extra = libm::ceil(u.age_ns as f64 * extra_rate) as u64 + 1;
+                    u.growth_ns = u.growth_ns.saturating_add(extra);
+                    u.total_ns = u.total_ns.saturating_add(extra);
+                    u.frequency_uncertainty_ppm += extra_rate * 1e6;
+                }
                 u
             }
             Quality::RtcSqw => Uncertainty {
                 age_ns: now.saturating_sub(h.start_ns),
                 capture_ns: h.initial_error_ns,
-                margin_ns: timing::HOLDOVER_MARGIN_NS,
-                growth_ns: h.error_ns(now).saturating_sub(
-                    h.initial_error_ns
-                        .saturating_add(timing::HOLDOVER_MARGIN_NS),
-                ),
+                margin_ns: self.holdover_policy.margin_ns,
+                growth_ns: h
+                    .error_with_margin(now, self.holdover_policy.margin_ns)
+                    .saturating_sub(
+                        h.initial_error_ns
+                            .saturating_add(self.holdover_policy.margin_ns),
+                    ),
                 slew_ns: c.residual_ns.unsigned_abs(),
-                total_ns: h.error_ns(now).saturating_add(c.residual_ns.unsigned_abs()),
+                total_ns: h
+                    .error_with_margin(now, self.holdover_policy.margin_ns)
+                    .saturating_add(c.residual_ns.unsigned_abs()),
                 frequency_uncertainty_ppm: h.frequency_uncertainty_ppm,
                 ..Default::default()
             },
@@ -863,7 +938,9 @@ impl Clock {
                     c.residual_ns,
                 );
                 if h.active {
-                    let expired = h.error_ns(now).saturating_add(u.slew_ns);
+                    let expired = h
+                        .error_with_margin(now, self.holdover_policy.margin_ns)
+                        .saturating_add(u.slew_ns);
                     if expired > u.total_ns {
                         u.capture_ns = expired - u.total_ns;
                         u.total_ns = expired;

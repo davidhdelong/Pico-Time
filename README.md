@@ -1,8 +1,8 @@
-# L76K GPS (Waveshare Pico) reader for Pico 2 W
+# Pico-Time
 
-A separate [experimental Rust Pico 2 W firmware](rust_pico_time/README.md)
-is available for L76K and UBX testing. The C firmware remains the production
-implementation; review the Rust test limits before flashing.
+**The C firmware for Pico 2 W is deprecated.** The
+[Rust Pico 2 W firmware](rust_pico_time/README.md) is its successor and has
+L76K and UBX builds. Review the Rust hardware validation status before flashing.
 
 The **ESP32-P4 PoE Ethernet NTP server** has separate L76K and UBX builds.
 Version **0.13.2** supports hardware PPS capture, bounded PPS phase and frequency
@@ -14,8 +14,11 @@ in RAM. An opt-in build also supports NTPv4 broadcasts. Authenticated Ethernet
 updates use an OTA layout that supports rollback.
 
 For P4 wiring, build selection, OTA instructions, and measured chrony results,
-see the [ESP32-P4 guide](esp32_p4_ntp/README.md). The sections below describe
-the Pico 2 W C firmware.
+see the [ESP32-P4 guide](esp32_p4_ntp/README.md).
+
+## Deprecated C firmware for Pico 2 W
+
+The sections below document the C firmware for existing Pico installations.
 
 Reads NMEA sentences from the Waveshare L76K GPS module over UART and prints
 parsed GPS stats (fix, satellites, HDOP, altitude, lat/lon, speed, time/date)

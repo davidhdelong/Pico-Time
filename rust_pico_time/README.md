@@ -1,8 +1,9 @@
 # Experimental Pico 2 W Rust NTP firmware
 
-This is a separate native Rust test firmware for the existing **RP2350 Pico 2 W**
-appliances. The root C firmware remains the production implementation. It is not
-an ESP32 image and does not call the C timing implementation through FFI.
+This native Rust firmware is the successor to the
+[deprecated C firmware](../README.md#deprecated-c-firmware-for-pico-2-w) for
+**RP2350 Pico 2 W** appliances. The images below are experimental builds for
+the Pico 2 W.
 
 Build status: both L76K and UBX images cross-compile for
 `thumbv8m.main-none-eabihf`. Host regression tests and UF2/ELF consistency checks
@@ -36,6 +37,26 @@ valid record, or starts disabled if the EEPROM is missing or unreadable.
 Physical EEPROM reboot verification and WWVB reception remain pending.
 
 ## Current compatibility build
+
+**0.3.5-rust-test** adds build-time controls for GPS UART and RTC I²C routing,
+receiver startup, RTC calendar sync and holdover limits, servo gains, and
+Wi-Fi authentication and retry timing.
+
+**0.3.4-rust-test** ports the P4's fractional alpha-beta updates and guarded
+frequency learning. The learner uses 64 PPS validation samples and waits for
+30 consecutive updates to engage above a 15% mean squared error advantage or
+disengage at 5% or less. Normal transitions slew the correction, and invalid
+PPS or a failed guard clears it. The served-rate correction contributes to
+the advertised NTP uncertainty.
+
+With the DS3231 32 kHz input enabled, aging trim uses a separate PPS-referenced
+fit with at least six hours of data and at most 0.05 ppm uncertainty. The
+firmware bounds the 32 kHz capture time, applies at most one aging count,
+verifies the write and temperature conversion, and relearns after each step.
+Builds with 32 kHz explicitly disabled retain SQW-based calibration.
+`/api/health` reports the 32 kHz trim fit and frequency learner statistics.
+The Pico still uses SQW for holdover phase. Hardware validation of this
+calibration and servo update is pending.
 
 **0.3.2-rust-test** serves a build-time gzip copy of the dashboard to clients
 that accept gzip. The plain HTML remains available for other clients.
@@ -142,10 +163,10 @@ The broader C compatibility migration is tracked in
   with at least 120 seconds between samples. Holdover is limited to 24 hours
   and 100 ms estimated uncertainty, then demotes to unsynchronized calendar
   time. A cold battery-backed calendar is available for display but is stratum 16.
-- RTC aging is retained and now adjusts only after at least six hours of
-  qualified regression, sufficient signal and low uncertainty. Steps are bounded
-  to four register counts, with verified writes and forced conversion; an
-  uncertain write/conversion pauses precision RTC use until reboot. The calendar
+- RTC aging is retained and adjusts only after qualified regression, sufficient
+  signal and low uncertainty. The 32 kHz path limits each step to one register
+  count. The SQW-only fallback retains its configurable step limit. An
+  uncertain write or conversion pauses precision RTC use until reboot. The calendar
   is set for invalid/oscillator-stop or at least five-second disagreement,
   synchronized to a predicted PPS when GNSS is locked. Routine operation does
   not rephase the RTC every second.
@@ -211,6 +232,30 @@ and pins that are unavailable on the Pico 2 W header. Set
 `PICO_RTC_32KHZ_GPIO=-1` to disable 32 kHz capture and the DS3231 32 kHz
 output. The option leaves SQW and the RTC calendar available.
 
+Select the GPS bus with `PICO_GPS_UART_ID`, `PICO_GPS_UART_TX_PIN`, and
+`PICO_GPS_UART_RX_PIN`. Select the RTC bus with `PICO_RTC_I2C_ID`,
+`PICO_RTC_SDA_PIN`, `PICO_RTC_SCL_PIN`, and `PICO_RTC_I2C_BAUD`. The build
+checks the RP2350 pin mux and conflicts with PPS, SQW, 32 kHz, the display,
+and WWVB. The default buses are UART0 and I²C0 at 100 kHz. The WWVB EEPROM
+uses the selected RTC bus.
+
+L76K normally starts at 9600 baud and switches to 115200. UBX normally opens at
+38400 baud. Override the configured rate with `PICO_GPS_UART_BAUD`. Use
+`PICO_GPS_UART_BOOT_BAUD` for the L76K startup rate and
+`PICO_GPS_CONFIGURE_MODULE=0` to use a preconfigured receiver at the operating
+baud. UBX startup commands select messages and preserve the receiver baud.
+
+### Deployment tuning
+
+| Setting | Default |
+| --- | --- |
+| `PICO_PPS_AB_ALPHA_SHIFT` / `PICO_PPS_AB_BETA_SHIFT` | 3 / 6 |
+| `PICO_RTC_HOLDOVER_MAX_DURATION_S` / `PICO_RTC_HOLDOVER_MAX_ERROR_NS` / `PICO_RTC_HOLDOVER_MARGIN_NS` | 86400 s / 100000000 ns / 2000000 ns |
+| `PICO_RTC_SYNC_INTERVAL_MS` / `PICO_RTC_SYNC_EXTENDED_MS` / `PICO_RTC_SYNC_FORCE_SET_SEC` | 1000 ms / 1000 ms / 5 s |
+| `PICO_WIFI_CONNECT_TIMEOUT_MS` / `PICO_WIFI_RETRY_MIN_MS` / `PICO_WIFI_RETRY_MAX_MS` | 30000 ms / 30000 ms / 600000 ms |
+| `PICO_WIFI_AUTH` | `WPA2_AES` (also accepts `OPEN`, `WPA3`, and `WPA2_WPA3`) |
+| `PICO_WIFI_NO_POWERSAVE` / `PICO_WATCHDOG_TIMEOUT_MS` | 1 (radio power save off) / 8000 ms |
+
 Use the existing common ground and 3.3 V signal levels. CYW43 uses PIO0 SM0
 and DMA0; timing uses PIO1, so the hardware capture programs do not share the
 radio state machine. The default 150 MHz RP2350 clock yields the exact 1.5 PIO
@@ -224,7 +269,7 @@ tracked. The current workstation's isolated installation under
 `build/rust-tools/` is reused automatically; otherwise the script uses `cargo`
 from PATH and `picotool` from PATH or the existing Pico SDK build.
 
-Provide `PICO_WIFI_SSID` and `PICO_WIFI_PASSWORD` through your private environment.
+Provide `PICO_WIFI_SSID` and, for secured networks, `PICO_WIFI_PASSWORD` through your private environment.
 If unset, the script reuses the already-private values from
 `build-l76k-webfix/CMakeCache.txt`. It never prints these values. Credentials are
 compiled into the images; treat build outputs as private. Source/lockfiles do

@@ -26,7 +26,7 @@ use embassy_rp::{
     bind_interrupts, dma,
     gpio::{Input, Level, Output, Pull},
     i2c,
-    peripherals::{DMA_CH0, I2C0, PIO0, PIO1},
+    peripherals::{DMA_CH0, I2C0, I2C1, PIO0, PIO1},
     pio::{self, program::pio_asm, Config as PioConfig, Pio, StateMachine},
     uart::Config as UartConfig,
 };
@@ -39,8 +39,10 @@ use embassy_time::{with_timeout, Duration, Instant, Timer};
 use embedded_hal_async::i2c::I2c as _;
 use gps_uart::TimestampedUart;
 use pico_time_core::{
+    trim32k::Trim32k,
     clock::{pio_elapsed, pio_first},
     edge_observer::RisingEdgeObserver,
+    frequency_learning::Learner,
     gnss::{self, Ubx},
     rtc, timezone_policy, timing, ubx,
 };
@@ -54,6 +56,7 @@ compile_error!("Choose exactly one receiver feature: l76k or ubx");
 
 include!(concat!(env!("OUT_DIR"), "/wifi.rs"));
 include!(concat!(env!("OUT_DIR"), "/presentation.rs"));
+gps_uart_interrupt!();
 const VARIANT: &str = if cfg!(feature = "ubx") { "UBX" } else { "L76K" };
 fn now_ns() -> u64 {
     Instant::now().as_micros() * 1000
@@ -64,6 +67,15 @@ fn now_ns() -> u64 {
 // interrupts across clock math/snapshot copies can overrun FIFO-disabled UART.
 // Networking on core 1 receives owned snapshots and publishes counters back.
 static SHARED: Mutex<ThreadModeRawMutex, RefCell<State>> = Mutex::new(RefCell::new(State::new()));
+static LEARNER: Mutex<ThreadModeRawMutex, RefCell<Learner>> =
+    Mutex::new(RefCell::new(Learner::new()));
+static RTC_TRIM: Mutex<ThreadModeRawMutex, RefCell<Trim32k>> =
+    Mutex::new(RefCell::new(Trim32k::new()));
+
+fn reset_trim(s: &mut State) {
+    RTC_TRIM.lock(|trim| trim.borrow_mut().reset());
+    s.trim32k = pico_time_core::trim32k::TrimStatus::EMPTY;
+}
 fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     assert_eq!(
         embassy_rp::pac::SIO.cpuid().read(),
@@ -107,7 +119,18 @@ async fn timing_heartbeat(mut reports: mailbox::Subscriber<'static, bridge::Coun
             }
             s.uart = uart;
             let old = s.clock.rtc_phase.qualified;
-            s.clock.tick(now_ns());
+            let now = now_ns();
+            s.clock.tick(now);
+            if !s.clock.gps_locked(now) {
+                reset_trim(s);
+                LEARNER.lock(|learner| {
+                    let mut learner = learner.borrow_mut();
+                    learner.reset();
+                    s.learning = learner.status();
+                });
+            } else if !s.signal.present(now) {
+                reset_trim(s);
+            }
             if old && !s.clock.rtc_phase.qualified {
                 s.signal.reset();
             }
@@ -120,8 +143,8 @@ bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => pio::InterruptHandler<PIO0>;
     PIO1_IRQ_0 => pio::InterruptHandler<PIO1>;
     DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>;
-    UART0_IRQ => gps_uart::RxInterrupt;
     I2C0_IRQ => i2c::InterruptHandler<I2C0>;
+    I2C1_IRQ => i2c::InterruptHandler<I2C1>;
     USBCTRL_IRQ => embassy_rp::usb::InterruptHandler<embassy_rp::peripherals::USB>;
 });
 
@@ -210,7 +233,13 @@ async fn pps_task(
             }
             previous = Some(current);
             last_observed = observed;
-            state(|s| s.clock.pulse_at(timestamp, observed));
+            state(|s| {
+                LEARNER.lock(|learner| {
+                    let mut learner = learner.borrow_mut();
+                    s.clock.pulse_with_learning(timestamp, observed, &mut learner);
+                    s.learning = learner.status();
+                });
+            });
             // DMA carries the hardware capture; PIO notification wakes the
             // event-driven UTC phase consumers. GPIO proof remains independent.
             notify_indicators();
@@ -222,19 +251,61 @@ async fn pps_task(
 async fn signal_task(mut sm: StateMachine<'static, PIO1, 2>) {
     sm.tx().push(32767);
     sm.set_enable(true);
+    let mut previous = 0u64;
     loop {
+        // Poll only around the next expected report. Timestamp an empty FIFO
+        // before reading a report so executor wake-up latency enters the bound.
+        let mut empty_at = 0;
+        if previous != 0 {
+            Timer::at(Instant::from_micros(previous / 1000 + 990_000)).await;
+            while now_ns() < previous + 1_020_000_000 {
+                let before = now_ns();
+                if !sm.rx().empty() {
+                    break;
+                }
+                empty_at = before;
+                Timer::after_micros(64).await;
+            }
+        }
         let mut seq = !sm.rx().wait_pull().await;
+        let received = now_ns();
+        let backlog = !sm.rx().empty() || sm.rx().stalled();
         while !sm.rx().empty() {
             seq = !sm.rx().pull();
         }
-        let t = now_ns();
-        let backlog = !sm.rx().empty() || sm.rx().stalled();
+        previous = received;
+        let capture = (empty_at != 0 && received - empty_at <= 1_000_000).then(|| {
+            let half_width = (received - empty_at).div_ceil(2);
+            (empty_at + half_width, half_width + 2_000)
+        });
         state(|s| {
-            let locked = s.clock.gps_locked(t) && !backlog;
+            if !s.rtc_present || s.rtc_osf || s.rtc_conversion_pending || s.rtc_conversion_failed {
+                reset_trim(s);
+                return;
+            }
+            let locked = s.clock.gps_locked(received) && !backlog;
+            let captured = capture.map_or(received, |(stamp, _)| stamp);
             s.signal
-                .report_period(seq, t, locked, s.clock.pps_period_ns());
+                .report_period(seq, captured, locked, s.clock.pps_period_ns());
             s.clock
-                .signal_32k_sample(t, s.signal.pico_period_ns, s.signal.qualified(t));
+                .signal_32k_sample(captured, s.signal.pico_period_ns, s.signal.qualified(received));
+            if !locked {
+                reset_trim(s);
+                return;
+            }
+            RTC_TRIM.lock(|trim| {
+                let mut trim = trim.borrow_mut();
+                if let Some((midpoint, capture_bound)) = capture {
+                    if let Some((utc, pps_bound)) = s.clock.rtc_trim_reference(midpoint, received) {
+                        // Timer granularity and the PIO delay from counted edge
+                        // to FIFO write are covered by this additional budget.
+                        trim.observe(seq, midpoint, utc, pps_bound + capture_bound);
+                    } else {
+                        trim.reset();
+                    }
+                }
+                s.trim32k = trim.status(received, s.rtc_aging, s.aging_config);
+            });
         });
     }
 }
@@ -299,13 +370,15 @@ async fn ubx_enable(uart: &mut TimestampedUart) {
 #[embassy_executor::task]
 async fn gnss_task(mut uart: TimestampedUart) {
     Timer::after_millis(300).await;
-    if cfg!(feature = "l76k") {
-        nmea_send(&mut uart, "PCAS01,5").await;
-        Timer::after_millis(200).await;
-        uart.set_baudrate(115200);
+    if GPS_CONFIGURE_MODULE && cfg!(feature = "l76k") {
+        if let Some(command) = GPS_CHANGE_BAUD_COMMAND {
+            nmea_send(&mut uart, command).await;
+            Timer::after_millis(200).await;
+            uart.set_baudrate(GPS_UART_BAUD);
+        }
         nmea_send(&mut uart, "PCAS02,1000").await;
         nmea_send(&mut uart, "PCAS03,1,0,1,0,1,0,0,0,0,0,,,0,0").await;
-    } else {
+    } else if GPS_CONFIGURE_MODULE {
         ubx_enable(&mut uart).await;
     }
     // Match C: module/baud setup completes before RX IRQ owns the stream.
@@ -424,7 +497,7 @@ async fn gnss_task(mut uart: TimestampedUart) {
     }
 }
 
-type RtcBus = i2c::I2c<'static, I2C0, i2c::Async>;
+type RtcBus = i2c::I2c<'static, RtcI2c, i2c::Async>;
 type SharedRtcBus = embassy_sync::mutex::Mutex<ThreadModeRawMutex, RtcBus>;
 
 #[embassy_executor::task]
@@ -459,16 +532,27 @@ async fn rtc_write(bus: &SharedRtcBus, bytes: &[u8]) -> bool {
         Ok(Ok(()))
     )
 }
-async fn rtc_apply_conversion(bus: &SharedRtcBus) -> bool {
+async fn rtc_apply_conversion(bus: &SharedRtcBus, target: i8) -> bool {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut started = false;
     while Instant::now() < deadline {
-        let mut status = [0; 2];
-        if rtc_read(bus, 14, &mut status).await && status[0] & 0x20 == 0 && status[1] & 4 == 0 {
+        let mut status = [0; 3];
+        if !rtc_read(bus, 14, &mut status).await
+            || status[0] & 0x80 != 0 || status[1] & 0x80 != 0 || status[2] as i8 != target
+        {
+            return false;
+        }
+        if status[0] & 0x20 == 0 && status[1] & 4 == 0 {
             if started {
                 return true;
             }
-            started = rtc_write(bus, &[14, status[0] | 0x20]).await;
+            let mut control = [0];
+            if !rtc_write(bus, &[14, status[0] | 0x20]).await
+                || !rtc_read(bus, 14, &mut control).await || control[0] & 0x20 == 0
+            {
+                return false;
+            }
+            started = true;
         }
         Timer::after_millis(10).await;
     }
@@ -478,6 +562,7 @@ async fn rtc_apply_conversion(bus: &SharedRtcBus) -> bool {
 #[embassy_executor::task]
 async fn rtc_task(bus: &'static SharedRtcBus) {
     let mut data = [0; 19];
+    let mut next_calendar_check = 0;
     loop {
         let ok = rtc_read(bus, 0, &mut data).await;
         let t = now_ns();
@@ -490,12 +575,15 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
             s.rtc_present = ok;
             s.rtc_osf = !ok || data[15] & 0x80 != 0;
             s.clock.rtc_calendar_sample(calendar, t);
+            if calendar.is_none() {
+                reset_trim(s);
+            }
             if let Some((rtc, gps)) = calendar.zip(s.clock.fresh_gps_calendar(t)) {
                 s.rtc_drift.observe(gps, rtc, t);
             }
             if calendar
                 .zip(s.clock.fresh_gps_calendar(t))
-                .is_some_and(|(rtc, gps)| (rtc - gps).abs() < 5)
+                .is_some_and(|(rtc, gps)| rtc.abs_diff(gps) < RTC_SYNC_FORCE_SET_SEC)
             {
                 s.rtc_sync_ns = Some(t);
             }
@@ -503,6 +591,9 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
                 if !s.rtc_osf_boot_read {
                     s.rtc_osf_boot_read = true;
                     s.rtc_osf_at_boot = data[15] & 0x80 != 0;
+                }
+                if s.rtc_aging != data[16] as i8 {
+                    reset_trim(s);
                 }
                 s.rtc_aging = data[16] as i8;
                 s.rtc_temperature = data[17] as i8 as f32 + (data[18] >> 6) as f32 * 0.25;
@@ -521,12 +612,22 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
             let set = state(|s| {
                 if s.clock.gps_locked(t) {
                     let utc = s.clock.pps_epoch()?;
-                    if calendar.is_none_or(|old| (old - utc).abs() >= 5) {
+                    if calendar.is_some() && t < next_calendar_check {
+                        return None;
+                    }
+                    let discrepancy = calendar.map(|old| old.abs_diff(utc));
+                    if discrepancy.is_none_or(|delta| delta >= RTC_SYNC_FORCE_SET_SEC) {
                         Some((
                             s.clock.pps_epoch()? + 1,
                             s.clock.last_pps + s.clock.pps_period_ns() as u64,
                         ))
                     } else {
+                        let delay = if discrepancy.is_some_and(|delta| delta <= 1) {
+                            RTC_SYNC_EXTENDED_MS
+                        } else {
+                            RTC_SYNC_INTERVAL_MS
+                        };
+                        next_calendar_check = t.saturating_add(delay * 1_000_000);
                         None
                     }
                 } else if calendar.is_none() {
@@ -568,14 +669,24 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
                         s.rtc_calendar_writes += 1;
                         s.rtc_drift = pico_time_core::calendar_drift::CalendarDrift::new();
                         s.rtc_sync_ns = Some(now_ns());
+                        next_calendar_check = now_ns().saturating_add(RTC_SYNC_INTERVAL_MS * 1_000_000);
                         s.clock.rtc_calendar_sample(Some(utc), now_ns());
                     }
                 });
             }
             let target = state(|s| {
                 if !s.rtc_conversion_pending && !s.rtc_conversion_failed {
-                    s.clock
-                        .aging_target_with_config(now_ns(), s.rtc_aging, s.aging_config)
+                    let now = now_ns();
+                    if RTC_32K_ENABLE {
+                        if !s.clock.gps_locked(now) || !s.clock.rtc_qualified(now)
+                            || !s.signal.qualified(now) || s.rtc_osf
+                        {
+                            return None;
+                        }
+                        RTC_TRIM.lock(|trim| trim.borrow().status(now, s.rtc_aging, s.aging_config).candidate)
+                    } else {
+                        s.clock.aging_target_with_config(now, s.rtc_aging, s.aging_config)
+                    }
                 } else {
                     None
                 }
@@ -583,40 +694,32 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
             if let Some(target) = target {
                 // A timed-out I2C transaction may still have reached the chip.
                 // Stop trusting the old mapping before attempting any trim.
-                state(|s| {
+                let current = state(|s| {
                     s.clock.aging_applied(now_ns());
                     s.rtc_drift = pico_time_core::calendar_drift::CalendarDrift::new();
                     s.signal.reset();
+                    reset_trim(s);
                     s.rtc_conversion_pending = true;
+                    s.rtc_aging
                 });
-                let written = rtc_write(bus, &[16, target as u8]).await;
-                if written {
-                    let mut verify = [0; 1];
-                    let matched =
-                        rtc_read(bus, 16, &mut verify).await && verify[0] as i8 == target;
-                    state(|s| {
-                        s.rtc_conversion_pending = matched;
-                        s.rtc_conversion_failed = !matched;
-                        if matched {
-                            s.rtc_aging = target;
-                            s.rtc_aging_adjustments += 1;
-                        }
-                    });
+                let mut verify = [0; 1];
+                let matched = rtc_read(bus, 16, &mut verify).await && verify[0] as i8 == current
+                    && rtc_write(bus, &[16, target as u8]).await
+                    && rtc_read(bus, 16, &mut verify).await && verify[0] as i8 == target;
+                let applied = matched && rtc_apply_conversion(bus, target).await;
+                state(|s| {
+                    s.rtc_conversion_pending = false;
+                    s.rtc_conversion_failed = !applied;
                     if matched {
-                        let applied = rtc_apply_conversion(bus).await;
-                        state(|s| {
-                            s.rtc_conversion_pending = false;
-                            s.rtc_conversion_failed = !applied;
-                            s.clock.invalidate_rtc();
-                            s.signal.reset();
-                        });
+                        s.rtc_aging = target;
                     }
-                } else {
-                    state(|s| {
-                        s.rtc_conversion_pending = false;
-                        s.rtc_conversion_failed = true;
-                    });
-                }
+                    if applied {
+                        s.rtc_aging_adjustments += 1;
+                    }
+                    s.clock.invalidate_rtc();
+                    s.signal.reset();
+                    reset_trim(s);
+                });
             }
         }
         Timer::after_secs(1).await;
@@ -625,15 +728,16 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
 
 #[embassy_executor::task]
 async fn watchdog_task(mut dog: embassy_rp::watchdog::Watchdog) {
-    dog.start(Duration::from_secs(8));
+    let timeout = Duration::from_millis(WATCHDOG_TIMEOUT_MS);
+    dog.start(timeout);
     loop {
-        Timer::after_secs(1).await;
+        Timer::after_millis((WATCHDOG_TIMEOUT_MS / 4).min(1000)).await;
         let t = now_ns();
         // Radio startup may take time. Once running, a stalled network executor resets the board.
         let healthy =
             state(|s| !s.network_ready || t.saturating_sub(s.last_network_poll) < 5_000_000_000);
         if healthy {
-            dog.feed(Duration::from_secs(8));
+            dog.feed(timeout);
         }
     }
 }
@@ -656,6 +760,13 @@ async fn main(spawner: Spawner) {
         s.http_port = HTTP_SERVER_PORT;
         s.ntp_request_limit = SNTP_MAX_REQUESTS_PER_SECOND;
         s.aging_config = AGING_CONFIG;
+        s.wifi_auth = WIFI_AUTH_NAME;
+        s.clock.servo.set_gains(PPS_AB_ALPHA_SHIFT, PPS_AB_BETA_SHIFT);
+        s.clock.holdover_policy = timing::HoldoverPolicy {
+            max_seconds: RTC_HOLDOVER_MAX_DURATION_S,
+            max_error_ns: RTC_HOLDOVER_MAX_ERROR_NS,
+            margin_ns: RTC_HOLDOVER_MARGIN_NS,
+        };
         s.display_brightness = TM1637_BRIGHTNESS;
         s.wifi_rssi_enabled = WIFI_RSSI_ENABLE;
         s.usb_debug_log = DEBUG_LOG;
@@ -713,10 +824,14 @@ async fn main(spawner: Spawner) {
     }
     spawner.spawn(sqw_task(sqw_irq::Capture::new(sqw_pin)).unwrap());
     let mut uc = UartConfig::default();
-    uc.baudrate = if cfg!(feature = "ubx") { 38400 } else { 9600 };
-    let uart = TimestampedUart::new(p.UART0, p.PIN_0, p.PIN_1, Irqs, uc).await;
+    uc.baudrate = GPS_START_BAUD;
+    let (uart, tx, rx) = gps_uart_pins!(p);
+    let uart = TimestampedUart::new(uart, tx, rx, GpsIrqs, uc).await;
     spawner.spawn(gnss_task(uart).unwrap());
-    let bus = i2c::I2c::new_async(p.I2C0, p.PIN_5, p.PIN_4, Irqs, i2c::Config::default());
+    let (controller, scl, sda) = rtc_i2c_pins!(p);
+    let mut i2c_config = i2c::Config::default();
+    i2c_config.frequency = RTC_I2C_BAUD;
+    let bus = i2c::I2c::new_async(controller, scl, sda, Irqs, i2c_config);
     static RTC_BUS: StaticCell<SharedRtcBus> = StaticCell::new();
     let bus: &'static SharedRtcBus = RTC_BUS.init(SharedRtcBus::new(bus));
     spawner.spawn(rtc_task(bus).unwrap());

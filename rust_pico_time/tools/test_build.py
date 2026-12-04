@@ -192,6 +192,37 @@ class PresentationConfigurationTests(unittest.TestCase):
                          'DISPLAY_LOCAL: bool = true', 'TM1637_BRIGHTNESS: u8 = 7']:
             self.assertIn(expected, text)
 
+    def test_alternate_bus_mux_and_gps_startup(self):
+        options = dict(PICO_GPS_UART_ID='1', PICO_GPS_UART_TX_PIN='8',
+                       PICO_GPS_UART_RX_PIN='9', PICO_RTC_I2C_ID='1',
+                       PICO_RTC_SDA_PIN='6', PICO_RTC_SCL_PIN='7',
+                       PICO_RTC_I2C_BAUD='400000', PICO_GPS_UART_BAUD='38400')
+        text = self.render(**options)
+        for expected in ['$p.UART1, $p.PIN_8, $p.PIN_9', '$p.I2C1, $p.PIN_7, $p.PIN_6',
+                         'RTC_I2C_BAUD: u32 = 400000', 'Some("PCAS01,3")']:
+            self.assertIn(expected, text)
+        direct = self.render(**options, PICO_GPS_CONFIGURE_MODULE='0')
+        self.assertIn('GPS_START_BAUD: u32 = 38400', direct)
+        self.assertIn('GPS_CHANGE_BAUD_COMMAND: Option<&str> = None', direct)
+        ubx = self.render(CARGO_FEATURE_UBX='1')
+        self.assertIn('GPS_START_BAUD: u32 = 38400', ubx)
+        self.assertIn('GPS_CHANGE_BAUD_COMMAND: Option<&str> = None', ubx)
+        for overrides in [dict(PICO_GPS_UART_RX_PIN='13'),
+                          dict(PICO_RTC_SDA_PIN='10', PICO_GPS_PPS_PIN='10'),
+                          dict(PICO_RTC_SCL_PIN='23'),
+                          dict(PICO_GPS_UART_BAUD='230400')]:
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                self.render(**(options | overrides))
+
+    def test_invalid_deployment_controls_fail(self):
+        for values in [dict(PICO_WIFI_AUTH='WPA4'),
+                       dict(PICO_WIFI_RETRY_MIN_MS='3000', PICO_WIFI_RETRY_MAX_MS='2000'),
+                       dict(PICO_PPS_AB_ALPHA_SHIFT='16'),
+                       dict(PICO_RTC_HOLDOVER_MAX_ERROR_NS='1000000'),
+                       dict(PICO_RTC_SYNC_INTERVAL_MS='5000', PICO_RTC_SYNC_EXTENDED_MS='1000')]:
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                self.render(**values)
+
     def test_manual_embedded_zone_and_display_override(self):
         text = self.render(PICO_TIMEZONE_MODE='MANUAL',
                            PICO_TIMEZONE_MANUAL_NAME='America/Chicago',

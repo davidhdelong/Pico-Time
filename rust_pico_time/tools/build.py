@@ -100,7 +100,10 @@ def main():
     run(['cargo', 'test', '-p', 'pico-time-core', '--locked'], env)
     if args.tests_only:
         return
-    for setting in ['PICO_WIFI_SSID', 'PICO_WIFI_PASSWORD']:
+    required = ['PICO_WIFI_SSID']
+    if env.get('PICO_WIFI_AUTH') != 'OPEN':
+        required.append('PICO_WIFI_PASSWORD')
+    for setting in required:
         if setting not in env:
             raise SystemExit(f'Set {setting} in your environment; credentials are never tracked.')
     assets = BUILD / 'assets'

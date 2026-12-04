@@ -52,3 +52,43 @@ def settings(env):
         f'    ppm_per_lsb: {sensitivity!r}, max_uncertainty_ppm: {uncertainty!r},\n'
         '};\n'
     )
+
+
+# key suffix, default, inclusive minimum and maximum
+CONTROL_LIMITS = (
+    ('PPS_AB_ALPHA_SHIFT', 3, 1, 15),
+    ('PPS_AB_BETA_SHIFT', 6, 1, 15),
+    ('RTC_HOLDOVER_MAX_DURATION_S', 86400, 1, 0xffffffff),
+    ('RTC_HOLDOVER_MAX_ERROR_NS', 100000000, 1, 0xffffffffffffffff),
+    ('RTC_HOLDOVER_MARGIN_NS', 2000000, 0, 0xffffffffffffffff),
+    ('RTC_SYNC_INTERVAL_MS', 1000, 1, 0xffffffff),
+    ('RTC_SYNC_EXTENDED_MS', 1000, 1, 0xffffffff),
+    ('RTC_SYNC_FORCE_SET_SEC', 5, 1, 0xffffffff),
+    ('WIFI_CONNECT_TIMEOUT_MS', 30000, 1000, 600000),
+    ('WIFI_RETRY_MIN_MS', 30000, 100, 3600000),
+    ('WIFI_RETRY_MAX_MS', 600000, 100, 3600000),
+    ('WATCHDOG_TIMEOUT_MS', 8000, 1000, 8388),
+)
+CONTROL_DEFAULTS = {f'PICO_{key}': str(default) for key, default, _, _ in CONTROL_LIMITS}
+CONTROL_DEFAULTS.update(PICO_WIFI_AUTH='WPA2_AES', PICO_WIFI_NO_POWERSAVE='1')
+
+
+def deployment_settings(env, number):
+    values = {name: number(f'PICO_{name}', str(default), maximum, minimum)
+              for name, default, minimum, maximum in CONTROL_LIMITS}
+    if values['WIFI_RETRY_MIN_MS'] > values['WIFI_RETRY_MAX_MS']:
+        raise ValueError('PICO_WIFI_RETRY_MIN_MS must not exceed PICO_WIFI_RETRY_MAX_MS')
+    if values['RTC_HOLDOVER_MARGIN_NS'] >= values['RTC_HOLDOVER_MAX_ERROR_NS']:
+        raise ValueError('PICO_RTC_HOLDOVER_MARGIN_NS must be smaller than the maximum error')
+    if values['RTC_SYNC_INTERVAL_MS'] > values['RTC_SYNC_EXTENDED_MS']:
+        raise ValueError('PICO_RTC_SYNC_INTERVAL_MS must not exceed PICO_RTC_SYNC_EXTENDED_MS')
+    auth = env['PICO_WIFI_AUTH']
+    if auth not in ('OPEN', 'WPA2_AES', 'WPA3', 'WPA2_WPA3'):
+        raise ValueError('PICO_WIFI_AUTH must be OPEN, WPA2_AES, WPA3 or WPA2_WPA3')
+    no_power_save = bool(number('PICO_WIFI_NO_POWERSAVE', '1', 1))
+    return (
+        ''.join(f'const {name}: {"u32" if name.endswith("_SHIFT") else "u64"} = {value};\n'
+                for name, value in values.items())
+        + f'const WIFI_AUTH_NAME: &str = "{auth}";\n'
+        + f'const WIFI_NO_POWERSAVE: bool = {str(no_power_save).lower()};\n'
+    )
