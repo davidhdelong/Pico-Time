@@ -14,6 +14,7 @@ fn bounded_trim_waits_six_hours_resets_and_takes_one_step() {
             SECOND + elapsed,
             utc + elapsed as i64 + i64::from(second) * drift_ns,
             bound,
+            config,
         );
         trim.status(SECOND + elapsed, -3, config)
     };
@@ -30,7 +31,7 @@ fn bounded_trim_waits_six_hours_resets_and_takes_one_step() {
     assert!(status.ready && (status.ppm.unwrap() + 0.3).abs() < 0.001);
     assert!((0.01..0.05).contains(&status.uncertainty_ppm));
     assert_eq!(status.candidate, Some(-4));
-    trim.reset();
+    trim.reset(pico_time_core::trim32k::ResetReason::TrimChanged);
     for second in 0..22_000 {
         observe(&mut trim, second, 70, 130_000);
     }
@@ -175,4 +176,111 @@ fn custom_holdover_policy_gates_stratum_and_uses_its_margin() {
         .0,
         Quality::CoarseRtc
     );
+}
+
+#[test]
+fn rate_step_reacquires_without_accepting_a_single_outlier() {
+    let mut clock = Clock::new();
+    let mut learning = Learner::new();
+    let mut edge = 0;
+    for second in 1..=155 {
+        let interval = match second {
+            121 => SECOND + 80_000,
+            122 => SECOND - 80_000,
+            133.. => SECOND + 80_000,
+            _ => SECOND,
+        };
+        edge += interval;
+        clock.pulse_with_learning(edge, edge, &mut learning);
+        assert!(clock.fix(
+            1_790_000_000 + second,
+            edge + 20_000_000,
+            edge + 100_000_000
+        ));
+        if second == 122 || second == 134 {
+            assert_eq!(clock.pps_period_ns(), SECOND as u32);
+        }
+    }
+    assert_eq!(clock.pps_period_ns(), (SECOND + 80_000) as u32);
+    assert!(clock.gps_locked(edge + 100_000_000));
+}
+
+#[test]
+fn deferred_calendar_write_requires_the_intended_new_pps() {
+    use pico_time_core::rtc::CalendarWrite;
+    let mut clock = Clock::new();
+    for i in 1..=120 {
+        clock.pulse(i * SECOND);
+        assert!(clock.fix(
+            1_790_000_000 + i as i64,
+            i * SECOND + 20_000_000,
+            i * SECOND + 100_000_000
+        ));
+    }
+    let request = CalendarWrite::Pps {
+        after_ns: 120 * SECOND,
+        epoch: 1_790_000_121,
+    };
+    assert_eq!(clock.rtc_calendar_write_epoch(request, 121 * SECOND), None);
+    clock.pulse(121 * SECOND);
+    assert_eq!(
+        clock.rtc_calendar_write_epoch(request, 121 * SECOND + 1_000_000),
+        Some(1_790_000_121)
+    );
+    let wrong_epoch = CalendarWrite::Pps {
+        after_ns: 120 * SECOND,
+        epoch: 1_790_000_122,
+    };
+    assert_eq!(
+        clock.rtc_calendar_write_epoch(wrong_epoch, 121 * SECOND + 1_000_000),
+        None
+    );
+    assert_eq!(
+        clock.rtc_calendar_write_epoch(request, 121 * SECOND + 26_000_000),
+        None
+    );
+    clock.capture_fault();
+    assert_eq!(
+        clock.rtc_calendar_write_epoch(request, 121 * SECOND + 2_000_000),
+        None
+    );
+}
+
+#[test]
+fn longer_trim_window_survives_an_isolated_unbounded_report() {
+    use pico_time_core::trim32k::ResetReason;
+    let mut fit = Trim32k::new();
+    let config = Config {
+        window_seconds: 28_800,
+        ..Config::DEFAULT
+    };
+    for i in 1..=43_200 {
+        if i == 20_000 {
+            fit.skip_report();
+            continue;
+        }
+        fit.observe(
+            i as u32,
+            i * SECOND,
+            1_790_000_000_000_000_000 + i as i64 * (SECOND as i64 + 300),
+            120_000,
+            config,
+        );
+    }
+    let state = fit.status(43_200 * SECOND, 0, config);
+    assert!(state.seconds >= 28_800);
+    assert_eq!(state.candidate, Some(-1));
+    assert_eq!(state.skipped_reports, 1);
+    assert_eq!(state.resets, 0);
+    fit.observe(
+        43_204,
+        43_204 * SECOND,
+        1_790_000_000_000_000_000 + 43_204 * (SECOND as i64 + 300),
+        120_000,
+        config,
+    );
+    let state = fit.status(43_204 * SECOND, 0, config);
+    assert_eq!(state.resets, 1);
+    assert_eq!(state.last_reset, ResetReason::CaptureGap);
+    assert!(!state.ready);
 }

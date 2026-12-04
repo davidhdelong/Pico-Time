@@ -99,6 +99,7 @@ pub struct Clock {
     pub holdover_started: bool,
     pub rtc_phase: PhaseFilter,
     pub rtc_frequency: FrequencyFilter,
+    pub rtc_frequency_interval_ns: u64,
     pub holdover: Holdover,
     pub holdover_policy: HoldoverPolicy,
     pub continuity: Continuity,
@@ -172,6 +173,7 @@ impl Clock {
             holdover_started: false,
             rtc_phase: PhaseFilter::new(),
             rtc_frequency: FrequencyFilter::new(),
+            rtc_frequency_interval_ns: timing::SLOPE_INTERVAL_NS,
             holdover: Holdover {
                 active: false,
                 start_ns: 0,
@@ -318,6 +320,7 @@ impl Clock {
         let valid_interval = self.last_pps == 0
             || (995_000_000..=1_005_000_000).contains(&mono.saturating_sub(self.last_pps));
         if !valid_interval {
+            self.servo.discard_rate_candidate();
             self.samples = 0;
             self.message_phase.reset();
             self.accuracy = Accuracy::inactive();
@@ -486,6 +489,26 @@ impl Clock {
         self.servo.period_ns as u32
     }
 
+    pub fn rtc_calendar_write_epoch(
+        &self,
+        request: crate::rtc::CalendarWrite,
+        now: u64,
+    ) -> Option<i64> {
+        use crate::rtc::{CalendarWrite, PPS_CALENDAR_WRITE_WINDOW_NS};
+        match request {
+            CalendarWrite::Pps { after_ns, epoch } => (self.gps_locked(now)
+                && self.trusted_pps > after_ns
+                && self.trusted_epoch == epoch
+                && timing::edge_fresh(now, self.trusted_pps, PPS_CALENDAR_WRITE_WINDOW_NS))
+            .then_some(epoch),
+            CalendarWrite::Coarse { epoch } => (!self.gps_locked(now)
+                && self.gps_calendar.valid
+                && self.gps_calendar.epoch == epoch
+                && timing::edge_fresh(now, self.gps_calendar.sampled_ns, 900_000_000))
+            .then_some(epoch),
+        }
+    }
+
     /// Project an RTC capture against the published raw PPS and baseline rate.
     pub fn rtc_trim_reference(&self, capture_ns: u64, observed_ns: u64) -> Option<(i64, u64)> {
         if !self.gps_locked(observed_ns)
@@ -576,7 +599,8 @@ impl Clock {
                 self.rtc_frequency = FrequencyFilter::new();
             }
             self.rtc_last_gnss_ns = now;
-            self.rtc_frequency.observe(now, phase_ns);
+            self.rtc_frequency
+                .observe_at_interval(now, phase_ns, self.rtc_frequency_interval_ns);
             self.rtc_epoch =
                 self.pps_epoch().unwrap_or(self.previous_epoch) + i64::from(phase_ns < 0);
             self.rtc_samples = self.rtc_phase.sample_count;

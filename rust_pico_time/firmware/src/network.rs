@@ -509,7 +509,6 @@ async fn boot(hw: Hardware, spawner: Spawner) {
         retry_ms = WIFI_RETRY_MIN_MS;
         update(|s| {
             s.wifi_joins += 1;
-            s.network_ready = true;
         });
         stack.wait_link_up().await;
         loop {
@@ -543,7 +542,6 @@ async fn boot(hw: Hardware, spawner: Spawner) {
                 break;
             }
         }
-        update(|s| s.network_ready = false);
         wait_wifi_retry(&mut control, &mut last_led, WIFI_RETRY_MIN_MS).await;
     }
 }

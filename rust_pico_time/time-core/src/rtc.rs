@@ -1,4 +1,12 @@
 use crate::{civil, epoch};
+
+#[derive(Clone, Copy)]
+pub enum CalendarWrite {
+    Pps { after_ns: u64, epoch: i64 },
+    Coarse { epoch: i64 },
+}
+
+pub const PPS_CALENDAR_WRITE_WINDOW_NS: u64 = 25_000_000;
 fn unbcd(b: u8) -> Option<u8> {
     if b & 15 > 9 || b >> 4 > 9 {
         None

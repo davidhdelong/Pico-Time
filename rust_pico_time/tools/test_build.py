@@ -49,7 +49,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
             'PICO_SNTP_MAX_REQUESTS_PER_SECOND':['-1','4294967296'],
             'PICO_RTC_AGING_ENABLE':['2'], 'PICO_RTC_AGING_INVERT':['2'],
             'PICO_RTC_AGING_WINDOW_SEC':['-1','4294967296'],
-            'PICO_RTC_AGING_MIN_SAMPLES':['-1','4294967296'],
+            'PICO_RTC_AGING_MIN_SAMPLES':['-1','193','4294967296'],
             'PICO_RTC_AGING_MAX_STEP':['256','1; panic!()'],
         }.items():
             for value in values:
@@ -74,7 +74,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
         values={'PICO_HTTP_SERVER_ENABLE':'0','PICO_HTTP_SERVER_PORT':'8080','PICO_TM1637_ENABLE':'0',
             'PICO_SNTP_MAX_REQUESTS_PER_SECOND':'4294967295','PICO_RTC_AGING_ENABLE':'0',
             'PICO_RTC_AGING_INVERT':'1','PICO_RTC_AGING_WINDOW_SEC':'4294967295',
-            'PICO_RTC_AGING_MIN_SAMPLES':'4294967295','PICO_RTC_AGING_MAX_STEP':'255',
+            'PICO_RTC_AGING_MIN_SAMPLES':'192','PICO_RTC_AGING_MAX_STEP':'255',
             'PICO_RTC_AGING_PPM_PER_LSB':'0.25','PICO_RTC_AGING_MAX_UNCERTAINTY_PPM':'0.01'}
         program='extern crate self as pico_time_core;\n'
         program+=f'#[path="{build.WORK}/time-core/src/aging.rs"] pub mod aging;\n'
@@ -83,7 +83,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
             assert_eq!(HTTP_SERVER_PORT,8080); assert_eq!(SNTP_MAX_REQUESTS_PER_SECOND,u32::MAX);
             assert!(!AGING_CONFIG.enabled && AGING_CONFIG.invert && AGING_CONFIG.valid());
             assert_eq!(AGING_CONFIG.window_ns(),4_294_967_295_000_000_000);
-            assert_eq!(AGING_CONFIG.min_samples,u32::MAX); assert_eq!(AGING_CONFIG.max_step,255);
+            assert_eq!(AGING_CONFIG.min_samples,192); assert_eq!(AGING_CONFIG.max_step,255);
             assert_eq!(AGING_CONFIG.ppm_per_lsb,0.25); assert_eq!(AGING_CONFIG.max_uncertainty_ppm,0.01);
         }\n'''
         with tempfile.TemporaryDirectory() as directory:

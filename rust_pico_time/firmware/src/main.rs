@@ -39,7 +39,7 @@ use embassy_time::{with_timeout, Duration, Instant, Timer};
 use embedded_hal_async::i2c::I2c as _;
 use gps_uart::TimestampedUart;
 use pico_time_core::{
-    trim32k::Trim32k,
+    trim32k::{ResetReason, Trim32k},
     clock::{pio_elapsed, pio_first},
     edge_observer::RisingEdgeObserver,
     frequency_learning::Learner,
@@ -72,9 +72,12 @@ static LEARNER: Mutex<ThreadModeRawMutex, RefCell<Learner>> =
 static RTC_TRIM: Mutex<ThreadModeRawMutex, RefCell<Trim32k>> =
     Mutex::new(RefCell::new(Trim32k::new()));
 
-fn reset_trim(s: &mut State) {
-    RTC_TRIM.lock(|trim| trim.borrow_mut().reset());
-    s.trim32k = pico_time_core::trim32k::TrimStatus::EMPTY;
+fn reset_trim(s: &mut State, reason: ResetReason) {
+    RTC_TRIM.lock(|trim| {
+        let mut trim = trim.borrow_mut();
+        trim.reset(reason);
+        s.trim32k = trim.status(now_ns(), s.rtc_aging, s.aging_config);
+    });
 }
 fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     assert_eq!(
@@ -122,14 +125,14 @@ async fn timing_heartbeat(mut reports: mailbox::Subscriber<'static, bridge::Coun
             let now = now_ns();
             s.clock.tick(now);
             if !s.clock.gps_locked(now) {
-                reset_trim(s);
+                reset_trim(s, ResetReason::GpsReference);
                 LEARNER.lock(|learner| {
                     let mut learner = learner.borrow_mut();
                     learner.reset();
                     s.learning = learner.status();
                 });
             } else if !s.signal.present(now) {
-                reset_trim(s);
+                reset_trim(s, ResetReason::SignalTimeout);
             }
             if old && !s.clock.rtc_phase.qualified {
                 s.signal.reset();
@@ -280,7 +283,7 @@ async fn signal_task(mut sm: StateMachine<'static, PIO1, 2>) {
         });
         state(|s| {
             if !s.rtc_present || s.rtc_osf || s.rtc_conversion_pending || s.rtc_conversion_failed {
-                reset_trim(s);
+                reset_trim(s, ResetReason::RtcUnavailable);
                 return;
             }
             let locked = s.clock.gps_locked(received) && !backlog;
@@ -289,8 +292,12 @@ async fn signal_task(mut sm: StateMachine<'static, PIO1, 2>) {
                 .report_period(seq, captured, locked, s.clock.pps_period_ns());
             s.clock
                 .signal_32k_sample(captured, s.signal.pico_period_ns, s.signal.qualified(received));
+            if backlog {
+                reset_trim(s, ResetReason::CaptureGap);
+                return;
+            }
             if !locked {
-                reset_trim(s);
+                reset_trim(s, ResetReason::GpsReference);
                 return;
             }
             RTC_TRIM.lock(|trim| {
@@ -299,10 +306,12 @@ async fn signal_task(mut sm: StateMachine<'static, PIO1, 2>) {
                     if let Some((utc, pps_bound)) = s.clock.rtc_trim_reference(midpoint, received) {
                         // Timer granularity and the PIO delay from counted edge
                         // to FIFO write are covered by this additional budget.
-                        trim.observe(seq, midpoint, utc, pps_bound + capture_bound);
+                        trim.observe(seq, midpoint, utc, pps_bound + capture_bound, s.aging_config);
                     } else {
-                        trim.reset();
+                        trim.skip_report();
                     }
+                } else {
+                    trim.skip_report();
                 }
                 s.trim32k = trim.status(received, s.rtc_aging, s.aging_config);
             });
@@ -527,10 +536,92 @@ async fn rtc_read(bus: &SharedRtcBus, register: u8, bytes: &mut [u8]) -> bool {
 }
 async fn rtc_write(bus: &SharedRtcBus, bytes: &[u8]) -> bool {
     let mut bus = bus.lock().await;
+    rtc_write_locked(&mut bus, bytes).await
+}
+async fn rtc_write_locked(bus: &mut RtcBus, bytes: &[u8]) -> bool {
     matches!(
         with_timeout(RTC_DEADLINE, bus.write(0x68u8, bytes)).await,
         Ok(Ok(()))
     )
+}
+
+fn calendar_write_epoch(request: rtc::CalendarWrite) -> Option<i64> {
+    SHARED.lock(|s| s.borrow().clock.rtc_calendar_write_epoch(request, now_ns()))
+}
+
+async fn rtc_write_calendar(
+    bus: &SharedRtcBus,
+    request: rtc::CalendarWrite,
+    due: u64,
+) -> Option<(i64, bool)> {
+    if due != 0 {
+        Timer::at(Instant::from_micros(due.div_ceil(1000))).await;
+        while calendar_write_epoch(request).is_none() {
+            if now_ns() >= due + rtc::PPS_CALENDAR_WRITE_WINDOW_NS {
+                return None;
+            }
+            Timer::after_micros(500).await;
+        }
+    }
+    let (utc, written) = {
+        let mut bus = bus.lock().await;
+        let utc = calendar_write_epoch(request)?;
+        let write = rtc::encode(utc)?;
+        state(|s| {
+            s.clock.invalidate_rtc();
+            s.signal.reset();
+        });
+        (utc, rtc_write_locked(&mut bus, &write).await)
+    };
+    let mut readback = [0; 7];
+    let mut status = [0];
+    let verified = written
+        && rtc_read(bus, 0, &mut readback).await
+        && rtc::decode(&readback).is_some_and(|actual| (utc..=utc + 1).contains(&actual))
+        && rtc_read(bus, 15, &mut status).await
+        && rtc_write(bus, &[15, timing::status_output_bits(status[0], RTC_32K_ENABLE) & !0x80]).await
+        && rtc_read(bus, 15, &mut status).await
+        && status[0] & 0x80 == 0;
+    Some((utc, verified))
+}
+
+fn rtc_aging_target(s: &State, now: u64) -> Option<i8> {
+    if s.rtc_conversion_pending || s.rtc_conversion_failed {
+        return None;
+    }
+    if !RTC_32K_ENABLE {
+        return s.clock.aging_target_with_config(now, s.rtc_aging, s.aging_config);
+    }
+    if !s.clock.gps_locked(now) || !s.clock.rtc_qualified(now)
+        || !s.signal.qualified(now) || s.rtc_osf
+    {
+        return None;
+    }
+    RTC_TRIM.lock(|trim| trim.borrow().status(now, s.rtc_aging, s.aging_config).candidate)
+}
+
+async fn rtc_begin_trim(bus: &SharedRtcBus, target: i8, current: i8) -> Option<bool> {
+    let mut bus = bus.lock().await;
+    let mut register = [0];
+    if !matches!(with_timeout(RTC_DEADLINE, bus.write_read(0x68u8, &[16], &mut register)).await, Ok(Ok(())))
+        || register[0] as i8 != current
+    {
+        return None;
+    }
+    state(|s| {
+        let now = now_ns();
+        if s.rtc_aging != current || rtc_aging_target(s, now) != Some(target) {
+            return None;
+        }
+        // A timed-out write may have reached the chip. Invalidate before issuing it.
+        s.clock.aging_applied(now);
+        s.rtc_drift = pico_time_core::calendar_drift::CalendarDrift::new();
+        s.signal.reset();
+        reset_trim(s, ResetReason::TrimChanged);
+        s.rtc_conversion_pending = true;
+        Some(())
+    })?;
+    Some(rtc_write_locked(&mut bus, &[16, target as u8]).await)
 }
 async fn rtc_apply_conversion(bus: &SharedRtcBus, target: i8) -> bool {
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -576,7 +667,7 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
             s.rtc_osf = !ok || data[15] & 0x80 != 0;
             s.clock.rtc_calendar_sample(calendar, t);
             if calendar.is_none() {
-                reset_trim(s);
+                reset_trim(s, ResetReason::RtcUnavailable);
             }
             if let Some((rtc, gps)) = calendar.zip(s.clock.fresh_gps_calendar(t)) {
                 s.rtc_drift.observe(gps, rtc, t);
@@ -593,7 +684,7 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
                     s.rtc_osf_at_boot = data[15] & 0x80 != 0;
                 }
                 if s.rtc_aging != data[16] as i8 {
-                    reset_trim(s);
+                    reset_trim(s, ResetReason::TrimChanged);
                 }
                 s.rtc_aging = data[16] as i8;
                 s.rtc_temperature = data[17] as i8 as f32 + (data[18] >> 6) as f32 * 0.25;
@@ -618,7 +709,7 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
                     let discrepancy = calendar.map(|old| old.abs_diff(utc));
                     if discrepancy.is_none_or(|delta| delta >= RTC_SYNC_FORCE_SET_SEC) {
                         Some((
-                            s.clock.pps_epoch()? + 1,
+                            rtc::CalendarWrite::Pps { after_ns: s.clock.last_pps, epoch: utc + 1 },
                             s.clock.last_pps + s.clock.pps_period_ns() as u64,
                         ))
                     } else {
@@ -631,95 +722,46 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
                         None
                     }
                 } else if calendar.is_none() {
-                    s.clock.fresh_gps_calendar(t).map(|utc| (utc, 0))
+                    s.clock.fresh_gps_calendar(t).map(|epoch| (rtc::CalendarWrite::Coarse { epoch }, 0))
                 } else {
                     None
                 }
             });
-            if let Some((mut utc, mut due)) = set {
-                if due != 0 {
-                    let period = state(|s| s.clock.pps_period_ns() as u64);
-                    while due <= now_ns() {
-                        due += period;
-                        utc += 1;
-                    }
-                    Timer::at(Instant::from_micros(due.div_ceil(1000))).await;
-                }
-                state(|s| {
-                    s.clock.invalidate_rtc();
-                    s.signal.reset();
-                });
-                let mut verified = false;
-                if let Some(write) = rtc::encode(utc) {
-                    if rtc_write(bus, &write).await {
-                        let mut back = [0; 7];
-                        let mut status = [0; 1];
-                        if rtc_read(bus, 0, &mut back).await
-                            && rtc::decode(&back).is_some_and(|r| (r - utc).abs() <= 1)
-                            && rtc_read(bus, 15, &mut status).await
-                        {
-                            let status = timing::status_output_bits(status[0], RTC_32K_ENABLE);
-                            verified = rtc_write(bus, &[15, status & !0x80]).await;
+            if let Some((request, due)) = set {
+                if let Some((utc, verified)) = rtc_write_calendar(bus, request, due).await {
+                    state(|s| {
+                        s.rtc_osf = !verified;
+                        if verified {
+                            s.rtc_calendar_writes += 1;
+                            s.rtc_drift = pico_time_core::calendar_drift::CalendarDrift::new();
+                            s.rtc_sync_ns = Some(now_ns());
+                            next_calendar_check = now_ns().saturating_add(RTC_SYNC_INTERVAL_MS * 1_000_000);
+                            s.clock.rtc_calendar_sample(Some(utc), now_ns());
                         }
-                    }
+                    });
                 }
-                state(|s| {
-                    s.rtc_osf = !verified;
-                    if verified {
-                        s.rtc_calendar_writes += 1;
-                        s.rtc_drift = pico_time_core::calendar_drift::CalendarDrift::new();
-                        s.rtc_sync_ns = Some(now_ns());
-                        next_calendar_check = now_ns().saturating_add(RTC_SYNC_INTERVAL_MS * 1_000_000);
-                        s.clock.rtc_calendar_sample(Some(utc), now_ns());
-                    }
-                });
             }
-            let target = state(|s| {
-                if !s.rtc_conversion_pending && !s.rtc_conversion_failed {
-                    let now = now_ns();
-                    if RTC_32K_ENABLE {
-                        if !s.clock.gps_locked(now) || !s.clock.rtc_qualified(now)
-                            || !s.signal.qualified(now) || s.rtc_osf
-                        {
-                            return None;
+            let trim = state(|s| rtc_aging_target(s, now_ns()).map(|target| (target, s.rtc_aging)));
+            if let Some((target, current)) = trim {
+                if let Some(written) = rtc_begin_trim(bus, target, current).await {
+                    let mut verify = [0];
+                    let matched = written
+                        && rtc_read(bus, 16, &mut verify).await && verify[0] as i8 == target;
+                    let applied = matched && rtc_apply_conversion(bus, target).await;
+                    state(|s| {
+                        s.rtc_conversion_pending = false;
+                        s.rtc_conversion_failed = !applied;
+                        if matched {
+                            s.rtc_aging = target;
                         }
-                        RTC_TRIM.lock(|trim| trim.borrow().status(now, s.rtc_aging, s.aging_config).candidate)
-                    } else {
-                        s.clock.aging_target_with_config(now, s.rtc_aging, s.aging_config)
-                    }
-                } else {
-                    None
+                        if applied {
+                            s.rtc_aging_adjustments += 1;
+                        }
+                        s.clock.invalidate_rtc();
+                        s.signal.reset();
+                        reset_trim(s, ResetReason::TrimChanged);
+                    });
                 }
-            });
-            if let Some(target) = target {
-                // A timed-out I2C transaction may still have reached the chip.
-                // Stop trusting the old mapping before attempting any trim.
-                let current = state(|s| {
-                    s.clock.aging_applied(now_ns());
-                    s.rtc_drift = pico_time_core::calendar_drift::CalendarDrift::new();
-                    s.signal.reset();
-                    reset_trim(s);
-                    s.rtc_conversion_pending = true;
-                    s.rtc_aging
-                });
-                let mut verify = [0; 1];
-                let matched = rtc_read(bus, 16, &mut verify).await && verify[0] as i8 == current
-                    && rtc_write(bus, &[16, target as u8]).await
-                    && rtc_read(bus, 16, &mut verify).await && verify[0] as i8 == target;
-                let applied = matched && rtc_apply_conversion(bus, target).await;
-                state(|s| {
-                    s.rtc_conversion_pending = false;
-                    s.rtc_conversion_failed = !applied;
-                    if matched {
-                        s.rtc_aging = target;
-                    }
-                    if applied {
-                        s.rtc_aging_adjustments += 1;
-                    }
-                    s.clock.invalidate_rtc();
-                    s.signal.reset();
-                    reset_trim(s);
-                });
             }
         }
         Timer::after_secs(1).await;
@@ -730,12 +772,11 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
 async fn watchdog_task(mut dog: embassy_rp::watchdog::Watchdog) {
     let timeout = Duration::from_millis(WATCHDOG_TIMEOUT_MS);
     dog.start(timeout);
+    let started = now_ns();
     loop {
         Timer::after_millis((WATCHDOG_TIMEOUT_MS / 4).min(1000)).await;
         let t = now_ns();
-        // Radio startup may take time. Once running, a stalled network executor resets the board.
-        let healthy =
-            state(|s| !s.network_ready || t.saturating_sub(s.last_network_poll) < 5_000_000_000);
+        let healthy = state(|s| bridge::network_heartbeat_fresh(t, started, s.last_network_poll));
         if healthy {
             dog.feed(timeout);
         }
@@ -760,6 +801,7 @@ async fn main(spawner: Spawner) {
         s.http_port = HTTP_SERVER_PORT;
         s.ntp_request_limit = SNTP_MAX_REQUESTS_PER_SECOND;
         s.aging_config = AGING_CONFIG;
+        s.clock.rtc_frequency_interval_ns = AGING_CONFIG.sample_interval_ns();
         s.wifi_auth = WIFI_AUTH_NAME;
         s.clock.servo.set_gains(PPS_AB_ALPHA_SHIFT, PPS_AB_BETA_SHIFT);
         s.clock.holdover_policy = timing::HoldoverPolicy {

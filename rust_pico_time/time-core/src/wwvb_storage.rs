@@ -67,11 +67,17 @@ async fn latest(storage: &mut impl Storage) -> Result<Option<(usize, Record)>, (
 }
 
 pub async fn restore(storage: &mut impl Storage) -> Option<Schedule> {
-    latest(storage)
+    try_restore(storage).await.ok().flatten()
+}
+
+#[derive(Debug)]
+pub struct RestoreError;
+
+pub async fn try_restore(storage: &mut impl Storage) -> Result<Option<Schedule>, RestoreError> {
+    Ok(latest(storage)
         .await
-        .ok()
-        .flatten()
-        .map(|(_, record)| record.schedule)
+        .map_err(|()| RestoreError)?
+        .map(|(_, record)| record.schedule))
 }
 
 pub async fn save(storage: &mut impl Storage, schedule: Schedule) -> bool {

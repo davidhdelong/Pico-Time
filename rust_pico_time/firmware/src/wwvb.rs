@@ -72,14 +72,33 @@ impl Storage for Eeprom {
 #[embassy_executor::task]
 pub async fn storage_task(bus: &'static crate::SharedRtcBus) {
     let mut eeprom = Eeprom(bus);
-    if let Some(saved) = wwvb_storage::restore(&mut eeprom).await {
-        configure(saved);
-    }
+    let mut needs_restore = true;
     loop {
-        let request = SAVE_REQUEST.wait().await;
+        if needs_restore {
+            if let Ok(saved) = wwvb_storage::try_restore(&mut eeprom).await {
+                if let Some(schedule) = saved {
+                    configure(schedule);
+                }
+                needs_restore = false;
+            }
+        }
+        let request = if needs_restore {
+            match with_timeout(
+                embassy_time::Duration::from_millis(250),
+                SAVE_REQUEST.wait(),
+            )
+            .await
+            {
+                Ok(request) => request,
+                Err(_) => continue,
+            }
+        } else {
+            SAVE_REQUEST.wait().await
+        };
         let verified = wwvb_storage::save(&mut eeprom, request).await;
         if verified {
             configure(request);
+            needs_restore = false;
         }
         SAVE_RESULT.signal(verified);
     }

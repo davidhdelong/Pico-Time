@@ -1,4 +1,6 @@
 //! RTC hardware aging calibration policy; all inputs remain UTC/frequency data.
+pub const SLOPE_WINDOW: usize = 192;
+pub const SLOPE_INTERVAL_NS: u64 = 120_000_000_000;
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub enabled: bool,
@@ -26,6 +28,7 @@ impl Config {
     };
     pub fn valid(self) -> bool {
         self.max_step <= 255
+            && self.min_samples <= SLOPE_WINDOW as u32
             && self.ppm_per_lsb.is_finite()
             && self.ppm_per_lsb > 0.
             && self.max_uncertainty_ppm.is_finite()
@@ -33,5 +36,10 @@ impl Config {
     }
     pub const fn window_ns(self) -> u64 {
         self.window_seconds as u64 * 1_000_000_000
+    }
+    pub fn sample_interval_ns(self) -> u64 {
+        self.window_ns()
+            .div_ceil((SLOPE_WINDOW - 1) as u64)
+            .max(SLOPE_INTERVAL_NS)
     }
 }

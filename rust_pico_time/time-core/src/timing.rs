@@ -3,8 +3,7 @@
 use crate::NS;
 
 pub const PHASE_WINDOW: usize = 9;
-pub const SLOPE_WINDOW: usize = 192;
-pub const SLOPE_INTERVAL_NS: u64 = 120_000_000_000;
+pub use crate::aging::{SLOPE_INTERVAL_NS, SLOPE_WINDOW};
 pub const MAX_ERROR_NS: u64 = 100_000_000;
 pub const HOLDOVER_MARGIN_NS: u64 = 2_000_000;
 pub const HOLDOVER_MAX_SECONDS: u64 = 86400;
@@ -157,7 +156,10 @@ impl FrequencyFilter {
         }
     }
     pub fn observe(&mut self, now_ns: u64, phase_ns: i64) -> bool {
-        if self.count > 0 && (now_ns <= self.last_ns || now_ns - self.last_ns < SLOPE_INTERVAL_NS) {
+        self.observe_at_interval(now_ns, phase_ns, SLOPE_INTERVAL_NS)
+    }
+    pub fn observe_at_interval(&mut self, now_ns: u64, phase_ns: i64, interval_ns: u64) -> bool {
+        if self.count > 0 && (now_ns <= self.last_ns || now_ns - self.last_ns < interval_ns) {
             return false;
         }
         self.time_ns[self.index as usize] = now_ns;

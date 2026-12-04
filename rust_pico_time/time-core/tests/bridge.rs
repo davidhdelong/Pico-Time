@@ -103,3 +103,13 @@ fn stopped_producer_cannot_keep_cached_time_or_led_in_gps_lock() {
     assert_ne!(stale[1], 1);
     assert_ne!(&stale[12..16], b"GPS ");
 }
+
+#[test]
+fn watchdog_requires_a_heartbeat_even_without_wifi_association() {
+    use bridge::network_heartbeat_fresh;
+    const S: u64 = 1_000_000_000;
+    assert!(network_heartbeat_fresh(29 * S, 0, 0));
+    assert!(!network_heartbeat_fresh(30 * S, 0, 0));
+    assert!(network_heartbeat_fresh(31 * S, 0, 30 * S));
+    assert!(!network_heartbeat_fresh(35 * S, 0, 30 * S));
+}

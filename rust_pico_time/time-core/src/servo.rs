@@ -52,6 +52,8 @@ pub struct Servo {
     beta_remainder: i64,
     alpha_shift: u32,
     beta_shift: u32,
+    suspect_period_ns: u64,
+    suspect_count: u8,
 }
 impl Default for Servo {
     fn default() -> Self {
@@ -79,6 +81,8 @@ impl Servo {
             beta_remainder: 0,
             alpha_shift: ALPHA_SHIFT,
             beta_shift: BETA_SHIFT,
+            suspect_period_ns: 0,
+            suspect_count: 0,
         }
     }
     /// Capture recovery clears sample history but retains learned period/rate,
@@ -101,6 +105,9 @@ impl Servo {
     }
     pub fn gains(&self) -> (u32, u32) {
         (self.alpha_shift, self.beta_shift)
+    }
+    pub(crate) fn discard_rate_candidate(&mut self) {
+        self.suspect_count = 0;
     }
     pub fn median_ns(&self) -> u64 {
         median(self.history, self.history_count)
@@ -173,6 +180,7 @@ impl Servo {
     }
     fn update_inner(&mut self, measured: u64, fractional: bool) -> bool {
         if !(MIN_PERIOD..=MAX_PERIOD).contains(&measured) {
+            self.suspect_count = 0;
             return false;
         }
         // C records jitter before MAD rejection: a rejected physical interval
@@ -194,9 +202,28 @@ impl Servo {
         let prediction = self.period_ns as i64 + self.rate_ns_per_sec;
         self.innovation_ns = measured as i64 - prediction;
         if self.history_count >= 3 && measured.abs_diff(center) > self.threshold_ns() {
-            self.rejected = self.rejected.saturating_add(1);
-            return false;
+            if !fractional {
+                self.rejected = self.rejected.saturating_add(1);
+                return false;
+            }
+            if self.suspect_count != 0 && self.suspect_period_ns.abs_diff(measured) <= 1_000 {
+                self.suspect_count += 1;
+            } else {
+                self.suspect_period_ns = measured;
+                self.suspect_count = 1;
+            }
+            if self.suspect_count < 3 {
+                self.rejected = self.rejected.saturating_add(1);
+                return false;
+            }
+            // Start a clean baseline. PPS still has to pass normal UTC
+            // association and recovery before it can be published.
+            let rejected = self.rejected;
+            self.recover();
+            self.rejected = rejected;
+            self.valid = false;
         }
+        self.suspect_count = 0;
         self.history[self.history_index] = measured;
         self.history_index = (self.history_index + 1) % HISTORY;
         self.history_count = (self.history_count + 1).min(HISTORY);

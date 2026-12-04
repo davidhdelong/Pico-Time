@@ -117,3 +117,17 @@ fn unreadable_storage_cannot_confirm_a_save() {
     assert!(run(wwvb_storage::save(&mut chip, OVERNIGHT)));
     assert_eq!(chip.writes, [0]);
 }
+
+#[test]
+fn startup_read_error_is_distinct_from_empty_and_can_be_retried() {
+    let mut chip = Memory::blank();
+    assert_eq!(run(wwvb_storage::try_restore(&mut chip)).unwrap(), None);
+    assert!(run(wwvb_storage::save(&mut chip, OVERNIGHT)));
+    chip.read_failure = Some(1);
+    assert!(run(wwvb_storage::try_restore(&mut chip)).is_err());
+    chip.read_failure = None;
+    assert_eq!(
+        run(wwvb_storage::try_restore(&mut chip)).unwrap(),
+        Some(OVERNIGHT)
+    );
+}

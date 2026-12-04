@@ -16,7 +16,6 @@ pub struct Counters {
     pub ip_address: [u8; 4],
     pub wifi_link: bool,
     pub last_network_poll: u64,
-    pub network_ready: bool,
     pub wifi_joins: u64,
     pub wifi_join_attempts: u64,
     pub wifi_join_failures: u64,
@@ -41,7 +40,6 @@ impl Counters {
             ip_address: [0; 4],
             wifi_link: false,
             last_network_poll: 0,
-            network_ready: false,
             wifi_joins: 0,
             wifi_join_attempts: 0,
             wifi_join_failures: 0,
@@ -65,7 +63,6 @@ impl Counters {
         s.ip_address = self.ip_address;
         s.wifi_link = self.wifi_link;
         s.last_network_poll = self.last_network_poll;
-        s.network_ready = self.network_ready;
         s.wifi_joins = self.wifi_joins;
         s.wifi_join_attempts = self.wifi_join_attempts;
         s.wifi_join_failures = self.wifi_join_failures;
@@ -76,6 +73,15 @@ impl Counters {
         s.broadcast = self.broadcast;
         s.wifi_rssi = self.wifi_rssi;
         s.wifi_rssi_updated_ns = self.wifi_rssi_updated_ns;
+    }
+}
+
+/// Wi-Fi association and DHCP do not determine core-1 executor liveness.
+pub fn network_heartbeat_fresh(now: u64, startup_ns: u64, heartbeat_ns: u64) -> bool {
+    if heartbeat_ns == 0 {
+        now.saturating_sub(startup_ns) < 30_000_000_000
+    } else {
+        now.saturating_sub(heartbeat_ns) < 5_000_000_000
     }
 }
 

@@ -36,7 +36,7 @@ def settings(env):
     enabled=integer('PICO_RTC_AGING_ENABLE',1)
     invert=integer('PICO_RTC_AGING_INVERT',1)
     window=integer('PICO_RTC_AGING_WINDOW_SEC',4294967295)
-    samples=integer('PICO_RTC_AGING_MIN_SAMPLES',4294967295)
+    samples=integer('PICO_RTC_AGING_MIN_SAMPLES',192)
     step=integer('PICO_RTC_AGING_MAX_STEP',255)
     sensitivity=real('PICO_RTC_AGING_PPM_PER_LSB',positive=True)
     uncertainty=real('PICO_RTC_AGING_MAX_UNCERTAINTY_PPM')

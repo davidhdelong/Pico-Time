@@ -46,7 +46,6 @@ pub(crate) struct State {
     pub(crate) wifi_link: bool,
     pub(crate) wifi_auth: &'static str,
     pub(crate) last_network_poll: u64,
-    pub(crate) network_ready: bool,
     pub(crate) wifi_joins: u64,
     pub(crate) display_errors: u64,
     pub(crate) display_updates: u64,
@@ -146,7 +145,6 @@ impl State {
             wifi_link: false,
             wifi_auth: "WPA2_AES",
             last_network_poll: 0,
-            network_ready: false,
             wifi_joins: 0,
             display_errors: 0,
             display_updates: 0,
@@ -273,11 +271,18 @@ pub(crate) fn health(
         if aging_enabled {
             calibration_required = calibration_required.max(21_600);
         }
-        if aging_enabled && s.aging_config.valid() && !s.rtc_conversion_pending
-            && !s.rtc_conversion_failed && s.clock.gps_locked(t)
+        if aging_enabled
+            && s.aging_config.valid()
+            && !s.rtc_conversion_pending
+            && !s.rtc_conversion_failed
+            && s.clock.gps_locked(t)
         {
             calibration = if trim_ready {
-                if trim.candidate.is_some() { "Qualified" } else { "Holding trim" }
+                if trim.candidate.is_some() {
+                    "Qualified"
+                } else {
+                    "Holding trim"
+                }
             } else if trim.seconds >= u64::from(calibration_required) {
                 "Learning / uncertainty"
             } else {
@@ -294,12 +299,18 @@ pub(crate) fn health(
         s.clock.recovery.good_pulses,s.clock.continuity.residual_ns,s.clock.source_changes,error.capture_ns,error.placement_window_ns,error.placement_offset_ns,error.placement_valid,error.total_ns!=u64::MAX)?;
     out.pop();
     let learning = s.learning;
+    write!(out,",\"rtc_trim_32k_resets\":{},\"rtc_trim_32k_skipped\":{},\"rtc_trim_32k_last_reset\":\"{}\"",
+        trim.resets, trim.skipped_reports, trim.last_reset.name())?;
     write!(out,",\"frequency_learning_active\":{},\"frequency_learning_samples\":{},\"frequency_learning_switches\":{},\"frequency_learning_guard_rejections\":{},\"frequency_learning_correction_ns\":{:.3},\"frequency_learning_rmse_ns\":{:.3},\"frequency_baseline_rmse_ns\":{:.3},\"rtc_trim_32k_samples\":{},\"rtc_trim_32k_ready\":{},\"rtc_trim_32k_ppm\":",
         learning.active && quality == timing::Quality::Pps,learning.validation_samples,learning.switches,
         learning.guard_rejections,learning.correction_ns,learning.learned_rmse_ns,learning.baseline_rmse_ns,
         trim.samples,trim_ready)?;
     if let Some(ppm) = trim.ppm {
-        write!(out, "{ppm:.6},\"rtc_trim_32k_uncertainty_ppm\":{:.6}", trim.uncertainty_ppm)?;
+        write!(
+            out,
+            "{ppm:.6},\"rtc_trim_32k_uncertainty_ppm\":{:.6}",
+            trim.uncertainty_ppm
+        )?;
     } else {
         out.write_str("null,\"rtc_trim_32k_uncertainty_ppm\":null")?;
     }

@@ -5,6 +5,30 @@ use crate::{
     NS,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetReason {
+    None,
+    GpsReference,
+    RtcUnavailable,
+    SignalTimeout,
+    CaptureGap,
+    UtcDiscontinuity,
+    TrimChanged,
+}
+impl ResetReason {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::GpsReference => "GPS_REFERENCE",
+            Self::RtcUnavailable => "RTC_UNAVAILABLE",
+            Self::SignalTimeout => "SIGNAL_TIMEOUT",
+            Self::CaptureGap => "CAPTURE_GAP",
+            Self::UtcDiscontinuity => "UTC_DISCONTINUITY",
+            Self::TrimChanged => "TRIM_CHANGED",
+        }
+    }
+}
+
 /// Public fit summary. The sample ring stays on the timing core.
 #[derive(Clone, Copy)]
 pub struct TrimStatus {
@@ -14,6 +38,9 @@ pub struct TrimStatus {
     pub uncertainty_ppm: f64,
     pub ready: bool,
     pub candidate: Option<i8>,
+    pub resets: u32,
+    pub skipped_reports: u32,
+    pub last_reset: ResetReason,
 }
 impl TrimStatus {
     pub const EMPTY: Self = Self {
@@ -23,6 +50,9 @@ impl TrimStatus {
         uncertainty_ppm: 0.,
         ready: false,
         candidate: None,
+        resets: 0,
+        skipped_reports: 0,
+        last_reset: ResetReason::None,
     };
 }
 
@@ -35,6 +65,9 @@ pub struct Trim32k {
     last_capture: u64,
     last_sequence: u32,
     capture_uncertainty: f64,
+    resets: u32,
+    skipped_reports: u32,
+    last_reset: ResetReason,
 }
 impl Trim32k {
     pub const fn new() -> Self {
@@ -47,10 +80,17 @@ impl Trim32k {
             last_capture: 0,
             last_sequence: 0,
             capture_uncertainty: 0.,
+            resets: 0,
+            skipped_reports: 0,
+            last_reset: ResetReason::None,
         }
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, reason: ResetReason) {
+        if self.last_capture != 0 {
+            self.resets = self.resets.saturating_add(1);
+            self.last_reset = reason;
+        }
         self.last_capture = 0;
         self.fit.count = 0;
         self.fit.index = 0;
@@ -58,18 +98,25 @@ impl Trim32k {
         self.fit.duration_ns = 0;
     }
 
-    pub fn observe(&mut self, sequence: u32, capture: u64, utc: i64, bound: u64) {
+    pub fn skip_report(&mut self) {
+        self.skipped_reports = self.skipped_reports.saturating_add(1);
+    }
+
+    pub fn observe(&mut self, sequence: u32, capture: u64, utc: i64, bound: u64, config: Config) {
         if capture == 0 || utc <= 0 || bound == 0 || bound > 2_000_000 {
+            self.skip_report();
             return;
         }
         let reports = sequence.wrapping_sub(self.last_sequence);
-        if self.last_capture != 0
-            && (capture <= self.last_capture
+        if self.last_capture != 0 {
+            if capture <= self.last_capture
                 || !timing::edge_fresh(capture, self.last_capture, 2_500_000_000)
                 || !(1..=2).contains(&reports)
-                || (utc - self.last_utc - i64::from(reports) * NS).abs() > 2_000_000)
-        {
-            self.reset();
+            {
+                self.reset(ResetReason::CaptureGap);
+            } else if (utc - self.last_utc - i64::from(reports) * NS).abs() > 2_000_000 {
+                self.reset(ResetReason::UtcDiscontinuity);
+            }
         }
         if self.last_capture == 0 {
             self.origin_utc = utc;
@@ -84,7 +131,10 @@ impl Trim32k {
         let phase =
             utc - self.origin_utc - i64::from(sequence.wrapping_sub(self.origin_sequence)) * NS;
         let index = self.fit.index as usize;
-        if self.fit.observe(utc as u64, phase) {
+        if self
+            .fit
+            .observe_at_interval(utc as u64, phase, config.sample_interval_ns())
+        {
             self.bounds_ns[index] = bound as u32;
             if self.fit.valid {
                 let count = self.fit.count as usize;
@@ -111,14 +161,17 @@ impl Trim32k {
     }
 
     pub fn status(&self, now: u64, current: i8, config: Config) -> TrimStatus {
-        if !timing::edge_fresh(now, self.last_capture, 2_500_000_000) {
-            return TrimStatus::EMPTY;
-        }
         let mut status = TrimStatus {
-            seconds: self.fit.duration_ns / NS as u64,
-            samples: self.fit.count,
+            resets: self.resets,
+            skipped_reports: self.skipped_reports,
+            last_reset: self.last_reset,
             ..TrimStatus::EMPTY
         };
+        if !timing::edge_fresh(now, self.last_capture, 2_500_000_000) {
+            return status;
+        }
+        status.seconds = self.fit.duration_ns / NS as u64;
+        status.samples = self.fit.count;
         if !self.fit.valid || !self.capture_uncertainty.is_finite() {
             return status;
         }
