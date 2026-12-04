@@ -44,7 +44,7 @@
 #include "../../timezone_lookup.h"
 #include "../../generated/timezone_data.h"
 
-static const char *TAG = "pico-time-p4";
+static const char *TAG = "esp32-p4-time";
 static gptimer_handle_t edge_timer, read_timer;
 static uint64_t read_origin_ns, origin_bound_ns;
 static QueueHandle_t pps_queue, uart_queue;
@@ -371,7 +371,7 @@ static void start_ethernet(void) {
     esp_eth_config_t config = ETH_DEFAULT_CONFIG(mac, phy); esp_eth_handle_t eth;
     ESP_ERROR_CHECK(esp_eth_driver_install(&config, &eth));
     esp_netif_config_t nc = ESP_NETIF_DEFAULT_ETH(); esp_netif_t *netif = esp_netif_new(&nc); assert(netif);
-    ESP_ERROR_CHECK(esp_netif_set_hostname(netif, "pico-time-p4"));
+    ESP_ERROR_CHECK(esp_netif_set_hostname(netif, "esp32-p4-time"));
     ESP_ERROR_CHECK(esp_netif_attach(netif, esp_eth_new_netif_glue(eth)));
     esp_err_t timestamping=p4_hwntp_init(eth,mac,netif,now_ns);
     if(timestamping!=ESP_OK)ESP_LOGW(TAG,"MAC timestamping unavailable (%s); using socket timestamps",esp_err_to_name(timestamping));

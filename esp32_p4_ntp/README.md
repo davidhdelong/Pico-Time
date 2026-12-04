@@ -2,7 +2,7 @@
 
 PTP grandmaster operation is available on wired Ethernet and disabled by default. See [PTP architecture and configuration](PTP.md).
 
-ESP-IDF 6.1.1 firmware (application 0.15.0) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
+ESP-IDF 6.1.1 firmware (application 0.15.1) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
 The internal RMII MAC uses the onboard IP101 PHY, GPIO31 MDC, GPIO52 MDIO,
@@ -557,7 +557,7 @@ idf.py -C esp32_p4_ntp -B build-p4-l76k-rev1 -p /dev/ttyUSB_P4 flash monitor
 
 Use the actual P4 device path in place of the example. Select the receiver
 and silicon directory that matches your hardware. Its DHCP hostname is
-`pico-time-p4`; find the lease in the router or read the console's dashboard
+`esp32-p4-time`; find the lease in the router or read the console's dashboard
 URL. No mDNS `.local` name is configured.
 
 After acquisition, verify valid health JSON, `LOCKED`, fix/PPS present,

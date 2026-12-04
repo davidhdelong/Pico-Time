@@ -1,6 +1,6 @@
 # ESP32-P4 hardware-timestamped PTP
 
-Pico Time P4 firmware 0.15.0 adds an optional IEEE 1588-2008 ordinary clock on wired Ethernet. PTP is disabled for new installations. NTP and the dashboard keep their existing addresses and ports. The P4 firmware and this feature use C with ESP-IDF 6.1.1.
+ESP32-P4 Time introduced an optional IEEE 1588-2008 ordinary clock on wired Ethernet in firmware 0.15.0. PTP is disabled for new installations. NTP and the dashboard keep their existing addresses and ports. The P4 firmware and this feature use C with ESP-IDF 6.1.1.
 
 ## Timing path
 

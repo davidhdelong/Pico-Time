@@ -35,7 +35,7 @@ static _Atomic bool enabled,busy,pending_verify;
 
 static const char *update_page=
     "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-    "<title>Firmware update</title><style>body{font:16px system-ui;max-width:42em;margin:3em auto;padding:1em;background:#101820;color:#eef5fa}"
+    "<title>ESP32-P4 Time · Firmware update</title><style>body{font:16px system-ui;max-width:42em;margin:3em auto;padding:1em;background:#101820;color:#eef5fa}"
     "label{display:block;margin:1em 0}input,button{font:inherit}a{color:#8bd5ff}</style>"
     "<a href=/>Dashboard</a><h1>Firmware update</h1><p id=info>Loading device information…</p>"
     "<p>Choose the application .bin for this device. The update keeps the previous firmware for rollback. Time service will pause during reboot.</p>"
