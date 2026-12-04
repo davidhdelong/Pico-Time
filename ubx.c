@@ -136,6 +136,18 @@ bool ubx_decode_nav_pvt(const ubx_frame_t *frame, ubx_nav_pvt_t *out) {
     return true;
 }
 
+bool ubx_decode_nav_dop(const ubx_frame_t *frame, ubx_nav_dop_t *out) {
+    if (!frame || !out || frame->cls != 0x01u || frame->id != 0x04u || frame->len != 18u) {
+        return false;
+    }
+    const uint8_t *p = frame->payload;
+    *out = (ubx_nav_dop_t){
+        .pdop_100 = get_u16(p + 6), .tdop_100 = get_u16(p + 8),
+        .vdop_100 = get_u16(p + 10), .hdop_100 = get_u16(p + 12),
+    };
+    return true;
+}
+
 bool ubx_decode_tim_tp(const ubx_frame_t *frame, ubx_tim_tp_t *out) {
     if (!frame || !out || frame->cls != 0x0Du || frame->id != 0x01u || frame->len < 16u) {
         return false;

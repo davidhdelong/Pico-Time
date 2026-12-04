@@ -90,6 +90,7 @@ size_t p4_gnss_ubx_config(uint8_t *out, size_t capacity) {
     static const struct {uint32_t key, value; unsigned size;} settings[] = {
         {0x10740001,1,1}, /* UART1 UBX output */
         {0x20910007,1,1}, /* NAV-PVT every navigation epoch */
+        {0x20910039,1,1}, /* NAV-DOP UART1 */
         {0x20910016,1,1}, /* NAV-SAT UART1 */
         {0x2091017e,1,1}, /* TIM-TP UART1; validity-gated pulse correction */
         {0x30210001,1000,2}, {0x30210002,1,2}, /* 1 Hz navigation */
@@ -130,6 +131,10 @@ bool p4_gnss_diagnostics_ubx(p4_gnss_diagnostics_t *d, const ubx_frame_t *f, uin
     }
     if (ubx_decode_tim_tp(f,&pulse)) {
         d->pulse=pulse;d->pulse_ns=now;d->pulse_valid=true;++d->tim_tp_messages;
+        return true;
+    }
+    if (ubx_decode_nav_dop(f,&d->nav_dop)) {
+        d->nav_dop_ns=now;
         return true;
     }
     if (ubx_decode_nav_pvt(f,&p)) {

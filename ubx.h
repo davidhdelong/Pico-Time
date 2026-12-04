@@ -50,6 +50,10 @@ typedef struct {
 } ubx_nav_pvt_t;
 
 typedef struct {
+    uint16_t pdop_100, tdop_100, vdop_100, hdop_100;
+} ubx_nav_dop_t;
+
+typedef struct {
     uint32_t tow_ms;
     uint32_t tow_sub_ms;
     int32_t q_err;
@@ -79,6 +83,7 @@ void ubx_parser_init(ubx_parser_t *parser);
 bool ubx_parser_feed(ubx_parser_t *parser, uint8_t byte, uint64_t byte_time_ns,
                      ubx_frame_t *out);
 bool ubx_decode_nav_pvt(const ubx_frame_t *frame, ubx_nav_pvt_t *out);
+bool ubx_decode_nav_dop(const ubx_frame_t *frame, ubx_nav_dop_t *out);
 bool ubx_decode_tim_tp(const ubx_frame_t *frame, ubx_tim_tp_t *out);
 bool ubx_decode_nav_sat(const ubx_frame_t *frame, ubx_nav_sat_summary_t *out);
 

@@ -23,7 +23,8 @@ typedef struct {
 typedef struct {
     ubx_nav_sat_summary_t satellites;
     ubx_tim_tp_t pulse;
-    uint64_t satellite_ns, pulse_ns, dop_ns;
+    ubx_nav_dop_t nav_dop;
+    uint64_t satellite_ns, pulse_ns, dop_ns, nav_dop_ns;
     uint32_t nav_sat_messages, tim_tp_messages, gsa_messages, gsv_messages;
     double hdop, pdop, vdop;
     bool dop_valid, hdop_valid, satellite_valid, pulse_valid;

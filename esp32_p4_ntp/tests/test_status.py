@@ -54,6 +54,8 @@ int main(void) {
  gnss_diagnostics.satellites=(ubx_nav_sat_summary_t){.total=24,.used=12,.gps_total=8,.gps_used=4};
  gnss_diagnostics.pulse_valid=true;gnss_diagnostics.pulse_ns=fake_now-100000000;
  gnss_diagnostics.pulse.q_err=-1234;gnss_diagnostics.tim_tp_messages=6;
+ gnss_diagnostics.nav_dop_ns=fake_now-100000000;
+ gnss_diagnostics.nav_dop=(ubx_nav_dop_t){.pdop_100=178,.hdop_100=95,.vdop_100=150,.tdop_100=83};
  int n=build_health_body_unlocked(body,sizeof(body));if(n<0||n>=(int)sizeof(body))return 1;puts(body);
  fake_now+=4000000000;build_health_body_unlocked(body,sizeof(body));puts(body);
  for(unsigned i=1;i<=120;++i) {
@@ -61,6 +63,7 @@ int main(void) {
   if(!p4_clock_utc(&clock_state,1795000000+i,(uint64_t)i*1000000000+100000000))return 2;
  }
  fake_now=120500000000ULL;navigation_ns=position_ns=fake_now-100000000;receiver_configured=true;
+ gnss_diagnostics.dop_valid=true;gnss_diagnostics.pdop=1.8;gnss_diagnostics.dop_ns=navigation_ns;
  build_health_body_unlocked(body,sizeof(body));puts(body);
  clock_state.rtc.present=clock_state.rtc.calendar_valid=clock_state.rtc.epoch_valid=true;
  clock_state.rtc.calendar_ns=clock_state.rtc.edge_ns=clock_state.rtc.reference_ns=120400000000ULL;
@@ -96,6 +99,11 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
                     'generated/timezone_data.c', '-lm', '-o', str(exe)], cwd=root, check=True)
     rows = [json.loads(line) for line in subprocess.check_output([str(exe)], text=True).splitlines()]
     nav, stale, locked, holdover, unavailable, stable, expired = rows
+    assert nav['dop_valid'] and nav['hdop_valid'] and nav['vdop_valid'] and nav['tdop_valid']
+    assert [nav[k] for k in ('pdop','hdop','vdop','tdop')]==[1.78,.95,1.5,.83]
+    assert not any(stale[k] for k in ('dop_valid','hdop_valid','vdop_valid','tdop_valid'))
+    assert locked['dop_valid'] and locked['pdop']==1.8
+    assert not any(locked[k] for k in ('hdop_valid','vdop_valid','tdop_valid'))
     assert all(r['ntp_broadcast_sent']==4 and r['ntp_broadcast_errors']==1 for r in rows)
     assert nav['rtc_trim_test_ppm'] is None and nav['rtc_trim_test_uncertainty_ppm'] is None
     assert nav['rtc_aging_enabled'] is True and nav['rtc_aging_pending'] is False

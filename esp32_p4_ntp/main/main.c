@@ -685,6 +685,24 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     bool constellation_valid=satellite_valid && (P4_GNSS_UBX ||
         !timing_edge_fresh(now,diagnostics.gsv[5].updated_ns,10000000000ULL));
     bool dop_valid=diagnostics.dop_valid && timing_edge_fresh(now,diagnostics.dop_ns,3000000000ULL);
+    bool hdop_valid=dop_valid && diagnostics.hdop_valid;
+    bool vdop_valid=hdop_valid;
+    bool tdop_valid=false;
+    double tdop=0;
+    if (P4_GNSS_UBX && gps.fix && nav_fresh &&
+        timing_edge_fresh(now,diagnostics.nav_dop_ns,3000000000ULL)) {
+        const ubx_nav_dop_t *dop=&diagnostics.nav_dop;
+        if (dop->pdop_100) {
+            diagnostics.pdop=dop->pdop_100/100.0;
+            dop_valid=true;
+        }
+        hdop_valid=dop->hdop_100>0;
+        vdop_valid=dop->vdop_100>0;
+        tdop_valid=dop->tdop_100>0;
+        diagnostics.hdop=dop->hdop_100/100.0;
+        diagnostics.vdop=dop->vdop_100/100.0;
+        tdop=dop->tdop_100/100.0;
+    }
     bool pulse_valid=diagnostics.pulse_valid && timing_edge_fresh(now,diagnostics.pulse_ns,3000000000ULL);
     const char *pulse_state=!P4_GNSS_UBX?"NOT_APPLICABLE":pulse_active?"APPLIED":
         !pulse_valid?"NO_DATA":(diagnostics.pulse.flags&16)?"RECEIVER_INVALID":
@@ -820,6 +838,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         "\"gnss_message_age_ms\":%lld,\"gnss_latency_us\":%u,\"gnss_association_window_us\":%u,"
         "\"gnss_association_samples\":%u,\"gnss_association_rejected\":%llu,\"gnss_association_learned\":%s,"
         "\"position_valid\":%s,\"latitude\":%.7f,\"longitude\":%.7f,\"dop_valid\":%s,\"hdop_valid\":%s,\"pdop\":%.2f,\"hdop\":%.2f,\"vdop\":%.2f,"
+        "\"vdop_valid\":%s,\"tdop_valid\":%s,\"tdop\":%.2f,"
         "\"satellite_details_valid\":%s,\"satellite_used_valid\":%s,\"satellite_constellations_valid\":%s,\"satellites_visible\":%u,\"satellites_used\":%u,"
         "\"gps_visible\":%u,\"gps_used\":%u,\"galileo_visible\":%u,\"galileo_used\":%u,\"beidou_visible\":%u,\"beidou_used\":%u,"
         "\"glonass_visible\":%u,\"glonass_used\":%u,\"qzss_visible\":%u,\"qzss_used\":%u,\"sbas_visible\":%u,\"sbas_used\":%u,"
@@ -838,8 +857,9 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         "\"rtc_sqw_edges\":%u,\"rtc_sqw_pin_level\":%d,\"rtc_sqw_queue_drops\":%u,\"rtc_input\":\"32KHZ\",\"rtc_32k_reports\":%u,\"rtc_32k_queue_drops\":%u,\"rtc_32k_pin_level\":%d,\"rtc_32k_epoch_valid\":%s,\"rtc_32k_alignment_samples\":%u,\"rtc_32k_capture_bound_ns\":%llu,\"rtc_32k_epoch_fraction_ns\":%lld}",
         message_age==UINT64_MAX ? -1LL : (long long)message_age,(unsigned)(association_latency/1000),(unsigned)(association_window/1000),
         (unsigned)association_samples,(unsigned long long)association_rejected,association_samples>=8?"true":"false",
-        located?"true":"false",gps.latitude,gps.longitude,dop_valid?"true":"false",dop_valid && diagnostics.hdop_valid?"true":"false",
+        located?"true":"false",gps.latitude,gps.longitude,dop_valid?"true":"false",hdop_valid?"true":"false",
         diagnostics.pdop,diagnostics.hdop,diagnostics.vdop,
+        vdop_valid?"true":"false",tdop_valid?"true":"false",tdop,
         satellite_valid?"true":"false",satellite_used_valid?"true":"false",constellation_valid?"true":"false",satellites.total,satellites.used,
         satellites.gps_total,satellites.gps_used,satellites.galileo_total,satellites.galileo_used,satellites.beidou_total,satellites.beidou_used,
         satellites.glonass_total,satellites.glonass_used,satellites.qzss_total,satellites.qzss_used,satellites.sbas_total,satellites.sbas_used,

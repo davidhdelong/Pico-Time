@@ -78,6 +78,8 @@ int main(void) {
     ubx_parser_t parser;ubx_parser_init(&parser);bool decoded=false;
     for(size_t i=0;i<n;++i)decoded=ubx_parser_feed(&parser,cfg[i],i,&frame);
     assert(decoded&&frame.cls==6&&frame.id==0x8a&&frame.payload[1]==1);
+    const uint8_t nav_dop_uart1[] = {0x39,0x00,0x91,0x20,1};
+    assert(!memcmp(frame.payload+14,nav_dop_uart1,sizeof(nav_dop_uart1)));
     assert(frame.payload[frame.len-1]==0); /* final setting: UTC time grid */
     frame=(ubx_frame_t){.cls=5,.id=1,.len=2,.payload={6,0x8a}};
     bool accepted=false;assert(p4_gnss_config_ack(&frame,&accepted)&&accepted);

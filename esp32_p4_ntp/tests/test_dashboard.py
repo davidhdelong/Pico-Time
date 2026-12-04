@@ -22,6 +22,12 @@ vm.createContext(context);vm.runInContext(SCRIPT,context);
 (async()=>{
  await new Promise(r=>setImmediate(r));
  assert.equal(elements.overviewstate.textContent,'GPS locked');
+ assert.equal(elements.tdop.textContent,'Unavailable');
+ Object.assign(data,{dop_valid:true,hdop_valid:true,vdop_valid:true,tdop_valid:true,pdop:1.78,hdop:.95,vdop:1.5,tdop:.83});
+ timers.clear();await context.poll();
+ assert.equal(elements.dop.textContent,'1.78 / 0.95 / 1.50');
+ assert.equal(elements.tdop.textContent,'0.83');
+ data.tdop_valid=false;timers.clear();await context.poll();assert.equal(elements.tdop.textContent,'Unavailable');
  assert.equal(elements.adev0.textContent,'50.123');assert.equal(elements.adevunit0.textContent,'ppb');assert.equal(elements.adev1.textContent,'5.250');assert.equal(elements.adev2.textContent,'Warming');assert.match(elements.adevterms2.textContent,/231 s/);
  timers.clear();data.frequency_source='ADAPTIVE_SLOW';await context.poll();assert.equal(elements.disciplinebadge.textContent,'Adaptive · smooth');
  timers.clear();data.frequency_source='ADAPTIVE_FAST';await context.poll();assert.equal(elements.disciplinebadge.textContent,'Adaptive · track');

@@ -1,6 +1,6 @@
 # ESP32-P4 PoE Ethernet NTP server
 
-ESP-IDF port (application 0.13.3) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
+ESP-IDF port (application 0.13.5) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
 The internal RMII MAC uses the onboard IP101 PHY, GPIO31 MDC, GPIO52 MDIO,
@@ -117,8 +117,10 @@ UBX NAV-SAT supplies visible/used constellation counts. TIM-TP reports week,
 TOW, signed quantization error in picoseconds, flags and reference metadata;
 valid GPS-locked UTC forecasts can correct their uniquely matched next PPS
 (0.8.0+); invalid, stale, unlocked or mismatched corrections are ignored.
-TIM-TP never qualifies UTC. NAV-PVT
-supplies PDOP, not HDOP. L76K GSA supplies DOP and complete, ordered GSV cycles
+TIM-TP never qualifies UTC. UBX NAV-DOP supplies PDOP, HDOP, VDOP and TDOP.
+NAV-PVT supplies fallback PDOP when NAV-DOP is unavailable. The dashboard
+shows Time DOP when a fresh UBX fix and a valid TDOP reading are present.
+L76K GSA supplies PDOP, HDOP and VDOP, and complete, ordered GSV cycles
 supply visible satellite totals. Incomplete/stale cycles are excluded; mixed GN
 totals take precedence over overlapping individual talkers. NMEA talker counts
 are not per-satellite deduplication across signal bands; GP may include SBAS.
@@ -184,17 +186,16 @@ Every 16 accepted intervals form an averaged training block. A rolling window
 of up to 32 blocks fits frequency versus elapsed sample time. After at least
 eight blocks, each one-second forecast is scored against the next PPS interval
 **before** that interval enters training, alongside the actual alpha-beta
-one-step forecast. Sixty-four fresh validation samples and at least 10% lower
-mean squared prediction error are required before a learned contribution is
-allowed. This normally takes at least about 3¼ minutes of qualified observations;
-training restarts after source loss or a clock fault. It may remain on the
-baseline indefinitely when learning does not help.
+one-step forecast. With 64 fresh validation samples, learning engages after
+30 consecutive accepted PPS updates with more than a 15% reduction in mean
+squared prediction error. It disengages after 30 consecutive updates with
+a reduction of 5% or less. Training restarts after source loss or a clock fault.
 
 Only 25% of the learned prediction difference is applied, limited to ±2 ppm
-(2,000 ns per nominal second), and its ramp toward an active correction is limited to 25 ns per accepted
-interval. Returning to the baseline removes the model contribution immediately;
-the existing UTC continuity/slew logic still protects served time. An implausible model, excessive drift, poor validation, a large
-prediction miss or source loss removes the contribution. GPS still determines
+(2,000 ns per nominal second). Normal transitions ramp the correction by at
+most 25 ns per accepted interval, including the return to zero. A failed
+guard, invalid model or source loss removes the correction immediately.
+GPS still determines
 phase and epoch; the model cannot promote stratum, replace missing PPS, extend
 RTC holdover or lower uncertainty. Any difference from the baseline period is
 added to the conservative frequency/age uncertainty allowance. RTC 32k

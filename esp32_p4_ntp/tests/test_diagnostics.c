@@ -48,6 +48,13 @@ int main(void) {
     assert(d.pulse_valid && d.pulse.q_err==-1 && d.pulse.week==4 && d.pulse.flags==3);
     f.len=15;assert(!p4_gnss_diagnostics_ubx(&d,&f,3000000000));
     assert(d.tim_tp_messages==1);
+    f=(ubx_frame_t){.cls=1,.id=4,.len=18,
+        .payload={[6]=156,[8]=85,[10]=42,[11]=1,[12]=98}};
+    assert(p4_gnss_diagnostics_ubx(&d,&f,2500000000ULL));
+    assert(d.nav_dop_ns==2500000000ULL && d.nav_dop.pdop_100==156 &&
+        d.nav_dop.tdop_100==85 && d.nav_dop.vdop_100==298 && d.nav_dop.hdop_100==98);
+    f.len=17;
+    assert(!p4_gnss_diagnostics_ubx(&d,&f,3000000000ULL) && d.nav_dop_ns==2500000000ULL);
     char line[192];
     sentence("GPGSA,A,3,04,05,,09,12,,,,,,,,1.8,1.0,1.5",line);
     assert(p4_gnss_diagnostics_nmea(&d,line,3000000000));
