@@ -976,7 +976,8 @@ static esp_err_t health_handler(httpd_req_t *req) {
     if (result != ESP_OK) __atomic_add_fetch(&http_errors, 1, __ATOMIC_RELAXED);
     return result;
 }
-static p4_history_t timing_history;
+static p4_history_t *timing_history;
+static bool timing_history_psram;
 static SemaphoreHandle_t history_mutex;
 
 static void history_task(void *arg) {
@@ -1003,7 +1004,7 @@ static void history_task(void *arg) {
         xSemaphoreGive(state_mutex);
         uint32_t second = (uint32_t)(esp_timer_get_time() / 1000000);
         xSemaphoreTake(history_mutex, portMAX_DELAY);
-        p4_history_observe(&timing_history, second, gps, rtc, phase_valid,
+        p4_history_observe(timing_history, second, gps, rtc, phase_valid,
             phase_ns < UINT32_MAX ? (uint32_t)phase_ns : UINT32_MAX,
             age_ms < UINT32_MAX ? (uint32_t)age_ms : UINT32_MAX, events);
         xSemaphoreGive(history_mutex);
@@ -1027,20 +1028,27 @@ static esp_err_t history_handler(httpd_req_t *req) {
     }
 
     p4_history_minute_t page[P4_HISTORY_PAGE];
-    size_t count;
-    xSemaphoreTake(history_mutex, portMAX_DELAY);
-    uint32_t next = p4_history_page(&timing_history, before, page, &count);
-    xSemaphoreGive(history_mutex);
+    size_t count = 0;
+    uint32_t next = 0;
+    if (timing_history) {
+        xSemaphoreTake(history_mutex, portMAX_DELAY);
+        next = p4_history_page(timing_history, before, page, &count);
+        xSemaphoreGive(history_mutex);
+    }
 
     static char body[3072];
     unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     int length = snprintf(body, sizeof(body),
-        "{\"next_before\":%u,\"retention_minutes\":%u,"
+        "{\"next_before\":%u,\"retention_minutes\":%u,\"history_memory\":\"%s\","
+        "\"psram_total_bytes\":%zu,\"psram_free_bytes\":%zu,"
         "\"heap_free_bytes\":%zu,\"heap_min_free_bytes\":%zu,\"heap_largest_block_bytes\":%zu,"
         "\"columns\":[\"uptime_min\",\"samples\",\"gps_samples\",\"rtc_available_samples\","
         "\"phase_samples\",\"peak_phase_ns\",\"max_message_age_ms\","
         "\"phase_reset_calls\",\"stability_resets\",\"reference_invalidations\",\"capture_faults\"],\"rows\":[",
-        (unsigned)next, P4_HISTORY_MINUTES, heap_caps_get_free_size(caps),
+        (unsigned)next, timing_history ? P4_HISTORY_MINUTES : 0,
+        timing_history_psram ? "PSRAM" : timing_history ? "internal" : "none",
+        heap_caps_get_total_size(MALLOC_CAP_SPIRAM), heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        heap_caps_get_free_size(caps),
         heap_caps_get_minimum_free_size(caps), heap_caps_get_largest_free_block(caps));
     if (length < 0 || (size_t)length >= sizeof(body))
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "History response too large");
@@ -1141,7 +1149,11 @@ void app_main(void) {
     start_rtc(); start_gnss();
     history_mutex = xSemaphoreCreateMutex();
     assert(history_mutex);
-    assert(xTaskCreate(history_task, "timing-history", 2048, NULL, 2, NULL) == pdPASS);
+    timing_history = heap_caps_calloc(1, sizeof(*timing_history), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    timing_history_psram = timing_history != NULL;
+    if (!timing_history) timing_history = heap_caps_calloc(1, sizeof(*timing_history), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (timing_history)
+        assert(xTaskCreate(history_task, "timing-history", 2048, NULL, 2, NULL) == pdPASS);
     assert(xTaskCreate(serial_status_task,"serial-status",8192,NULL,3,NULL)==pdPASS);
     start_ethernet();
     assert(xTaskCreate(ntp_task, "ntp-server", 6144, NULL, 10, NULL) == pdPASS);

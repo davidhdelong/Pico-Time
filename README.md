@@ -5,7 +5,7 @@
 L76K and UBX builds. Review the Rust hardware validation status before flashing.
 
 The **ESP32-P4 PoE timing appliance** has separate L76K and UBX builds.
-Firmware **0.15.1** uses ESP-IDF 6.1.1 and serves NTP with hardware
+Firmware **0.15.2** uses ESP-IDF 6.1.1 and serves NTP with hardware
 Ethernet timestamps and interleaved mode. It captures GNSS PPS in hardware
 and can use the DS3231 32.768 kHz output on GPIO2 for calibrated holdover
 and automatic aging trim. The dashboard shows GPS-referenced Allan deviation

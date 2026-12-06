@@ -22,6 +22,7 @@
 #define RX_DEPTH 16
 #define HISTORY_POINTS 1440
 #define WEEK_POINTS 168
+#define WEEK_MINUTES (WEEK_POINTS * 60)
 #define FAST_POINTS 60
 #define HISTORY_PAGE 60
 #define TS_FUTURE_NS 50000
@@ -51,7 +52,12 @@ typedef struct {
     int32_t phase_ns, frequency_ppb;
     bool phase_valid, holdover;
 } history_t;
-typedef struct {history_t minute[HISTORY_POINTS], hour[WEEK_POINTS];} long_history_t;
+typedef struct {
+    uint32_t minute_capacity;
+    bool in_psram;
+    history_t hour[WEEK_POINTS];
+    history_t minute[];
+} long_history_t;
 typedef struct {
     p4_ptp_reference_t ref;
     uint64_t bound, uncertainty, holdover_ns, last_election;
@@ -65,7 +71,7 @@ typedef struct {
     p4_ptp_state_t state;
     uint8_t accuracy;
     role_t role;
-    bool map_valid, phase_statistics, history_extended;
+    bool map_valid, phase_statistics, history_extended, history_psram;
     uint8_t grandmaster[8], port[10];
     p4_ptp_peer_t peers[P4_PTP_PEERS];
     stats_t stats;
@@ -76,7 +82,7 @@ static struct {
     p4_ptp_leap_t leap;
     public_t published;
     QueueHandle_t queue;
-    SemaphoreHandle_t lock;
+    SemaphoreHandle_t lock, history_lock;
     TaskHandle_t worker;
     esp_eth_handle_t eth;
     uint8_t local[6], id[8];
@@ -89,7 +95,7 @@ static struct {
     uint16_t revision;
     history_t fast[FAST_POINTS];
     long_history_t *history;
-    uint32_t fast_tick, history_tick, week_tick;
+    uint32_t fast_tick, history_first, history_tick, week_tick;
 } ptp;
 
 static const char *const storage = "ptp";
@@ -311,6 +317,20 @@ static void clock_quality(public_t *p, const p4_ptp_config_t *c, const p4_ptp_le
     }
 }
 
+static long_history_t *allocate_history(void) {
+    long_history_t *history = heap_caps_calloc(1, sizeof(*history) + WEEK_MINUTES * sizeof(history_t),
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (history) {
+        history->in_psram = true;
+        history->minute_capacity = WEEK_MINUTES;
+    } else {
+        history = heap_caps_calloc(1, sizeof(*history) + HISTORY_POINTS * sizeof(history_t),
+                                   MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (history) history->minute_capacity = HISTORY_POINTS;
+    }
+    return history;
+}
+
 static void record_history(history_t *dst, uint32_t tick, const public_t *p) {
     *dst = (history_t){.tick=tick, .phase_ns=(int32_t)p->ref.phase_ns, .phase_valid=p->ref.phase_valid,
         .phase_rms=p->phase_rms, .cross_ns=p->map_valid ? (uint32_t)p->bound : UINT32_MAX,
@@ -352,15 +372,17 @@ static void service(void *unused) {
         cfg = __atomic_load_n(&ptp.generation, __ATOMIC_ACQUIRE);
         xSemaphoreGive(ptp.lock);
         if (c.enabled != history_requested) {
-            long_history_t *allocated = c.enabled ? heap_caps_calloc(1, sizeof(*allocated), MALLOC_CAP_8BIT) : NULL;
-            xSemaphoreTake(ptp.lock, portMAX_DELAY);
+            long_history_t *allocated = c.enabled ? allocate_history() : NULL;
+            xSemaphoreTake(ptp.history_lock, portMAX_DELAY);
             long_history_t *retired = ptp.history;
             ptp.history = allocated;
-            ptp.history_tick = ptp.week_tick = 0;
-            xSemaphoreGive(ptp.lock);
+            ptp.history_first = ptp.history_tick = ptp.week_tick = ptp.fast_tick = 0;
+            memset(ptp.fast, 0, sizeof(ptp.fast));
+            xSemaphoreGive(ptp.history_lock);
             free(retired);
             history_requested = c.enabled;
             p.history_extended = allocated != NULL;
+            p.history_psram = allocated && allocated->in_psram;
         }
         uint64_t now = ptp.now();
         uint32_t net = __atomic_load_n(&ptp.network_gen, __ATOMIC_ACQUIRE);
@@ -537,23 +559,26 @@ static void service(void *unused) {
         p.stats.queue_peak = __atomic_load_n(&ptp.queue_peak, __ATOMIC_RELAXED);
         p.stats.link_resets = __atomic_load_n(&ptp.link_resets, __ATOMIC_RELAXED);
         uint32_t second = (uint32_t)(now / NS);
-        xSemaphoreTake(ptp.lock, portMAX_DELAY);
-        if (p4_ptp_enabled() && second != ptp.fast_tick) {
+        if (p4_ptp_enabled() && second != ptp.fast_tick &&
+            xSemaphoreTake(ptp.history_lock, 0) == pdTRUE) {
             ptp.fast_tick = second;
             record_history(&ptp.fast[second % FAST_POINTS], second, &p);
             uint32_t minute = second / 60;
             if (ptp.history && minute && ptp.history_tick != minute) {
+                if (!ptp.history_first) ptp.history_first = minute;
                 ptp.history_tick = minute;
-                record_history(&ptp.history->minute[minute % HISTORY_POINTS], minute, &p);
+                record_history(&ptp.history->minute[minute % ptp.history->minute_capacity], minute, &p);
                 uint32_t hour = minute / 60;
-                if (hour && ptp.week_tick != hour) {
+                if (!ptp.history->in_psram && hour && ptp.week_tick != hour) {
                     ptp.week_tick = hour;
                     record_history(&ptp.history->hour[hour % WEEK_POINTS], hour, &p);
                 }
             }
+            xSemaphoreGive(ptp.history_lock);
             p.stack_bytes = uxTaskGetStackHighWaterMark(NULL);
-            p.free_heap = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+            p.free_heap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         }
+        xSemaphoreTake(ptp.lock, portMAX_DELAY);
         ptp.published = p;
         xSemaphoreGive(ptp.lock);
         /* Rate-bound RX wakeups even with a permanently full queue. */
@@ -582,7 +607,8 @@ void p4_ptp_init(esp_eth_handle_t eth, bool supported,
     esp_chip_info(&chip);
     ptp.revision = chip.revision;
     ptp.lock = xSemaphoreCreateMutex();
-    if (!ptp.lock) return;
+    ptp.history_lock = xSemaphoreCreateMutex();
+    if (!ptp.lock || !ptp.history_lock) return;
     storage_read();
     ptp.supported = supported && esp_eth_ioctl(eth, ETH_CMD_G_MAC_ADDR, ptp.local) == ESP_OK;
     if (!ptp.supported) return;
@@ -739,7 +765,8 @@ static esp_err_t status_get(httpd_req_t *req) {
         "\"role\":\"%s\",\"local_clock_identity\":\"%s\",\"port_number\":1,\"grandmaster_identity\":%s%s%s,"
         "\"ptp_version\":2,\"domain\":%" PRIu32 ",\"transport\":\"L2\",\"delay_mechanism\":\"E2E\",\"two_step\":true,\"silicon_revision\":%u,"
         "\"pps_output_supported\":false,\"external_emac_capture_supported\":false,\"hardware_clock_steered\":false,"
-        "\"extended_history_available\":%s,\"hardware_timestamp_resolution_ns\":%s,\"management_get_supported\":true,"
+        "\"extended_history_available\":%s,\"extended_history_memory\":\"%s\",\"week_history_resolution_seconds\":%s,"
+        "\"hardware_timestamp_resolution_ns\":%s,\"management_get_supported\":true,"
         "\"clock_class\":%s,\"clock_accuracy\":%s,\"offset_scaled_log_variance\":%s,\"steps_removed\":%s,"
         "\"ptp_timescale\":true,\"current_utc_offset\":%s,\"current_utc_offset_valid\":%s,"
         "\"utc_offset_source\":%s,\"utc_offset_expires_utc\":%s,"
@@ -748,7 +775,8 @@ static esp_err_t status_get(httpd_req_t *req) {
         boolean(p4_ptp_enabled()), boolean(ptp.supported), boolean(__atomic_load_n(&ptp.link,__ATOMIC_ACQUIRE)),
         state_names[p.state], role_names[p.role], local, strcmp(gm,"0000000000000000") ? "\"" : "",
         strcmp(gm,"0000000000000000") ? gm : "null", strcmp(gm,"0000000000000000") ? "\"" : "",
-        p.domain, ptp.revision, boolean(p.history_extended), num(resolution,increment,increment != 0), advertised ? "248" : "null", num(accuracy,p.accuracy,advertised), advertised ? "65535" : "null",
+        p.domain, ptp.revision, boolean(p.history_extended), p.history_psram ? "PSRAM" : p.history_extended ? "internal" : "none",
+        p.history_psram ? "60" : p.history_extended ? "3600" : "null", num(resolution,increment,increment != 0), advertised ? "248" : "null", num(accuracy,p.accuracy,advertised), advertised ? "65535" : "null",
         advertised ? "0" : "null", num(offset,p.offset,p.offset && p.map_valid),
         boolean(p.offset && p.map_valid), p.offset && p.map_valid ?
             (p.offset_from_gnss ? "\"GNSS\"" : "\"MANUAL\"") : "null",
@@ -828,37 +856,57 @@ static esp_err_t peers_get(httpd_req_t *req) {
     return httpd_resp_sendstr_chunk(req,NULL);
 }
 static esp_err_t history_get(httpd_req_t *req) {
-    char query[32], requested[12];
-    uint32_t minutes = 60;
-    if (httpd_req_get_url_query_str(req,query,sizeof(query)) == ESP_OK &&
-        httpd_query_key_value(query,"minutes",requested,sizeof(requested)) == ESP_OK) {
-        char *end;
-        unsigned long m = strtoul(requested,&end,10);
-        if (*end || (m != 1 && m != 15 && m != 60 && m != 1440 && m != 10080))
-            return bad(req,"400 Bad Request","{\"error\":\"Use minutes=1,15,60,1440,10080\"}");
-        minutes = (uint32_t)m;
+    char query[64], requested[12], *tail;
+    uint32_t minutes = 60, before = UINT32_MAX;
+    if (httpd_req_get_url_query_len(req)) {
+        if (httpd_req_get_url_query_str(req,query,sizeof(query)) != ESP_OK)
+            return bad(req,"400 Bad Request","{\"error\":\"Invalid history query\"}");
+        if (httpd_query_key_value(query,"minutes",requested,sizeof(requested)) == ESP_OK) {
+            unsigned long m = strtoul(requested,&tail,10);
+            if (*tail || (m != 1 && m != 15 && m != 60 && m != 1440 && m != WEEK_MINUTES))
+                return bad(req,"400 Bad Request","{\"error\":\"Use minutes=1,15,60,1440,10080\"}");
+            minutes = (uint32_t)m;
+        }
+        if (httpd_query_key_value(query,"before",requested,sizeof(requested)) == ESP_OK) {
+            errno = 0;
+            unsigned long end = strtoul(requested,&tail,10);
+            if (requested[0] < '0' || requested[0] > '9' || *tail || errno || end == 0 || end >= UINT32_MAX)
+                return bad(req,"400 Bad Request","{\"error\":\"Invalid history cursor\"}");
+            before = (uint32_t)end;
+        }
     }
     history_t page[HISTORY_PAGE];
     size_t count = 0;
-    uint32_t step_seconds = minutes == 1 ? 1 : minutes == 10080 ? 3600 : 60;
-    if (ptp.lock) {
-        xSemaphoreTake(ptp.lock,portMAX_DELAY);
+    uint32_t step_seconds = minutes == 1 ? 1 : 60;
+    if (ptp.history_lock) {
+        xSemaphoreTake(ptp.history_lock,portMAX_DELAY);
         const history_t *ring = NULL;
-        uint32_t end = 0, capacity = 0;
-        if (step_seconds == 1) {ring = ptp.fast; end = ptp.fast_tick; capacity = FAST_POINTS;}
-        else if (ptp.history && step_seconds == 3600) {
-            ring = ptp.history->hour; end = ptp.week_tick; capacity = WEEK_POINTS;
+        uint32_t latest = 0, capacity = 0, first_record = 1;
+        if (step_seconds == 1) {ring = ptp.fast; latest = ptp.fast_tick; capacity = FAST_POINTS;}
+        else if (ptp.history && minutes == WEEK_MINUTES && !ptp.history->in_psram) {
+            step_seconds = 3600;
+            ring = ptp.history->hour; latest = ptp.week_tick; capacity = WEEK_POINTS;
         } else if (ptp.history) {
-            ring = ptp.history->minute; end = ptp.history_tick; capacity = HISTORY_POINTS;
+            ring = ptp.history->minute; latest = ptp.history_tick; capacity = ptp.history->minute_capacity;
+            first_record = ptp.history_first;
         }
         uint32_t range = minutes * 60 / step_seconds;
+        uint32_t end = (before-1) / step_seconds;
+        if (end > latest) end = latest;
         uint32_t first = end >= range ? end - range + 1 : 1;
-        uint32_t step = (range + HISTORY_PAGE - 1) / HISTORY_PAGE;
-        for (uint32_t t = first; ring && t <= end && count < HISTORY_PAGE; t += step) {
-            history_t point = ring[t % capacity];
-            if (point.tick == t) page[count++] = point;
+        uint32_t oldest = latest >= capacity && capacity ? latest - capacity + 1 : 1;
+        if (first < oldest) first = oldest;
+        if (first < first_record) first = first_record;
+        if (ring && first <= end) {
+            uint32_t step = (end-first+HISTORY_PAGE) / HISTORY_PAGE;
+            /* Anchor downsampling at the newest sample in the requested window. */
+            first += (end-first) % step;
+            for (uint32_t t = first; t <= end && count < HISTORY_PAGE; t += step) {
+                history_t point = ring[t % capacity];
+                if (point.tick == t) page[count++] = point;
+            }
         }
-        xSemaphoreGive(ptp.lock);
+        xSemaphoreGive(ptp.history_lock);
     }
     httpd_resp_set_type(req,"application/json");
     if (httpd_resp_sendstr_chunk(req,"[") != ESP_OK) return ESP_FAIL;

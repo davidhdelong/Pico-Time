@@ -75,7 +75,18 @@ The antenna and input corrections subtract their sum from the shared PPS measure
 | GET /api/ptp/history?minutes=60 | Bounded snapshots for 1, 15, 60, 1,440, or 10,080 minutes |
 | POST /api/ptp/stats/reset | Authenticated reset with an empty body |
 
-Unavailable measurements are JSON null. The web UI distinguishes the measured EMAC rate conversion from the applied hardware frequency correction, which is zero. The 1-minute ring samples each second and the 24-hour ring samples each minute. Up to 60 points are copied out and serialized per response. The firmware has no seven-day or secondary PPS history.
+Unavailable measurements are JSON null. The web UI distinguishes the measured EMAC rate conversion from the applied hardware frequency correction, which is zero. The one-minute ring samples each second and stays in internal RAM. On rev3 with
+PSRAM, the extended ring retains seven days of one-minute samples. The NTP
+history ring also uses PSRAM and retains its existing 24-hour window.
+Without PSRAM, the PTP ring retains 24 hours of minute samples and seven days
+of hourly samples if the internal allocation succeeds. Extended PTP history is
+freed on disable. All history is volatile.
+
+The dashboard downsamples long PTP views to at most 60 points per response.
+Use GET /api/ptp/history?minutes=60&before=<uptime_seconds> to read previous
+one-hour windows at their stored resolution. The before timestamp is exclusive.
+The PTP status API identifies the history allocation and seven-day sampling interval.
+GET /api/history reports the NTP history allocation and total and free PSRAM.
 
 The priority-7 unpinned PTP worker sits below the existing priority-18 PPS, priority-17 RTC capture, priority-12 GNSS and priority-10 NTP tasks. The Ethernet RX task copies bounded frames and timestamps into a 16-entry queue without blocking. The worker handles up to four frames per pass and replies to at most 32 Delay_Req messages per second. Disabled mode removes the multicast filter and sleeps the worker. Timing measurements and chart rendering stay outside the PPS interrupt path.
 

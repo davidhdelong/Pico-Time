@@ -22,6 +22,7 @@ python3 esp32_p4_ntp/tests/test_update_dashboard.py
 python3 esp32_p4_ntp/tests/test_upload_tool.py
 python3 esp32_p4_ntp/tests/test_hwntp_adapter.py
 python3 esp32_p4_ntp/tests/test_ptp_adapter.py
+python3 esp32_p4_ntp/tests/test_ptp_history.py
 
 python3 esp32_p4_ntp/tests/test_counter_adapter.py
 

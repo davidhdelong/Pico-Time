@@ -20,15 +20,22 @@ esac
 mkdir -p "$build_dir"
 # Required on existing build trees as well: SDK defaults do not override a
 # cached disabled value. Flash erase/OTA confirmation must not mask UART RX.
-python3 - "$build_dir/sdkconfig.hwntp" <<'PY'
+python3 - "$build_dir/sdkconfig.hwntp" "$silicon" <<'PY'
 from pathlib import Path
 import sys
 p = Path(sys.argv[1])
 if p.exists():
     required = {"CONFIG_UART_ISR_IN_IRAM", "CONFIG_ETH_TRANSMIT_MUTEX",
                 "CONFIG_PCNT_ISR_IRAM_SAFE", "CONFIG_PCNT_CTRL_FUNC_IN_IRAM"}
+    replace = set(required)
+    if sys.argv[2] == "rev3":
+        required.update({"CONFIG_SPIRAM", "CONFIG_SPIRAM_USE_CAPS_ALLOC",
+                         "CONFIG_SPIRAM_SPEED_80M", "CONFIG_SPIRAM_IGNORE_NOTFOUND"})
+        replace.update(required | {"CONFIG_SPIRAM_USE_MEMMAP", "CONFIG_SPIRAM_USE_MALLOC",
+                                   "CONFIG_SPIRAM_SPEED_20M", "CONFIG_SPIRAM_SPEED_200M",
+                                   "CONFIG_SPIRAM_SPEED_250M"})
     lines = [line for line in p.read_text().splitlines()
-             if not any(line.startswith(key + "=") or line == "# " + key + " is not set" for key in required)]
+             if not any(line.startswith(key + "=") or line == "# " + key + " is not set" for key in replace)]
     p.write_text("\n".join(lines + [key + "=y" for key in sorted(required)]) + "\n")
 PY
 idf.py -C "$project_root/esp32_p4_ntp" -B "$build_dir" \

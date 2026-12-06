@@ -2,7 +2,7 @@
 
 PTP grandmaster operation is available on wired Ethernet and disabled by default. See [PTP architecture and configuration](PTP.md).
 
-ESP-IDF 6.1.1 firmware (application 0.15.1) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
+ESP-IDF 6.1.1 firmware (application 0.15.2) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
 The internal RMII MAC uses the onboard IP101 PHY, GPIO31 MDC, GPIO52 MDIO,
@@ -341,8 +341,9 @@ Live checks covered GPS/PPS lock, RTC qualification, MAC timestamps, chrony
 interleaving, and NTP service during repeated history requests. [Espressif chip revision configuration](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_hw_support/port/esp32p4/Kconfig.hw_support).
 
 Outputs live under `build-p4-<receiver>-<silicon>-idf6.1.1/`. Defaults use DIO, 40 MHz,
-a conservative 4 MB flash layout, no PSRAM, and no credential files. The
-timezone database remains in flash. Larger physical flash does not need to
+a conservative 4 MB flash layout and no credential files. The rev3 build uses
+PSRAM for diagnostic history when available. Timing-critical allocations stay
+in internal RAM, and the timezone database stays in flash. Larger physical flash does not need to
 be enabled for this layout.
 Each directory contains `pico_time_p4.bin` (application, USB offset **0x20000**) and
 `pico_time_p4.factory.bin` (merged bootloader/partition/application image for

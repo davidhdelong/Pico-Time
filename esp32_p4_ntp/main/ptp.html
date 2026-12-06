@@ -43,7 +43,7 @@ canvas{display:block;width:100%;height:120px}.chart-label{color:var(--muted);fon
 const node=id=>document.getElementById(id);
 const labels={
 last_pps_ns:'Last PPS (monotonic ns)',last_gnss_utc_seconds:'Last GNSS UTC second',clock_class:'Advertised clock class',
-hardware_timestamp_resolution_ns:'EMAC tick (ns)',management_get_supported:'Read-only PTP management',clock_accuracy:'Clock accuracy code',hardware_timestamp_resolution_ns:'EMAC timestamp increment (ns)',gnss_phase_ns:'GNSS phase error (ns)',filtered_phase_ns:'Filtered phase (ns)',
+extended_history_memory:'History memory',week_history_resolution_seconds:'Seven-day sample interval (s)',hardware_timestamp_resolution_ns:'EMAC tick (ns)',management_get_supported:'Read-only PTP management',clock_accuracy:'Clock accuracy code',hardware_timestamp_resolution_ns:'EMAC timestamp increment (ns)',gnss_phase_ns:'GNSS phase error (ns)',filtered_phase_ns:'Filtered phase (ns)',
 phase_rms_ns:'RMS phase error (ns)',phase_peak_to_peak_ns:'Peak-to-peak phase (ns)',local_clock_identity:'Local clock identity',
 grandmaster_identity:'Grandmaster identity',current_utc_offset:'TAI − UTC (s)',emac_correlation_ppb:'EMAC rate conversion (ppb)',
 uncertainty_ns:'Estimated uncertainty (ns)',cross_timestamp_uncertainty_ns:'Cross-timestamp uncertainty (ns)',
@@ -121,7 +121,7 @@ async function update(){
   rows('clock',{local_clock_identity:s.local_clock_identity,port_number:s.port_number,ptp_version:s.ptp_version,domain:s.domain,transport:s.transport,
    delay_mechanism:s.delay_mechanism,two_step:s.two_step,ptp_timescale:s.ptp_timescale,current_utc_offset:s.current_utc_offset,
    current_utc_offset_valid:s.current_utc_offset_valid,utc_offset_source:s.utc_offset_source,time_traceable:s.time_traceable,frequency_traceable:s.frequency_traceable,
-   time_source:s.time_source,hardware_timestamp_resolution_ns:s.hardware_timestamp_resolution_ns,management_get_supported:s.management_get_supported,silicon_revision:s.silicon_revision,pps_output_supported:s.pps_output_supported,hardware_timestamp_resolution_ns:s.hardware_timestamp_resolution_ns});
+   time_source:s.time_source,hardware_timestamp_resolution_ns:s.hardware_timestamp_resolution_ns,management_get_supported:s.management_get_supported,silicon_revision:s.silicon_revision,pps_output_supported:s.pps_output_supported,extended_history_memory:s.extended_history_memory,week_history_resolution_seconds:s.week_history_resolution_seconds});
   rows('stats',stats);
   node('peers').replaceChildren(...(peers.length?peers.map(p=>{
    const line=document.createElement('p');line.textContent=p.grandmaster_identity+' · port '+p.port_identity+
