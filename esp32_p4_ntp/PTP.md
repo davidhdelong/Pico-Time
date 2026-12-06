@@ -1,6 +1,6 @@
 # ESP32-P4 hardware-timestamped PTP
 
-ESP32-P4 Time introduced an optional IEEE 1588-2008 ordinary clock on wired Ethernet in firmware 0.15.0. PTP is disabled for new installations. NTP and the dashboard keep their existing addresses and ports. The P4 firmware and this feature use C with ESP-IDF 6.1.1.
+ESP32-P4 Time introduced an optional IEEE 1588-2008 ordinary clock on wired Ethernet in firmware 0.15.0. Firmware 0.15.3 adds PTP 2.1 (IEEE 1588-2019) wire support for the same Layer 2 E2E grandmaster profile. PTP is disabled for new installations. NTP and the dashboard keep their existing addresses and ports. The P4 firmware and this feature use C with ESP-IDF 6.1.1.
 
 ## Timing path
 
@@ -25,6 +25,7 @@ The P4 pre-3.0 and 3.x builds are separate. Hardware support uses the SDK's SOC_
 The appliance uses a local Layer 2 E2E profile. The requested 125 ms default is outside the IEEE 1588-2008 Annex J Delay Request-Response default profile's 0.5–2 second Sync range. For devices restricted to that profile, use log_sync 0 or −1 and log_announce 1, and verify the full profile during interoperability testing. See the [UNH InterOperability Laboratory profile summary](https://www.iol.unh.edu/sites/default/files/knowledgebase/1588/ptp_overview.pdf#page=8).
 
 - PTPv2 over IEEE 802.3 Layer 2, EtherType 0x88F7, multicast MAC 01:1B:19:00:00:00, two-step Sync and E2E delay requests and responses.
+- The transmit version applies to all outbound messages, including delay and management replies. The port accepts PTP 2.0 and 2.1 frames in its configured domain and profile (transportSpecific 0 in 2.0, SDO ID 0 in 2.1). Clients that require 2.0 headers should use the 2.0 transmit setting. PTP 2.1 support covers this profile's existing messages and excludes optional authentication, peer-delay profiles, and gPTP. [IEEE 1588-2019 changes](https://sagroups.ieee.org/1588/wp-content/uploads/sites/144/2020/04/IEEE-1588-2019-changes.pdf)
 - The stable clock identity inserts ff:fe into the permanent Ethernet MAC. The single port number is 1.
 - Automatic mode initially listens. Up to eight foreign sources are tracked by port identity. Two distinct, advancing Announce sequences qualify a source. Election compares priority 1, clock class, accuracy, variance, priority 2 and grandmaster identity. Candidates for the same foreign grandmaster favor the shorter path and then the port identity. A better source places the local port in passive state while GNSS continues to discipline the clock.
 - Grandmaster-only mode uses the locally qualified reference. Select distinct domains or automatic mode for multiple potential providers. This is a single-port E2E implementation. Read-only PTP Management GET handles DEFAULT_DATA_SET, TIME_PROPERTIES_DATA_SET and PORT_DATA_SET. Queries must target the exact local clock and port. The response is unicast and limited to four messages per second. Unsupported GET IDs return a management error. SET, COMMAND and unicast negotiation do not change clock configuration.
@@ -49,6 +50,7 @@ Open **PTP** from the appliance navigation. Saves and statistics resets require 
 |---|---:|---|
 | enabled | 0 | 0 or 1 |
 | automatic | 1 | 0 grandmaster only, 1 automatic |
+| minor_version | 0 | 0 sends PTP 2.0, 1 sends PTP 2.1 |
 | domain | 0 | 0–127 |
 | priority1, priority2 | 128, 100 | 0–255 |
 | log_sync | −3 | −3 to 1, base-2 seconds |
@@ -63,6 +65,12 @@ Open **PTP** from the appliance navigation. Saves and statistics resets require 
 | utc_offset, utc_valid_until | 0, 0 | Clear both, or supply 19–99 s and a Unix UTC expiry |
 
 The antenna and input corrections subtract their sum from the shared PPS measurement when PTP is enabled. Changing the combined correction causes both protocols to reacquire the reference. TX correction adds to the TX timestamp and RX correction subtracts from the RX timestamp. Apply corrections based on measured path delays. Configuration is persisted before it takes effect.
+
+On upgrade, the previous PTP settings are loaded with transmit version 2.0.
+Select **PTP 2.1** under **Transmit version** to opt in. Saving a changed
+configuration persists it in NVS and restarts PTP qualification. The original
+configuration record is retained for firmware rollback. The status API
+reports `ptp_version` (major) and `ptp_minor_version` (minor).
 
 | Endpoint | Purpose |
 |---|---|
@@ -93,5 +101,15 @@ The priority-7 unpinned PTP worker sits below the existing priority-18 PPS, prio
 ## Validation and deferred work
 
 Run the internal suites with bash esp32_p4_ntp/tools/test.sh. PTP tests cover UTC/TAI arithmetic, invalid and expired metadata, leap directions and rollover, wire encoding and parsing, configuration, foreign master qualification and expiry, and holdover states. The adapter harness exercises the actual Sync/Follow_Up and Delay_Req/Delay_Resp paths against simulated descriptor timestamps, including missing and stale timestamps, generation changes, and link loss.
+
+On the UBX rev3 appliance, the 0.15.3 OTA image confirmed its boot slot and
+preserved the existing grandmaster configuration. During the PTP 2.1 check,
+the firmware counted 65 hardware TX timestamps with matching Follow_Up
+messages and 14 hardware RX timestamps with matching Delay_Resp messages.
+Timestamp error and drop counters did not increase. NTP returned stratum 1
+GPS replies and continued broadcasting. The appliance was returned to its
+previous 2.0 transmit mode after the check. These observations came from the
+appliance's counters. Client conformance and physical time transfer accuracy
+remain to be measured.
 
 Build with ESP-IDF tag v6.1.1 (commit 051e4c4eb20346e043cdd47bc388fde75ff8af63) and esp32_p4_ntp/tools/build.sh for the appropriate receiver and silicon family. The SDK version is included in the artifact directory name. UDP PTP, signaling and management writes, multiport/transparent-clock behavior, secondary GNSS, and precision hardware PPS output are deferred. Hardware timestamp behavior, interoperability, holdover performance and physical accuracy need independent validation. No external clients, switches, or other devices were configured for this implementation.

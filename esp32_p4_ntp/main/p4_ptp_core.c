@@ -20,6 +20,7 @@ p4_ptp_config_t p4_ptp_defaults(void) {
 
 bool p4_ptp_config_valid(const p4_ptp_config_t *c) {
     return (unsigned)c->enabled <= 1 && (unsigned)c->automatic <= 1 &&
+           (unsigned)c->minor_version <= 1 &&
            (unsigned)c->domain <= 127 && (unsigned)c->priority1 <= 255 &&
            (unsigned)c->priority2 <= 255 && c->log_sync >= -3 && c->log_sync <= 1 &&
            c->log_announce >= -1 && c->log_announce <= 2 &&
@@ -113,6 +114,11 @@ void p4_ptp_encode_stamp(uint8_t b[10], p4_ptp_stamp_t stamp) {
     for (unsigned i = 0; i < 4; ++i) b[9-i] = (uint8_t)(stamp.nanoseconds >> (i * 8));
 }
 
+static bool supported_header(uint8_t type, uint8_t version, uint8_t minor_sdo_id) {
+    /* The port shares SDO 0 with the IEEE 1588-2008 transportSpecific 0 profile. */
+    return !(type >> 4) && (version == 0x02 || (version == 0x12 && minor_sdo_id == 0));
+}
+
 bool p4_ptp_parse(const uint8_t *f, size_t size, const uint8_t mac[6], uint8_t domain,
                   struct ptp_header_s *h) {
     if (size < 14 + sizeof(*h) || p4_ptp_get16(f + 12) != P4_PTP_ETHERTYPE ||
@@ -120,7 +126,7 @@ bool p4_ptp_parse(const uint8_t *f, size_t size, const uint8_t mac[6], uint8_t d
         memcmp(f + 6, mac, 6) == 0) return false;
     memcpy(h, f + 14, sizeof(*h));
     size_t length = p4_ptp_get16(h->messagelength);
-    if (h->version != 2 || h->domain != domain || h->messagetype >> 4 ||
+    if (!supported_header(h->messagetype, h->version, h->reserved1) || h->domain != domain ||
         length < sizeof(*h) || length > size - 14 || !p4_ptp_get16(h->sourceportindex))
         return false;
     switch (h->messagetype) {
@@ -137,7 +143,9 @@ bool p4_ptp_parse(const uint8_t *f, size_t size, const uint8_t mac[6], uint8_t d
 
 void p4_ptp_header(struct ptp_header_s *h, uint8_t type, size_t size,
                    const p4_ptp_config_t *cfg, const uint8_t id[8], uint16_t seq) {
-    *h = (struct ptp_header_s){.messagetype = type, .version = 2, .domain = cfg->domain};
+    *h = (struct ptp_header_s){
+        .messagetype = type, .version = (uint8_t)(2 | (cfg->minor_version << 4)), .domain = cfg->domain,
+    };
     p4_ptp_put16(h->messagelength, (uint16_t)size);
     memcpy(h->sourceidentity, id, 8);
     p4_ptp_put16(h->sourceportindex, 1);
@@ -151,6 +159,7 @@ void p4_ptp_header(struct ptp_header_s *h, uint8_t type, size_t size,
     case PTP_MSGTYPE_DELAY_RESP: h->controlfield = 3; h->logmessageinterval = cfg->log_delay; break;
     default: h->controlfield = 5; h->logmessageinterval = cfg->log_announce; break;
     }
+    if (cfg->minor_version) h->controlfield = 0; /* IEEE 1588-2019 Layer 2 */
 }
 
 void p4_ptp_announce(struct ptp_announce_s *m, const p4_ptp_config_t *c,
@@ -280,7 +289,8 @@ size_t p4_ptp_management_reply(const uint8_t *message, size_t length, const p4_p
     /* Permit zero-filled GET data for clients that reserve the dataset size.
      * Allow a single TLV and require a query addressed to this exact clock. */
     if (length < DATA || length > P4_PTP_MANAGEMENT_REPLY_MAX ||
-        message[0] != P4_PTP_MANAGEMENT || message[1] != 2 || message[4] != cfg->domain ||
+        message[0] != P4_PTP_MANAGEMENT || !supported_header(message[0], message[1], message[5]) ||
+        message[4] != cfg->domain ||
         p4_ptp_get16(message + 2) != length || message[ACTION] != GET || message[ACTION + 1] ||
         memcmp(message + TARGET, local->identity, 8) != 0 ||
         p4_ptp_get16(message + TARGET + 8) != 1 ||
@@ -324,7 +334,7 @@ size_t p4_ptp_management_reply(const uint8_t *message, size_t length, const p4_p
         data[21] = (uint8_t)cfg->announce_timeout;
         data[22] = (uint8_t)cfg->log_sync;
         data[23] = 1; /* E2E */
-        data[25] = 2;
+        data[25] = (uint8_t)(2 | (cfg->minor_version << 4));
         size = 26;
         break;
     default:
@@ -336,7 +346,7 @@ size_t p4_ptp_management_reply(const uint8_t *message, size_t length, const p4_p
     p4_ptp_header(&header, P4_PTP_MANAGEMENT, DATA + size, cfg, local->identity,
                   p4_ptp_get16(message + 30));
     header.flags[0] = 4; /* unicastFlag */
-    header.controlfield = 4;
+    if (!cfg->minor_version) header.controlfield = 4;
     header.logmessageinterval = 0x7f;
     memcpy(reply, &header, sizeof(header));
     memcpy(reply + TARGET, message + 20, 10); /* Request sourcePortIdentity. */

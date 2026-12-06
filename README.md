@@ -5,7 +5,7 @@
 L76K and UBX builds. Review the Rust hardware validation status before flashing.
 
 The **ESP32-P4 PoE timing appliance** has separate L76K and UBX builds.
-Firmware **0.15.2** uses ESP-IDF 6.1.1 and serves NTP with hardware
+Firmware **0.15.3** uses ESP-IDF 6.1.1 and serves NTP with hardware
 Ethernet timestamps and interleaved mode. It captures GNSS PPS in hardware
 and can use the DS3231 32.768 kHz output on GPIO2 for calibrated holdover
 and automatic aging trim. The dashboard shows GPS-referenced Allan deviation
@@ -13,9 +13,10 @@ and retains up to 24 hours of timing summaries in RAM. An opt-in build also send
 authenticated OTA with rollback.
 
 The firmware also supports a hardware-timestamped, two-step Layer 2 PTP
-grandmaster with end-to-end delay measurement. PTP shares the GNSS-disciplined
-clock with NTP and is disabled by default. When enabled, it requires a valid
-TAI–UTC offset before serving time. [P4 wiring, builds, and OTA](esp32_p4_ntp/README.md) · [PTP configuration and test status](esp32_p4_ntp/PTP.md)
+grandmaster with end-to-end delay measurement. Choose PTP 2.0 (default) or
+PTP 2.1 in the PTP page. Both versions share the GNSS-disciplined clock with
+NTP. PTP is disabled by default and requires a valid TAI–UTC offset before
+serving time. [P4 wiring, builds, and OTA](esp32_p4_ntp/README.md) · [PTP configuration and test status](esp32_p4_ntp/PTP.md)
 
 ## Deprecated C firmware for Pico 2 W
 

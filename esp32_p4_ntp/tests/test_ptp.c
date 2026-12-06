@@ -74,6 +74,25 @@ static void frames_and_bmca(void) {
     assert(!p4_ptp_parse(frame,77,mac,0,&header));
     assert(!p4_ptp_parse(frame,sizeof(frame),mac,1,&header));
     frame[14] |= 0x10;assert(!p4_ptp_parse(frame,sizeof(frame),mac,0,&header));frame[14] &= 0x0f;
+    assert(header.version==0x02 && announce.header.controlfield==5);
+    c.minor_version=1;
+    assert(p4_ptp_config_valid(&c));
+    p4_ptp_announce(&announce,&c,&other,UINT16_MAX,37,0x3c,true);
+    assert(announce.header.version==0x12 && announce.header.controlfield==0);
+    memcpy(frame+14,&announce,sizeof(announce));
+    assert(p4_ptp_parse(frame,sizeof(frame),mac,0,&header) && header.version==0x12);
+    frame[19]=1;
+    assert(!p4_ptp_parse(frame,sizeof(frame),mac,0,&header));
+    frame[19]=0;
+    frame[15]=0x22;
+    assert(!p4_ptp_parse(frame,sizeof(frame),mac,0,&header));
+    frame[15]=0x11;
+    assert(!p4_ptp_parse(frame,sizeof(frame),mac,0,&header));
+    c.minor_version=2;
+    assert(!p4_ptp_config_valid(&c));
+    c.minor_version=-1;
+    assert(!p4_ptp_config_valid(&c));
+    c.minor_version=1;
     p4_ptp_election_t table={0};
     assert(p4_ptp_foreign(&table,&announce,100,3,own.identity));
     assert(!p4_ptp_foreign(&table,&announce,110,3,own.identity)); /* Duplicate cannot qualify. */
@@ -93,7 +112,7 @@ static void frames_and_bmca(void) {
 }
 
 static void management(void) {
-    const p4_ptp_config_t c = p4_ptp_defaults();
+    p4_ptp_config_t c = p4_ptp_defaults();
     const p4_ptp_dataset_t local = {.identity={2,3,4,0xff,0xfe,5,6,7},.priority1=128,
         .priority2=100,.clock_class=248,.accuracy=0x29,.variance=0xffff};
     const uint8_t requester[10] = {8,9,10,0xff,0xfe,11,12,13,0,3};
@@ -138,6 +157,15 @@ static void management(void) {
     assert(p4_ptp_management_reply(get,54,&c,&local,P4_PTP_PORT_MASTER,37,0x3c,true,out)==60);
     assert(p4_ptp_get16(out+48)==2 && p4_ptp_get16(out+50)==8 &&
            p4_ptp_get16(out+52)==6 && p4_ptp_get16(out+54)==0xc001);
+    get[1]=0x12;
+    p4_ptp_put16(get+52,0x2004);
+    assert(p4_ptp_management_reply(get,54,&c,&local,P4_PTP_PORT_MASTER,37,0x3c,true,out)==80);
+    assert(out[1]==0x02 && out[32]==4 && out[79]==0x02);
+    c.minor_version=1;
+    assert(p4_ptp_management_reply(get,54,&c,&local,P4_PTP_PORT_MASTER,37,0x3c,true,out)==80);
+    assert(out[1]==0x12 && out[32]==0 && out[79]==0x12);
+    get[5]=1;
+    assert(!p4_ptp_management_reply(get,54,&c,&local,P4_PTP_PORT_MASTER,37,0x3c,true,out));
 }
 
 static void states(void) {

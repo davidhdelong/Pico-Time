@@ -66,6 +66,7 @@ typedef struct {
     int32_t mac_frequency_ppb;
     int offset, flags;
     uint32_t domain;
+    int32_t minor_version;
     int64_t utc_offset_expiry;
     bool offset_from_gnss;
     p4_ptp_state_t state;
@@ -106,8 +107,19 @@ static void storage_read(void) {
     if (nvs_open(storage, NVS_READONLY, &nvs) != ESP_OK) return;
     saved_config_t saved = {0};
     size_t len = sizeof(saved);
-    if (nvs_get_blob(nvs, "config", &saved, &len) == ESP_OK && len == sizeof(saved) &&
-        saved.version == CFG_VERSION && p4_ptp_config_valid(&saved.config)) ptp.config = saved.config;
+    if (nvs_get_blob(nvs, "config_v2", &saved, &len) == ESP_OK && len == sizeof(saved) &&
+        saved.version == CFG_VERSION && p4_ptp_config_valid(&saved.config)) {
+        ptp.config = saved.config;
+    } else {
+        /* Leave the original blob available to the previous OTA image. */
+        len = sizeof(saved);
+        const size_t legacy_size = offsetof(saved_config_t, config) + offsetof(p4_ptp_config_t, minor_version);
+        if (nvs_get_blob(nvs, "config", &saved, &len) == ESP_OK && len == legacy_size &&
+            saved.version == CFG_VERSION) {
+            saved.config.minor_version = 0;
+            if (p4_ptp_config_valid(&saved.config)) ptp.config = saved.config;
+        }
+    }
     saved_leap_t leap = {0};
     len = sizeof(leap);
     if (nvs_get_blob(nvs, "utc", &leap, &len) == ESP_OK && len == sizeof(leap) && leap.version == CFG_VERSION &&
@@ -423,6 +435,7 @@ static void service(void *unused) {
         p.uncertainty = UINT64_MAX;
         p.role = c.enabled ? LISTENING : DISABLED;
         p.domain = (uint32_t)c.domain;
+        p.minor_version = c.minor_version;
         if (run && filter && active(net, cfg)) {
             if (now >= next_map) {
                 p4_hwntp_cross_observe(&map);
@@ -610,6 +623,7 @@ void p4_ptp_init(esp_eth_handle_t eth, bool supported,
     ptp.history_lock = xSemaphoreCreateMutex();
     if (!ptp.lock || !ptp.history_lock) return;
     storage_read();
+    ptp.published.minor_version = ptp.config.minor_version;
     ptp.supported = supported && esp_eth_ioctl(eth, ETH_CMD_G_MAC_ADDR, ptp.local) == ESP_OK;
     if (!ptp.supported) return;
     p4_ptp_identity(ptp.local, ptp.id);
@@ -628,7 +642,7 @@ void p4_ptp_init(esp_eth_handle_t eth, bool supported,
 #define CONFIG_FIELDS(X) \
     X(enabled) X(automatic) X(domain) X(priority1) X(priority2) X(log_sync) X(log_announce) \
     X(announce_timeout) X(log_delay) X(antenna_ns) X(input_ns) X(tx_ns) X(rx_ns) \
-    X(holdover_s) X(max_error_ns) X(utc_offset)
+    X(holdover_s) X(max_error_ns) X(utc_offset) X(minor_version)
 
 static esp_err_t json_response(httpd_req_t *req, const char *json) {
     httpd_resp_set_type(req, "application/json");
@@ -714,13 +728,7 @@ static esp_err_t config_put(httpd_req_t *req) {
         return bad(req,"409 Conflict","{\"error\":\"Hardware timestamping unavailable\"}");
     if (changed) {
         saved_config_t saved = {.version=CFG_VERSION,.config=cfg};
-        nvs_handle_t nvs;
-        esp_err_t err = nvs_open(storage, NVS_READWRITE, &nvs);
-        if (err == ESP_OK) {
-            err = nvs_set_blob(nvs, "config", &saved, sizeof(saved));
-            if (err == ESP_OK) err = nvs_commit(nvs);
-            nvs_close(nvs);
-        }
+        esp_err_t err = storage_save("config_v2", &saved, sizeof(saved));
         if (err != ESP_OK) return bad(req,"500 Internal Server Error","{\"error\":\"Configuration could not be saved\"}");
         xSemaphoreTake(ptp.lock, portMAX_DELAY);
         apply_config(&cfg);
@@ -763,7 +771,7 @@ static esp_err_t status_get(httpd_req_t *req) {
     snprintf(json, sizeof(json),
         "{\"enabled\":%s,\"hardware_timestamping\":%s,\"ethernet_link\":%s,\"state\":\"%s\","
         "\"role\":\"%s\",\"local_clock_identity\":\"%s\",\"port_number\":1,\"grandmaster_identity\":%s%s%s,"
-        "\"ptp_version\":2,\"domain\":%" PRIu32 ",\"transport\":\"L2\",\"delay_mechanism\":\"E2E\",\"two_step\":true,\"silicon_revision\":%u,"
+        "\"ptp_version\":2,\"ptp_minor_version\":%" PRId32 ",\"domain\":%" PRIu32 ",\"transport\":\"L2\",\"delay_mechanism\":\"E2E\",\"two_step\":true,\"silicon_revision\":%u,"
         "\"pps_output_supported\":false,\"external_emac_capture_supported\":false,\"hardware_clock_steered\":false,"
         "\"extended_history_available\":%s,\"extended_history_memory\":\"%s\",\"week_history_resolution_seconds\":%s,"
         "\"hardware_timestamp_resolution_ns\":%s,\"management_get_supported\":true,"
@@ -775,7 +783,7 @@ static esp_err_t status_get(httpd_req_t *req) {
         boolean(p4_ptp_enabled()), boolean(ptp.supported), boolean(__atomic_load_n(&ptp.link,__ATOMIC_ACQUIRE)),
         state_names[p.state], role_names[p.role], local, strcmp(gm,"0000000000000000") ? "\"" : "",
         strcmp(gm,"0000000000000000") ? gm : "null", strcmp(gm,"0000000000000000") ? "\"" : "",
-        p.domain, ptp.revision, boolean(p.history_extended), p.history_psram ? "PSRAM" : p.history_extended ? "internal" : "none",
+        p.minor_version, p.domain, ptp.revision, boolean(p.history_extended), p.history_psram ? "PSRAM" : p.history_extended ? "internal" : "none",
         p.history_psram ? "60" : p.history_extended ? "3600" : "null", num(resolution,increment,increment != 0), advertised ? "248" : "null", num(accuracy,p.accuracy,advertised), advertised ? "65535" : "null",
         advertised ? "0" : "null", num(offset,p.offset,p.offset && p.map_valid),
         boolean(p.offset && p.map_valid), p.offset && p.map_valid ?

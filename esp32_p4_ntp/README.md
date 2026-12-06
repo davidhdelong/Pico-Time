@@ -1,8 +1,10 @@
 # ESP32-P4 PoE Ethernet timing appliance
 
-PTP grandmaster operation is available on wired Ethernet and disabled by default. See [PTP architecture and configuration](PTP.md).
+Hardware-timestamped PTP grandmaster operation is available on wired Ethernet.
+The PTP page offers PTP 2.0 and 2.1 for the same Layer 2, two-step, end-to-end
+profile. PTP is disabled by default. [PTP architecture and configuration](PTP.md)
 
-ESP-IDF 6.1.1 firmware (application 0.15.2) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
+ESP-IDF 6.1.1 firmware (application 0.15.3) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
 The internal RMII MAC uses the onboard IP101 PHY, GPIO31 MDC, GPIO52 MDIO,
@@ -107,7 +109,8 @@ points over its first 294 seconds. All 30 NTP checks returned GPS stratum 1
 with zero new capture faults, timestamp fallbacks or send errors.
 
 NTP uses MAC RX/TX timestamps when its MAC-to-UTC mapping is qualified,
-with interleaved NTP and software fallback. It is not a PTP grandmaster.
+with interleaved NTP and software fallback. PTP uses the same UTC timebase
+and requires hardware timestamps for timing packets.
 Capture/timer resolution is not an absolute UTC accuracy certification;
 physical accuracy and network asymmetry require independent measurement.
 
@@ -359,8 +362,8 @@ required settings in an existing build configuration.
 ## Hardware packet timestamps and interleaved NTP (0.4.0+)
 
 The P4 configures the Ethernet MAC's experimental IEEE 1588 timestamp
-API for all receive frames and hardware transmit capture. **It does not serve
-PTP**, and requires no additional GPS/RTC wires. IPv4 unicast NTP requests use
+API for all receive frames and hardware transmit capture. NTP and PTP share
+the MAC timestamp engine and require no additional GPS/RTC wires. IPv4 unicast NTP requests use
 a bounded Ethernet-to-NTP queue, preserving the driver receive timestamp.
 DHCP, ARP, HTTP and other traffic retain the normal esp-netif/lwIP path.
 The standard UDP/123 listener remains as fallback for packets that are not

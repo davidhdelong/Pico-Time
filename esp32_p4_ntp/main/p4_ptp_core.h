@@ -24,6 +24,7 @@ typedef struct {
     int32_t antenna_ns, input_ns, tx_ns, rx_ns, holdover_s, max_error_ns;
     int32_t utc_offset;
     uint32_t utc_valid_until;
+    int32_t minor_version;
 } p4_ptp_config_t;
 
 typedef struct {

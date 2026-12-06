@@ -49,6 +49,7 @@ grandmaster_identity:'Grandmaster identity',current_utc_offset:'TAI − UTC (s)'
 uncertainty_ns:'Estimated uncertainty (ns)',cross_timestamp_uncertainty_ns:'Cross-timestamp uncertainty (ns)',
 holdover_seconds:'Holdover (s)',remaining_holdover_seconds:'Qualified holdover remaining (s)',
 silicon_revision:'Silicon revision code',pps_output_supported:'Precision PPS output supported',utc_valid_until:'UTC offset expiry (Unix seconds)',
+ptp_version:'PTP version',minor_version:'Transmit version',
 log_sync:'Log₂ Sync interval',log_announce:'Log₂ Announce interval',log_delay:'Log₂ minimum Delay_Req interval',
 antenna_ns:'Antenna cable delay (ns)',input_ns:'PPS input delay (ns)',tx_ns:'TX path correction (ns)',rx_ns:'RX path correction (ns)',
 holdover_s:'Maximum holdover (s)',max_error_ns:'Maximum qualified uncertainty (ns)',utc_offset:'Manual TAI − UTC (s, 0 clears)',
@@ -58,7 +59,8 @@ const shown=value=>value==null?'—':typeof value==='boolean'?(value?'Yes':'No')
 function rows(id,data){const dl=node(id),children=[];for(const [k,v] of Object.entries(data)){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label(k);dd.textContent=shown(v);children.push(dt,dd);}dl.replaceChildren(...children);}
 async function get(path,options){const res=await fetch('/api/ptp/'+path,{cache:'no-store',...options});const data=await res.json();if(!res.ok)throw Error(data.error||res.statusText);return data;}
 const fields=[
- ['enabled',0,1,['Disabled','Enabled']],['automatic',0,1,['Grandmaster only','Automatic election']],['domain',0,127],
+ ['enabled',0,1,['Disabled','Enabled']],['automatic',0,1,['Grandmaster only','Automatic election']],
+ ['minor_version',0,1,['PTP 2.0 (IEEE 1588-2008)','PTP 2.1 (IEEE 1588-2019)']],['domain',0,127],
  ['priority1',0,255],['priority2',0,255],['log_sync',-3,1],['log_announce',-1,2],['announce_timeout',2,10],['log_delay',0,4],
  ['antenna_ns',0,100000],['input_ns',-100000,100000],['tx_ns',-100000,100000],['rx_ns',-100000,100000],
  ['holdover_s',0,3600],['max_error_ns',1000,10000000],['utc_offset',0,99],['utc_valid_until',0,4294967295]
@@ -118,7 +120,7 @@ async function update(){
    gnss_phase_ns:c.gnss_phase_ns,phase_rms_ns:c.phase_rms_ns,emac_correlation_ppb:c.emac_correlation_ppb,
    uncertainty_ns:s.uncertainty_ns,cross_timestamp_uncertainty_ns:s.cross_timestamp_uncertainty_ns,
    holdover_seconds:s.holdover_seconds,remaining_holdover_seconds:s.remaining_holdover_seconds,hardware_timestamping:s.hardware_timestamping});
-  rows('clock',{local_clock_identity:s.local_clock_identity,port_number:s.port_number,ptp_version:s.ptp_version,domain:s.domain,transport:s.transport,
+  rows('clock',{local_clock_identity:s.local_clock_identity,port_number:s.port_number,ptp_version:s.ptp_version+'.'+s.ptp_minor_version,domain:s.domain,transport:s.transport,
    delay_mechanism:s.delay_mechanism,two_step:s.two_step,ptp_timescale:s.ptp_timescale,current_utc_offset:s.current_utc_offset,
    current_utc_offset_valid:s.current_utc_offset_valid,utc_offset_source:s.utc_offset_source,time_traceable:s.time_traceable,frequency_traceable:s.frequency_traceable,
    time_source:s.time_source,hardware_timestamp_resolution_ns:s.hardware_timestamp_resolution_ns,management_get_supported:s.management_get_supported,silicon_revision:s.silicon_revision,pps_output_supported:s.pps_output_supported,extended_history_memory:s.extended_history_memory,week_history_resolution_seconds:s.week_history_resolution_seconds});

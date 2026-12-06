@@ -28,6 +28,7 @@ static p4_ptp_reference_t reference;
 static bool network_valid = true, driver_error, map_failed;
 static uint64_t tx_stamp = 12000000500ULL, monotonic = 1000000000;
 static uint8_t last_frame[P4_PTP_FRAME];
+static uint8_t wire_version;
 static unsigned general_tx, event_tx;
 static unsigned p4_hwntp_timestamp_resolution_ns(void) { return 10; }
 static uint64_t now(void) { return monotonic; }
@@ -49,6 +50,7 @@ static int esp_eth_transmit_ctrl_vargs(int eth,void *ts,unsigned argc,...) {
     assert(len==60 && frame[12]==0x88 && frame[13]==0xf7);
     const struct ptp_sync_s *sync=(const void *)(frame+14);
     assert(sync->header.messagetype==0 && sync->header.flags[0]==2);
+    assert(sync->header.version==wire_version && sync->header.controlfield==0);
     assert(p4_ptp_get16(sync->header.sequenceid)==65535);
     ++event_tx;
     *(eth_mac_time_t *)ts=(eth_mac_time_t){tx_stamp/P4_PTP_NS,tx_stamp%P4_PTP_NS};
@@ -60,8 +62,11 @@ static int esp_eth_transmit(int eth,const void *frame,uint32_t len) {
 }
 '''
 cases = r'''
-int main(void) {
+int main(int argc, char **argv) {
+    assert(argc==2 && (argv[1][0]=='0' || argv[1][0]=='1'));
     p4_ptp_config_t cfg=p4_ptp_defaults();
+    cfg.minor_version=argv[1][0]-'0';
+    wire_version=cfg.minor_version ? 0x12 : 0x02;
     p4_ptp_leap_t leap={0};
     cfg.utc_offset=37;cfg.utc_valid_until=2000000000;
     p4_ptp_identity(ptp.local,ptp.id);
@@ -74,6 +79,7 @@ int main(void) {
     struct ptp_follow_up_s follow;
     memcpy(&follow,last_frame+14,sizeof(follow));
     assert(p4_ptp_get16(follow.header.sequenceid)==65535 && follow.header.messagetype==8);
+    assert(follow.header.version==wire_version && follow.header.controlfield==(cfg.minor_version ? 0 : 2));
     uint8_t expected[10];p4_ptp_encode_stamp(expected,(p4_ptp_stamp_t){1796400036,999999500});
     assert(memcmp(expected,follow.origintimestamp,10)==0);
 
@@ -90,15 +96,25 @@ int main(void) {
     assert(event_tx==5 && general_tx==1);
 
     p.ref=reference;
-    struct ptp_header_s request={0};
-    p4_ptp_put16(request.sequenceid,13);
-    request.sourceidentity[0]=0xde;request.sourceportindex[1]=2;request.correction[4]=0xa5;
+    uint8_t frame[14+sizeof(struct ptp_delay_req_s)]={0};
+    memcpy(frame,p4_ptp_multicast,6);
+    frame[6]=0x04;
+    p4_ptp_put16(frame+12,P4_PTP_ETHERTYPE);
+    struct ptp_delay_req_s delay={0};
+    p4_ptp_header(&delay.header,PTP_MSGTYPE_DELAY_REQ,sizeof(delay),&cfg,ptp.id,13);
+    delay.header.sourceidentity[0]=0xde;
+    delay.header.sourceportindex[1]=2;
+    delay.header.correction[4]=0xa5;
+    memcpy(frame+14,&delay,sizeof(delay));
+    struct ptp_header_s request;
+    assert(p4_ptp_parse(frame,sizeof(frame),ptp.local,cfg.domain,&request));
     packet_t packet={.mac_ns=12000000500ULL};
     delay_frame(&p,&cfg,&map,&packet,&request);
     assert(general_tx==2 && p.stats.hw_rx==1 && p.stats.delay_resp==1);
     struct ptp_delay_resp_s response;
     memcpy(&response,last_frame+14,sizeof(response));
     assert(response.header.messagetype==9 && p4_ptp_get16(response.header.sequenceid)==13);
+    assert(response.header.version==wire_version && response.header.controlfield==(cfg.minor_version ? 0 : 3));
     assert(response.reqidentity[0]==0xde && response.reqportindex[1]==2 && response.header.correction[4]==0xa5);
     assert(memcmp(expected,response.receivetimestamp,10)==0);
     cfg.max_error_ns=10505; /* 500 ns map + 10 us PHY + 10 ns SDK tick. */
@@ -125,4 +141,5 @@ with tempfile.TemporaryDirectory(prefix="p4-ptp-test-") as temp:
                         "-I" + str(project / "main"), str(file),
                         str(project / "main/p4_ptp_core.c"), str(project.parent / "ntp_uncertainty.c"), str(project.parent / "rtc_holdover.c"),
                         "-lm", "-o", str(exe)], check=True)
-        subprocess.run([str(exe)], check=True)
+        for minor in ("0", "1"):
+            subprocess.run([str(exe), minor], check=True)
