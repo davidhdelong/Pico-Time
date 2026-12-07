@@ -5,6 +5,17 @@ use crate::{
     NS,
 };
 
+const REFERENCE_GAP_NS: u64 = 12 * NS as u64;
+
+/// A qualified UTC projection and the hardware PPS segment that owns it.
+#[derive(Clone, Copy)]
+pub struct Reference {
+    pub utc_ns: i64,
+    pub bound_ns: u64,
+    pub pps_ns: u64,
+    pub generation: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResetReason {
     None,
@@ -64,6 +75,9 @@ pub struct Trim32k {
     last_utc: i64,
     last_capture: u64,
     last_sequence: u32,
+    last_report: Option<(u32, u64)>,
+    last_reference: Option<Reference>,
+    paused: bool,
     capture_uncertainty: f64,
     resets: u32,
     skipped_reports: u32,
@@ -79,6 +93,9 @@ impl Trim32k {
             last_utc: 0,
             last_capture: 0,
             last_sequence: 0,
+            last_report: None,
+            last_reference: None,
+            paused: false,
             capture_uncertainty: 0.,
             resets: 0,
             skipped_reports: 0,
@@ -92,6 +109,9 @@ impl Trim32k {
             self.last_reset = reason;
         }
         self.last_capture = 0;
+        self.last_report = None;
+        self.last_reference = None;
+        self.paused = false;
         self.fit.count = 0;
         self.fit.index = 0;
         self.fit.valid = false;
@@ -102,7 +122,72 @@ impl Trim32k {
         self.skipped_reports = self.skipped_reports.saturating_add(1);
     }
 
+    pub fn pause_reference(&mut self, now: u64) {
+        if self.last_capture != 0 && !timing::edge_fresh(now, self.last_capture, REFERENCE_GAP_NS) {
+            self.reset(ResetReason::GpsReference);
+        }
+        self.paused = true;
+    }
+
+    pub fn report(
+        &mut self,
+        sequence: u32,
+        capture: u64,
+        sample: Option<(Reference, u64)>,
+        config: Config,
+    ) {
+        if self.last_report.is_some_and(|(seq, time)| {
+            sequence.wrapping_sub(seq) != 1
+                || !(995_000_000..=1_005_000_000).contains(&capture.saturating_sub(time))
+        }) {
+            self.reset(ResetReason::CaptureGap);
+        }
+        let sample = sample.filter(|(reference, bound)| {
+            *bound > 0 && reference.bound_ns.saturating_add(*bound) <= 2_000_000
+        });
+        if let Some((reference, capture_bound)) = sample {
+            if self.last_reference.is_some_and(|prior| {
+                prior.generation != reference.generation || reference.pps_ns < prior.pps_ns
+            }) {
+                self.reset(ResetReason::GpsReference);
+            }
+            // Two RTC reports can fall on the same side of a GPS edge.
+            // Do not use one PPS to claim two independent observations.
+            if self
+                .last_reference
+                .is_some_and(|prior| prior.pps_ns == reference.pps_ns)
+            {
+                self.pause_reference(capture);
+                self.skip_report();
+            } else {
+                // Every physical RTC report was checked above. A short pause in
+                // UART/UTC qualification may be bridged on the same PPS segment
+                // only if the two qualified UTC projections agree with the count.
+                self.observe_inner(
+                    sequence,
+                    capture,
+                    reference.utc_ns,
+                    reference.bound_ns + capture_bound,
+                    config,
+                    REFERENCE_GAP_NS,
+                );
+                self.last_reference = Some(reference);
+                self.paused = false;
+            }
+        } else {
+            self.pause_reference(capture);
+            self.skip_report();
+        }
+        self.last_report = Some((sequence, capture));
+    }
+
     pub fn observe(&mut self, sequence: u32, capture: u64, utc: i64, bound: u64, config: Config) {
+        self.observe_inner(sequence, capture, utc, bound, config, 2_500_000_000);
+    }
+
+    fn observe_inner(
+        &mut self, sequence: u32, capture: u64, utc: i64, bound: u64, config: Config, gap: u64,
+    ) {
         if capture == 0 || utc <= 0 || bound == 0 || bound > 2_000_000 {
             self.skip_report();
             return;
@@ -110,11 +195,12 @@ impl Trim32k {
         let reports = sequence.wrapping_sub(self.last_sequence);
         if self.last_capture != 0 {
             if capture <= self.last_capture
-                || !timing::edge_fresh(capture, self.last_capture, 2_500_000_000)
-                || !(1..=2).contains(&reports)
+                || !timing::edge_fresh(capture, self.last_capture, gap)
+                || reports == 0
+                || u64::from(reports) * NS as u64 >= gap
             {
                 self.reset(ResetReason::CaptureGap);
-            } else if (utc - self.last_utc - i64::from(reports) * NS).abs() > 2_000_000 {
+            } else if (utc - self.last_utc - i64::from(reports) * NS).abs() > 1_000_000 {
                 self.reset(ResetReason::UtcDiscontinuity);
             }
         }
@@ -167,7 +253,7 @@ impl Trim32k {
             last_reset: self.last_reset,
             ..TrimStatus::EMPTY
         };
-        if !timing::edge_fresh(now, self.last_capture, 2_500_000_000) {
+        if !timing::edge_fresh(now, self.last_capture, REFERENCE_GAP_NS) {
             return status;
         }
         status.seconds = self.fit.duration_ns / NS as u64;
@@ -179,7 +265,9 @@ impl Trim32k {
         let uncertainty = self.fit.uncertainty_ppm + self.capture_uncertainty;
         status.ppm = Some(ppm);
         status.uncertainty_ppm = uncertainty;
-        status.ready = config.enabled
+        status.ready = !self.paused
+            && timing::edge_fresh(now, self.last_capture, 2_500_000_000)
+            && config.enabled
             && config.valid()
             && self.fit.duration_ns >= config.window_ns().max(21_600 * NS as u64)
             && self.fit.count >= config.min_samples

@@ -53,6 +53,12 @@ With the DS3231 32 kHz input enabled, aging trim uses a separate PPS-referenced
 fit with at least six hours of data and at most 0.05 ppm uncertainty. The
 firmware bounds the 32 kHz capture time, applies at most one aging count,
 verifies the write and temperature conversion, and relearns after each step.
+Firmware 0.3.7 pauses trim during brief GNSS reference interruptions. It
+resumes the existing fit within 12 seconds only when RTC reports remained
+continuous, the hardware PPS segment is unchanged, and the newly qualified UTC
+projection agrees with the RTC report count. Long gaps, capture faults, and
+UTC discontinuities start a fresh fit. An aging write requires a fresh,
+qualified GPS reference.
 Builds with 32 kHz explicitly disabled retain SQW-based calibration.
 `/api/health` reports the 32 kHz trim fit and frequency learner statistics.
 The Pico still uses SQW for holdover phase. Hardware validation of this

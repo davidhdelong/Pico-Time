@@ -125,7 +125,15 @@ async fn timing_heartbeat(mut reports: mailbox::Subscriber<'static, bridge::Coun
             let now = now_ns();
             s.clock.tick(now);
             if !s.clock.gps_locked(now) {
-                reset_trim(s, ResetReason::GpsReference);
+                if !s.signal.present(now) {
+                    reset_trim(s, ResetReason::SignalTimeout);
+                } else {
+                    RTC_TRIM.lock(|trim| {
+                        let mut trim = trim.borrow_mut();
+                        trim.pause_reference(now);
+                        s.trim32k = trim.status(now, s.rtc_aging, s.aging_config);
+                    });
+                }
                 LEARNER.lock(|learner| {
                     let mut learner = learner.borrow_mut();
                     learner.reset();
@@ -179,7 +187,10 @@ async fn physical_pps_task(mut pin: Input<'static>) {
 }
 
 fn capture_fault(reason: &'static str, backlog: bool) {
-    state(|s| s.capture_fault(reason, backlog));
+    state(|s| {
+        s.capture_fault(reason, backlog);
+        reset_trim(s, ResetReason::GpsReference);
+    });
     notify_indicators();
 }
 
@@ -296,23 +307,14 @@ async fn signal_task(mut sm: StateMachine<'static, PIO1, 2>) {
                 reset_trim(s, ResetReason::CaptureGap);
                 return;
             }
-            if !locked {
-                reset_trim(s, ResetReason::GpsReference);
-                return;
-            }
             RTC_TRIM.lock(|trim| {
                 let mut trim = trim.borrow_mut();
-                if let Some((midpoint, capture_bound)) = capture {
-                    if let Some((utc, pps_bound)) = s.clock.rtc_trim_reference(midpoint, received) {
-                        // Timer granularity and the PIO delay from counted edge
-                        // to FIFO write are covered by this additional budget.
-                        trim.observe(seq, midpoint, utc, pps_bound + capture_bound, s.aging_config);
-                    } else {
-                        trim.skip_report();
-                    }
-                } else {
-                    trim.skip_report();
-                }
+                let reference = capture.and_then(|(midpoint, bound)| {
+                    s.clock
+                        .rtc_trim_reference(midpoint, received)
+                        .map(|reference| (reference, bound))
+                });
+                trim.report(seq, captured, reference, s.aging_config);
                 s.trim32k = trim.status(received, s.rtc_aging, s.aging_config);
             });
         });

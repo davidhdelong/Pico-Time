@@ -84,6 +84,8 @@ pub struct Clock {
     trusted_epoch: i64,
     trusted_period: u32,
     trusted_baseline_period: u32,
+    trim_pps_generation: u32,
+    trim_pps_intervals: u32,
     pending_pps: Option<PendingPps>,
     pub pps_bound_deferrals: u64,
     utc_anchor_valid: bool,
@@ -158,6 +160,8 @@ impl Clock {
             trusted_epoch: 0,
             trusted_period: 1_000_000_000,
             trusted_baseline_period: 1_000_000_000,
+            trim_pps_generation: 0,
+            trim_pps_intervals: 0,
             pending_pps: None,
             pps_bound_deferrals: 0,
             utc_anchor_valid: false,
@@ -275,6 +279,8 @@ impl Clock {
         }
     }
     pub fn capture_fault(&mut self) {
+        self.trim_pps_generation = self.trim_pps_generation.wrapping_add(1);
+        self.trim_pps_intervals = 0;
         self.samples = 0;
         self.last_pps = 0;
         self.recovery = Recovery::default();
@@ -355,6 +361,10 @@ impl Clock {
             };
         if servo_accepted {
             self.frequency_ppb = self.servo.frequency_ppb();
+            self.trim_pps_intervals = self.trim_pps_intervals.saturating_add(1);
+        } else if previous != 0 {
+            self.trim_pps_generation = self.trim_pps_generation.wrapping_add(1);
+            self.trim_pps_intervals = 0;
         }
         let accepted = servo_accepted && self.raw_pps_locked(mono);
         let baseline = self.pps_period_ns();
@@ -510,9 +520,13 @@ impl Clock {
     }
 
     /// Project an RTC capture against the published raw PPS and baseline rate.
-    pub fn rtc_trim_reference(&self, capture_ns: u64, observed_ns: u64) -> Option<(i64, u64)> {
+    pub fn rtc_trim_reference(
+        &self,
+        capture_ns: u64,
+        observed_ns: u64,
+    ) -> Option<crate::trim32k::Reference> {
         if !self.gps_locked(observed_ns)
-            || self.pps_timing_ticks < 60
+            || self.trim_pps_intervals < 60
             || !timing::edge_fresh(observed_ns, self.trusted_pps, 1_500_000_000)
             || capture_ns > observed_ns
         {
@@ -526,7 +540,12 @@ impl Clock {
         let elapsed = capture_ns as i64 - self.trusted_pps as i64;
         let period = i64::from(self.trusted_baseline_period);
         let fraction = (elapsed * NS + elapsed.signum() * (period / 2)) / period;
-        Some((self.trusted_epoch * NS + fraction, bound))
+        Some(crate::trim32k::Reference {
+            utc_ns: self.trusted_epoch * NS + fraction,
+            bound_ns: bound,
+            pps_ns: self.trusted_pps,
+            generation: self.trim_pps_generation,
+        })
     }
 
     /// Both polarities are observed, as in C. Discovery selects one consistent

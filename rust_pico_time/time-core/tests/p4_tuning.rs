@@ -284,3 +284,81 @@ fn longer_trim_window_survives_an_isolated_unbounded_report() {
     assert_eq!(state.last_reset, ResetReason::CaptureGap);
     assert!(!state.ready);
 }
+
+#[test]
+fn trim_pauses_and_resumes_only_on_a_continuous_reference() {
+    use pico_time_core::trim32k::{Reference, ResetReason};
+    let mut fit = Trim32k::new();
+    let config = Config::DEFAULT;
+    let report = |fit: &mut Trim32k, second: u64, reference: Option<(u32, i64)>| {
+        let capture = second * SECOND;
+        let sample = reference.map(|(generation, utc_step)| {
+            (Reference {
+                utc_ns: 1_790_000_000_000_000_000 + second as i64 * (SECOND as i64 + 300)
+                    + utc_step,
+                bound_ns: 100_000,
+                pps_ns: capture - 100_000,
+                generation,
+            }, 30_000)
+        });
+        fit.report(second as u32, capture, sample, config);
+        fit.status(capture, 0, config)
+    };
+    for second in 1..=22_000 {
+        report(&mut fit, second, Some((0, 0)));
+    }
+    for second in 22_001..22_009 {
+        let status = report(&mut fit, second, None);
+        assert_eq!(status.candidate, None);
+        assert_eq!(status.resets, 0);
+    }
+    let resumed = report(&mut fit, 22_009, Some((0, 0)));
+    assert_eq!(resumed.candidate, Some(-1));
+    assert_eq!(resumed.resets, 0);
+    let step = report(&mut fit, 22_010, Some((0, SECOND as i64)));
+    assert_eq!(step.last_reset, ResetReason::UtcDiscontinuity);
+    assert_eq!(step.samples, 1);
+    let changed = report(&mut fit, 22_011, Some((1, SECOND as i64)));
+    assert_eq!(changed.last_reset, ResetReason::GpsReference);
+    assert_eq!(changed.samples, 1);
+    let gap = report(&mut fit, 22_013, Some((1, SECOND as i64)));
+    assert_eq!(gap.last_reset, ResetReason::CaptureGap);
+    assert_eq!(gap.samples, 1);
+    for second in 22_014..=22_025 {
+        report(&mut fit, second, None);
+    }
+    assert_eq!(
+        fit.status(22_025 * SECOND, 0, config).last_reset,
+        ResetReason::GpsReference
+    );
+    assert_eq!(fit.status(22_025 * SECOND, 0, config).samples, 0);
+}
+
+#[test]
+fn serial_reacquisition_keeps_the_trim_pps_segment() {
+    let mut clock = Clock::new();
+    let edge = |clock: &mut Clock, second: u64| {
+        let pps = second * SECOND;
+        clock.pulse(pps);
+        clock.fix(1_790_000_000 + second as i64, pps + 20_000_000, pps + 30_000_000);
+        clock.rtc_trim_reference(pps + 100_000_000, pps + 100_100_000)
+    };
+    let mut before = None;
+    for second in 1..=100 {
+        before = edge(&mut clock, second);
+    }
+    let before = before.expect("trim reference has settled");
+    clock.message_fault();
+    assert!(clock.rtc_trim_reference(100 * SECOND + 200_000_000, 100 * SECOND + 200_100_000).is_none());
+    let after = (101..=111)
+        .find_map(|second| edge(&mut clock, second))
+        .expect("short serial interruption reacquires before the trim pause expires");
+    assert_eq!(before.generation, after.generation);
+    assert_eq!(after.utc_ns - before.utc_ns, (after.pps_ns - before.pps_ns) as i64);
+    clock.capture_fault();
+    assert!(clock.rtc_trim_reference(111 * SECOND, 111 * SECOND).is_none());
+    let restarted = (112..=210)
+        .find_map(|second| edge(&mut clock, second))
+        .expect("new capture segment settles");
+    assert_ne!(before.generation, restarted.generation);
+}
