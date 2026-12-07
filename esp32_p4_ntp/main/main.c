@@ -664,6 +664,9 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     p4_gnss_diagnostics_t diagnostics;ubx_nav_sat_summary_t satellites;
     p4_learning_status_t learning;
     p4_stability_status_t stability;p4_adaptive_status_t adaptive;p4_phase_t phase;
+    p4_kalman_score_t kalman_scores[P4_KALMAN_HORIZONS];
+    uint64_t kalman_resets, kalman_rejected;
+    bool kalman_ready;
     bool learning_eligible,learning_applied;
     uint64_t raw_edge,sequence;uint32_t last_interval,pulse_applied,pulse_rejected,pulse_unavailable;
     int32_t pulse_correction;bool pulse_active;
@@ -687,6 +690,10 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     stability=p4_stability_status(&clock_state.stability);
     adaptive=p4_adaptive_status(&clock_state.adaptive,&stability);
     phase=clock_state.phase;
+    memcpy(kalman_scores, clock_state.kalman.score, sizeof(kalman_scores));
+    kalman_ready=sample.locked && clock_state.kalman.warmup>=60;
+    kalman_resets=clock_state.kalman.resets;
+    kalman_rejected=clock_state.kalman.rejected;
     learning_eligible=learning.active;
     learning_applied=sample.locked && learning.active && adaptive.source==P4_ADAPT_LEARNING;
     learning.active=learning_applied;
@@ -960,6 +967,32 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     if (extra < 0) return extra;
     n += extra;
 #endif
+    if ((size_t)n >= capacity) return n;
+    --n;
+    extra=snprintf(body+n,capacity-(size_t)n,
+        ",\"kalman_shadow\":{\"ready\":%s,\"resets\":%llu,\"rejected\":%llu,\"forecast\":[",
+        kalman_ready?"true":"false",(unsigned long long)kalman_resets,(unsigned long long)kalman_rejected);
+    if (extra<0) return extra;
+    n+=extra;
+    for (unsigned i=0; i<P4_KALMAN_HORIZONS; ++i) {
+        if ((size_t)n >= capacity) return n;
+        const p4_kalman_score_t *s=&kalman_scores[i];
+        char metrics[184]="\"pll_rms_ns\":null,\"kalman_rms_ns\":null,\"pll_peak_ns\":null,\"kalman_peak_ns\":null";
+        if (s->samples)
+            snprintf(metrics,sizeof(metrics),
+                "\"pll_rms_ns\":%.3f,\"kalman_rms_ns\":%.3f,\"pll_peak_ns\":%.3f,\"kalman_peak_ns\":%.3f",
+                sqrt(s->pll_squared_ns/s->samples),sqrt(s->kalman_squared_ns/s->samples),
+                s->pll_peak_ns,s->kalman_peak_ns);
+        extra=snprintf(body+n,capacity-(size_t)n,
+            "%s{\"seconds\":%u,\"samples\":%llu,%s}",i?",":"",
+            p4_kalman_horizon_s[i],(unsigned long long)s->samples,metrics);
+        if (extra<0) return extra;
+        n+=extra;
+    }
+    if ((size_t)n >= capacity) return n;
+    extra=snprintf(body+n,capacity-(size_t)n,"]}}");
+    if (extra<0) return extra;
+    n+=extra;
     return n;
 }
 static int build_health_body(char *body,size_t capacity) {

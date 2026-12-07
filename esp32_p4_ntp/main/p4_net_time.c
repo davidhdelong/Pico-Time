@@ -88,15 +88,16 @@ bool p4_clock_map_observe(p4_clock_map_t *m,uint64_t mac,uint64_t before,uint64_
     if(m->count<P4_MAP_SAMPLES)++m->count;
     map_fit(m);return m->valid;
 }
-bool p4_clock_map_convert(const p4_clock_map_t *m,uint64_t mac,uint64_t now,uint64_t *system,uint64_t *bound){
-    if(!m->valid||m->outliers||now<m->b.system_ns||now-m->b.system_ns>1000000000ULL)return false;
+p4_map_result_t p4_clock_map_convert_event(const p4_clock_map_t *m,uint64_t mac,uint64_t now,
+                                           uint64_t *system,uint64_t *bound){
+    if(!m->valid||m->outliers||now<m->b.system_ns||now-m->b.system_ns>1000000000ULL)return P4_MAP_UNAVAILABLE;
     double x=mac>=m->b.mac_ns?(double)(mac-m->b.mac_ns):-(double)(m->b.mac_ns-mac);
-    if(fabs(x)>1e9)return false;
+    if(fabs(x)>1e9)return P4_MAP_UNAVAILABLE;
     double offset=m->intercept_ns+x*m->rate;
-    if(!isfinite(offset)||fabs(offset)>2e9)return false;
+    if(!isfinite(offset)||fabs(offset)>2e9)return P4_MAP_UNAVAILABLE;
     uint64_t magnitude=(uint64_t)llround(fabs(offset));
     if((offset>=0 && UINT64_MAX-m->b.system_ns<magnitude)||
-       (offset<0 && magnitude>m->b.system_ns))return false;
+       (offset<0 && magnitude>m->b.system_ns))return P4_MAP_UNAVAILABLE;
     uint64_t value=offset>=0?m->b.system_ns+magnitude:m->b.system_ns-magnitude;
     /* L1 propagation of each bracket through the OLS prediction weights,
      * plus measured nonlinearity and a 1 ppm extrapolation allowance. */
@@ -106,8 +107,11 @@ bool p4_clock_map_convert(const p4_clock_map_t *m,uint64_t mac,uint64_t now,uint
         double weight=1.0/m->count+(x-m->mean_x)*(xi-m->mean_x)/m->sxx;
         error+=fabs(weight)*m->history[i].bound_ns;
     }
-    if(!isfinite(error)||error>50000)return false;
+    if(!isfinite(error)||error>50000)return P4_MAP_UNAVAILABLE;
     uint64_t allowance=(uint64_t)ceil(error);
-    if(value>now && value-now>allowance)return false;
-    *system=value;*bound=allowance;return true;
+    if(value>now && value-now>allowance)return P4_MAP_FUTURE;
+    *system=value;*bound=allowance;return P4_MAP_OK;
+}
+bool p4_clock_map_convert(const p4_clock_map_t *m,uint64_t mac,uint64_t now,uint64_t *system,uint64_t *bound){
+    return p4_clock_map_convert_event(m,mac,now,system,bound)==P4_MAP_OK;
 }

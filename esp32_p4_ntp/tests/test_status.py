@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
     exe = folder / 'status'
     subprocess.run(['cc', '-DRTC_32K_HOST_TEST=1', '-DRTC_32KHZ_GPIO=2', '-std=c11', '-Wall', '-Wextra', '-Werror',
                     '-I' + str(root), '-I' + str(root / 'esp32_p4_ntp/main'),
-                    str(unit), 'esp32_p4_ntp/main/p4_clock.c', 'esp32_p4_ntp/main/p4_learning.c', 'esp32_p4_ntp/main/p4_stability.c', 'esp32_p4_ntp/main/p4_adaptive.c', 'esp32_p4_ntp/main/p4_phase.c', 'esp32_p4_ntp/main/p4_rtc.c', 'rtc_32k.c',
+                    str(unit), 'esp32_p4_ntp/main/p4_clock.c', 'esp32_p4_ntp/main/p4_learning.c', 'esp32_p4_ntp/main/p4_stability.c', 'esp32_p4_ntp/main/p4_adaptive.c', 'esp32_p4_ntp/main/p4_phase.c', 'esp32_p4_ntp/main/p4_kalman.c', 'esp32_p4_ntp/main/p4_rtc.c', 'rtc_32k.c',
                     'rtc_holdover.c', 'ntp_uncertainty.c', 'timezone_lookup.c',
                     'esp32_p4_ntp/main/gnss.c', 'ubx.c',
                     'generated/timezone_data.c', '-lm', '-o', str(exe)], cwd=root, check=True)
@@ -110,6 +110,12 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
     assert nav['rtc_aging_failed'] is False and nav['rtc_aging_adjustments']==nav['rtc_aging_failures']==0
     assert holdover['rtc_trim_test_ready'] is False and holdover['rtc_trim_test_candidate_delta']==0
     assert nav['stability_adev_ppb']==[None]*4
+    assert not nav['kalman_shadow']['ready']
+    assert all(row['kalman_rms_ns'] is None for row in nav['kalman_shadow']['forecast'])
+    assert stable['kalman_shadow']['ready']
+    assert all(row['samples'] > 0 and row['kalman_rms_ns'] == 0
+               for row in stable['kalman_shadow']['forecast'])
+    assert not expired['kalman_shadow']['ready'] and expired['kalman_shadow']['resets'] == 1
     assert locked['stability_adev_ppb'][:2]==[0,0] and locked['stability_adev_ppb'][2:]==[None,None]
     assert stable['stability_tau_s']==[1,10,100,1000] and stable['stability_adev_ppb']==[0]*4
     assert stable['stability_reference']=='LOCAL_TIMER_VS_GPS_PPS'

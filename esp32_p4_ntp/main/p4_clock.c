@@ -38,6 +38,7 @@ void p4_clock_init(p4_clock_t *c, uint64_t bound) {
     reset_association(c);
 }
 void p4_clock_fault(p4_clock_t *c) {
+    p4_kalman_gap(&c->kalman);
     ++c->capture_faults; ++c->generation;
     c->edge_ns = c->raw_edge_ns = c->trusted_ns = c->trusted_raw_ns = 0; c->epoch_known = false;
     c->servo_valid = false; c->count = c->next = c->samples = 0;
@@ -210,6 +211,7 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
         } else {
             p4_learning_reset(&c->learning);p4_adaptive_reset(&c->adaptive);
         }
+        uint32_t phase_rejections=c->phase.rejected;
         p4_phase_observe(&c->phase,ns,c->period_ns);
         /* All frequency helpers share one total 2 ppm correction allowance. */
         int64_t departure=(int64_t)c->phase.period_ns-c->servo_period_ns;
@@ -219,7 +221,10 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
             c->phase.integral_ns=(double)((int64_t)c->servo_period_ns+departure-c->period_ns);
         c->period_ns=(uint32_t)((int64_t)c->servo_period_ns+departure);
         c->phase.period_ns=c->period_ns;
+        p4_kalman_observe(&c->kalman, ns, c->phase.anchor_ns, c->phase.period_ns,
+                          phase_rejections==c->phase.rejected);
     } else {
+        p4_kalman_gap(&c->kalman);
         p4_learning_reset(&c->learning);
         p4_stability_reset(&c->stability);p4_adaptive_reset(&c->adaptive);p4_phase_reset(&c->phase);c->phase_previous_outlier=false;c->frequency_suspects=0;
     }
@@ -293,6 +298,7 @@ p4_sample_t p4_clock_sample(p4_clock_t *c, uint64_t now) {
     p4_sample_t s = clock_freshness(c,now);
     if((c->learning.samples || c->learning.active || c->stability.count || c->adaptive.have_prediction) &&
        ((now>=c->edge_ns && !s.pps_present) || (now>=c->message_ns && !s.message_fresh))) {
+        p4_kalman_gap(&c->kalman);
         p4_learning_reset(&c->learning);c->period_ns=c->servo_period_ns;
         p4_stability_reset(&c->stability);p4_adaptive_reset(&c->adaptive);p4_phase_reset(&c->phase);c->phase_previous_outlier=false;c->frequency_suspects=0;
     }

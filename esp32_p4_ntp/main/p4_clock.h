@@ -6,6 +6,7 @@
 #include "p4_learning.h"
 #include "p4_adaptive.h"
 #include "p4_phase.h"
+#include "p4_kalman.h"
 #include "../../ubx.h"
 #include "../../ntp_uncertainty.h"
 #define P4_INTERVALS 17u
@@ -40,6 +41,7 @@ typedef struct {
     p4_stability_t stability;
     p4_adaptive_t adaptive;
     p4_phase_t phase;
+    p4_kalman_t kalman;
 } p4_clock_t;
 typedef struct {
     selected_time_t time;

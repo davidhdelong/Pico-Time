@@ -40,11 +40,16 @@ typedef struct {
     uint32_t length, link_generation, config_generation;
     uint8_t frame[P4_PTP_FRAME];
 } packet_t;
+typedef enum {
+    STAMP_OK, STAMP_MAP, STAMP_FUTURE, STAMP_STALE, STAMP_MODEL, STAMP_BUDGET,
+    STAMP_TX_WINDOW, STAMP_RESULT_COUNT,
+} stamp_result_t;
 typedef struct {
     unsigned sync, follow, announce, delay_req, delay_resp;
     unsigned hw_tx, hw_rx, missing, association, malformed, unsupported_rx, tx_errors, rate_drops;
     unsigned rx_drops, queue_peak, changes, failovers, timeouts, link_resets, foreign_drops;
     unsigned management_replies, management_ignored;
+    unsigned rx_not_master, rx_rejected[STAMP_RESULT_COUNT], tx_rejected[STAMP_RESULT_COUNT];
     uint64_t tx_wait_max_ns, rx_processing_max_ns;
 } stats_t;
 typedef struct {
@@ -233,18 +238,39 @@ static uint64_t transmit(const void *message, size_t size, const uint8_t destina
     return 0;
 }
 
-static bool stamp_event(const p4_clock_map_t *map, uint64_t mac, const p4_ptp_reference_t *ref,
-                        int correction, int offset, unsigned max_error, p4_ptp_stamp_t *out, uint64_t *mapped) {
+static stamp_result_t stamp_event(const p4_clock_map_t *map, const p4_ptp_timeline_t *timeline,
+    uint64_t mac, const p4_ptp_reference_t *ref, int correction, int offset, unsigned max_error,
+    uint64_t tx_start, p4_ptp_stamp_t *out, uint64_t *mapped) {
     uint64_t system, bound;
-    if (!mac || !p4_clock_map_convert(map, mac, ref->view.now_ns, &system, &bound) ||
-        ntp_saturating_add(ntp_saturating_add(bound, PHY_ALLOWANCE_NS + (uint64_t)p4_hwntp_timestamp_resolution_ns()), ref->view.sample.uncertainty.total_ns) > max_error ||
-        (correction < 0 && system < (uint64_t)-correction)) return false;
+    uint64_t now = ref->view.now_ns;
+    p4_map_result_t result = p4_clock_map_convert_event(map, mac, now, &system, &bound);
+    if (result != P4_MAP_OK) return result == P4_MAP_FUTURE ? STAMP_FUTURE : STAMP_MAP;
+    if (tx_start && system < tx_start && tx_start - system > bound + TS_FUTURE_NS)
+        return STAMP_TX_WINDOW;
+    if (now > system && now - system > P4_PTP_EVENT_MAX_AGE_NS) return STAMP_STALE;
+    const p4_clock_view_t *view = p4_ptp_event_model(timeline, &ref->view, system, offset);
+    if (!view || (correction < 0 && system < (uint64_t)-correction)) return STAMP_MODEL;
+    /* The event predates the receive worker's fresh view. Retain the larger
+     * of that live budget and the historical projection's own allowance. */
+    double ppm = view->sample.uncertainty.frequency_uncertainty_ppm;
+    if (!isfinite(ppm) || ppm < 0 || ppm > 1000000) return STAMP_BUDGET;
+    uint64_t clock_bound = ntp_saturating_add(view->sample.uncertainty.total_ns,
+        (uint64_t)ceil((double)(system - view->now_ns) * ppm / 1e6));
+    if (clock_bound < ref->view.sample.uncertainty.total_ns)
+        clock_bound = ref->view.sample.uncertainty.total_ns;
+    if (ntp_saturating_add(clock_bound, bound + PHY_ALLOWANCE_NS +
+                          (uint64_t)p4_hwntp_timestamp_resolution_ns()) > max_error)
+        return STAMP_BUDGET;
+    /* Select the model by the physical MAC event, before path compensation.
+     * Apply a signed latency correction within that same model. */
+    if (!p4_ptp_stamp(view, system + (int64_t)correction, offset, out)) return STAMP_MODEL;
     if (mapped) *mapped = system;
-    return p4_ptp_stamp(&ref->view, system + (int64_t)correction, offset, out);
+    return STAMP_OK;
 }
 
 static void sync_frame(public_t *p, const p4_ptp_config_t *cfg, const p4_ptp_leap_t *ls,
-                       const p4_clock_map_t *map, uint16_t seq, uint32_t net_gen, uint32_t cfg_gen) {
+                       const p4_clock_map_t *map, const p4_ptp_timeline_t *timeline,
+                       uint16_t seq, uint32_t net_gen, uint32_t cfg_gen) {
     if (!active(net_gen, cfg_gen)) return;
     struct ptp_sync_s sync = {0};
     p4_ptp_header(&sync.header, PTP_MSGTYPE_SYNC, sizeof(sync), cfg, ptp.id, seq);
@@ -252,17 +278,18 @@ static void sync_frame(public_t *p, const p4_ptp_config_t *cfg, const p4_ptp_lea
     uint64_t mac = transmit(&sync, sizeof(sync), p4_ptp_multicast, true, &p->stats);
     if (!mac) return;
     p4_ptp_reference_t ref = ptp.reference();
-    uint64_t system, bound;
     struct ptp_follow_up_s follow = {0};
     p4_ptp_stamp_t stamp;
     /* IDF returns the timestamp for this descriptor synchronously. Also reject
      * a delivery outside this transaction or a clock/link change in flight. */
-    if (ref.view.generation != p->ref.view.generation ||
-        !active(net_gen, cfg_gen) || p4_ptp_offset(cfg, ls, ref.view.sample.time.unix_sec) != p->offset ||
-        !p4_clock_map_convert(map, mac, ref.view.now_ns, &system, &bound) ||
-        system + bound + TS_FUTURE_NS < before ||
-        !stamp_event(map, mac, &ref, cfg->tx_ns, p->offset, cfg->max_error_ns, &stamp, NULL)) {
+    stamp_result_t result = STAMP_MODEL;
+    if (ref.view.generation == p->ref.view.generation && !ref.calendar_conflict &&
+        active(net_gen, cfg_gen) && p4_ptp_offset(cfg, ls, ref.view.sample.time.unix_sec) == p->offset)
+        result = stamp_event(map, timeline, mac, &ref, cfg->tx_ns, p->offset, cfg->max_error_ns,
+                             before, &stamp, NULL);
+    if (result != STAMP_OK) {
         ++p->stats.association;
+        ++p->stats.tx_rejected[result];
         return;
     }
     p4_ptp_header(&follow.header, PTP_MSGTYPE_FOLLOW_UP, sizeof(follow), cfg, ptp.id, seq);
@@ -270,19 +297,29 @@ static void sync_frame(public_t *p, const p4_ptp_config_t *cfg, const p4_ptp_lea
     p->stats.follow += transmit(&follow, sizeof(follow), p4_ptp_multicast, false, &p->stats) != 0;
 }
 
-static void delay_frame(public_t *p, const p4_ptp_config_t *cfg, const p4_clock_map_t *map,
-                        const packet_t *packet, const struct ptp_header_s *request) {
+static void delay_frame(public_t *p, const p4_ptp_config_t *cfg, const p4_ptp_leap_t *ls,
+                        const p4_clock_map_t *map, const p4_ptp_timeline_t *timeline,
+                        const packet_t *packet, const struct ptp_header_s *request,
+                        uint32_t net_gen, uint32_t cfg_gen) {
     if (!packet->mac_ns) { ++p->stats.missing; return; }
     ++p->stats.hw_rx;
     struct ptp_delay_resp_s reply = {0};
     p4_ptp_stamp_t stamp;
     uint64_t mapped;
-    if (!stamp_event(map, packet->mac_ns, &p->ref, -cfg->rx_ns, p->offset, cfg->max_error_ns, &stamp, &mapped)) {
+    /* Read after dequeue so a packet enqueued during this pass cannot be
+     * compared with a processing time from before its capture. */
+    p4_ptp_reference_t ref = ptp.reference();
+    stamp_result_t result = STAMP_MODEL;
+    if (!ref.calendar_conflict && p4_ptp_offset(cfg, ls, ref.view.sample.time.unix_sec) == p->offset)
+        result = stamp_event(map, timeline, packet->mac_ns, &ref, -cfg->rx_ns, p->offset,
+                             cfg->max_error_ns, 0, &stamp, &mapped);
+    if (result != STAMP_OK || !active(net_gen, cfg_gen)) {
         ++p->stats.association;
+        ++p->stats.rx_rejected[result != STAMP_OK ? result : STAMP_MODEL];
         return;
     }
-    if (p->ref.view.now_ns >= mapped && p->ref.view.now_ns - mapped > p->stats.rx_processing_max_ns)
-        p->stats.rx_processing_max_ns = p->ref.view.now_ns - mapped;
+    if (ref.view.now_ns >= mapped && ref.view.now_ns - mapped > p->stats.rx_processing_max_ns)
+        p->stats.rx_processing_max_ns = ref.view.now_ns - mapped;
     p4_ptp_header(&reply.header, PTP_MSGTYPE_DELAY_RESP, sizeof(reply), cfg, ptp.id,
                   p4_ptp_get16(request->sequenceid));
     memcpy(reply.header.correction, request->correction, 8);
@@ -358,6 +395,7 @@ static uint64_t next_period(uint64_t scheduled, uint64_t now, uint64_t interval)
 static void service(void *unused) {
     (void)unused;
     static p4_clock_map_t map;
+    static p4_ptp_timeline_t timeline;
     static p4_ptp_election_t election;
     static public_t p;
     p4_ptp_leap_t stored;
@@ -406,6 +444,7 @@ static void service(void *unused) {
             filter = false;
             filter_failed = false;
             xQueueReset(ptp.queue);
+            timeline.count = 0;
             memset(&election.peers, 0, sizeof(election.peers));
             memset(&map, 0, sizeof(map));
             config_gen = cfg;
@@ -479,6 +518,7 @@ static void service(void *unused) {
                 memcpy(winning_port, ptp.id, 8);
                 winning_port[9] = 1;
             }
+            if (p.role == MASTER) p4_ptp_publish_model(&timeline, &p.ref.view, p.offset);
             packet_t packet;
             for (unsigned i = 0; i < 4 && xQueueReceive(ptp.queue, &packet, 0) == pdTRUE; ++i) {
                 if (!active(net, cfg)) break;
@@ -503,9 +543,9 @@ static void service(void *unused) {
                 } else if (header.messagetype == PTP_MSGTYPE_DELAY_REQ) {
                     ++p.stats.delay_req;
                     if (now / NS != delay_second) { delay_second = now / NS; delay_count = 0; }
-                    if (p.role == MASTER && delay_count++ < DELAY_BUDGET)
-                        delay_frame(&p, &c, &map, &packet, &header);
-                    else if (p.role == MASTER) ++p.stats.rate_drops;
+                    if (p.role != MASTER) ++p.stats.rx_not_master;
+                    else if (delay_count++ >= DELAY_BUDGET) ++p.stats.rate_drops;
+                    else delay_frame(&p, &c, &ls, &map, &timeline, &packet, &header, net, cfg);
                 } else if (header.messagetype == P4_PTP_MANAGEMENT) {
                     if (management_second != now / NS) {
                         management_second = now / NS;
@@ -539,11 +579,12 @@ static void service(void *unused) {
                     next_announce = next_period(next_announce, now, p4_ptp_interval(c.log_announce));
                 }
                 if (now >= next_sync) {
-                    sync_frame(&p, &c, &ls, &map, ++sync_seq, net, cfg);
+                    sync_frame(&p, &c, &ls, &map, &timeline, ++sync_seq, net, cfg);
                     next_sync = next_period(next_sync, now, p4_ptp_interval(c.log_sync));
                 }
             }
         }
+        if (p.role != MASTER) timeline.count = 0;
         if (c.enabled && p.ref.view.sample.time.valid) {
             int64_t utc = p.ref.view.sample.time.unix_sec;
             unsigned leap = ls.event_epoch && utc >= ls.event_epoch - 2 ? 3 :
@@ -825,16 +866,23 @@ static esp_err_t clock_get(httpd_req_t *req) {
 static esp_err_t stats_get(httpd_req_t *req) {
     public_t p = snapshot();
     stats_t *s = &p.stats;
-    char json[1100], latency[3][24];
+    char json[1600], latency[3][24];
     snprintf(json,sizeof(json),
         "{\"sync_tx\":%u,\"follow_up_tx\":%u,\"announce_tx\":%u,\"delay_req_rx\":%u,\"delay_resp_tx\":%u,"
         "\"hardware_tx\":%u,\"hardware_rx\":%u,\"missing_timestamps\":%u,\"timestamp_association_failures\":%u,"
         "\"timestamp_errors\":%u,\"malformed_packets\":%u,\"unsupported_rx\":%u,\"tx_errors\":%u,\"rate_limited\":%u,"
+        "\"delay_req_not_master\":%u,\"rx_map_rejected\":%u,\"rx_future_rejected\":%u,\"rx_stale_rejected\":%u,"
+        "\"rx_model_rejected\":%u,\"rx_budget_rejected\":%u,\"tx_map_rejected\":%u,\"tx_future_rejected\":%u,"
+        "\"tx_stale_rejected\":%u,\"tx_model_rejected\":%u,\"tx_budget_rejected\":%u,\"tx_window_rejected\":%u,"
         "\"queue_drops\":%u,\"queue_depth\":%u,\"queue_peak\":%u,\"queue_capacity\":%u,\"grandmaster_changes\":%u,"
         "\"announce_timeouts\":%u,\"foreign_table_drops\":%u,\"link_resets\":%u,\"failovers\":%u,\"last_election_monotonic_ns\":%s,"
         "\"management_replies\":%u,\"management_ignored\":%u,\"tx_wait_max_ns\":%s,\"rx_processing_max_ns\":%s}",
         s->sync,s->follow,s->announce,s->delay_req,s->delay_resp,s->hw_tx,s->hw_rx,s->missing,s->association,
-        s->missing+s->association,s->malformed,s->unsupported_rx,s->tx_errors,s->rate_drops,s->rx_drops,
+        s->missing+s->association,s->malformed,s->unsupported_rx,s->tx_errors,s->rate_drops,
+        s->rx_not_master,s->rx_rejected[STAMP_MAP],s->rx_rejected[STAMP_FUTURE],s->rx_rejected[STAMP_STALE],
+        s->rx_rejected[STAMP_MODEL],s->rx_rejected[STAMP_BUDGET],s->tx_rejected[STAMP_MAP],s->tx_rejected[STAMP_FUTURE],
+        s->tx_rejected[STAMP_STALE],s->tx_rejected[STAMP_MODEL],s->tx_rejected[STAMP_BUDGET],s->tx_rejected[STAMP_TX_WINDOW],
+        s->rx_drops,
         ptp.queue ? (unsigned)uxQueueMessagesWaiting(ptp.queue) : 0,s->queue_peak,RX_DEPTH,s->changes,s->timeouts,
         s->foreign_drops,s->link_resets,s->failovers,num(latency[0],p.last_election,p.last_election != 0),
         s->management_replies,s->management_ignored,num(latency[1],s->tx_wait_max_ns,s->tx_wait_max_ns != 0),

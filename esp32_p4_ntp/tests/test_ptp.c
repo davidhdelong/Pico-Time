@@ -181,12 +181,51 @@ static void states(void) {
     assert(p4_ptp_accuracy(GNSS_LOCKED,500)==0x29 && p4_ptp_accuracy(HOLDOVER,500)==0xfe);
 }
 
+static void event_models(void) {
+    p4_ptp_timeline_t timeline = {0};
+    p4_clock_view_t view = {.now_ns=P4_PTP_NS,.generation=7,.utc_rate=1,
+        .sample.time={.valid=true,.quality=SNTP_QUALITY_PPS,.unix_sec=1796400000}};
+    const uint64_t first = view.now_ns;
+    p4_ptp_publish_model(&timeline,&view,37);
+    view.now_ns += 20000000;
+    view.utc_rate = 1.0005;
+    p4_ptp_publish_model(&timeline,&view,37);
+    const p4_clock_view_t *older = p4_ptp_event_model(&timeline,&view,view.now_ns-1,37);
+    assert(older && older->now_ns==first && older->utc_rate==1);
+    const p4_clock_view_t *boundary = p4_ptp_event_model(&timeline,&view,view.now_ns,37);
+    assert(boundary && boundary->utc_rate==1.0005);
+    p4_ptp_publish_model(&timeline,&view,37);
+    assert(timeline.count==2);
+    for (unsigned i=0;i<P4_PTP_MODELS;++i) {
+        view.now_ns += 20000000;
+        p4_ptp_publish_model(&timeline,&view,37);
+    }
+    assert(timeline.count==P4_PTP_MODELS && !p4_ptp_event_model(&timeline,&view,first,37));
+    ++view.generation;
+    assert(!p4_ptp_event_model(&timeline,&view,view.now_ns,37));
+    ++view.now_ns;
+    p4_ptp_publish_model(&timeline,&view,37);
+    assert(timeline.count==1 && !p4_ptp_event_model(&timeline,&view,view.now_ns-1,37));
+    view.sample.time.quality=SNTP_QUALITY_RTC_SQW;
+    assert(!p4_ptp_event_model(&timeline,&view,view.now_ns,37));
+    ++view.now_ns;
+    p4_ptp_publish_model(&timeline,&view,37);
+    assert(!p4_ptp_event_model(&timeline,&view,view.now_ns,38));
+    ++view.now_ns;
+    p4_ptp_publish_model(&timeline,&view,38);
+    assert(timeline.count==1 && !p4_ptp_event_model(&timeline,&view,view.now_ns-1,38));
+    view.sample.time.valid=false;
+    p4_ptp_publish_model(&timeline,&view,38);
+    assert(!timeline.count);
+}
+
 int main(void) {
     utc_tai();
     leap_metadata();
     frames_and_bmca();
     management();
     states();
+    event_models();
     puts("P4 PTP time, wire format, election, rollover, and holdover tests passed");
     return 0;
 }

@@ -45,7 +45,29 @@ static void oscillator_step(void) {
  assert(c.recovery.locked && llabs((int64_t)c.servo_period_ns-1000010000)<10);
  assert(llabs(c.phase.displacement_ns)<10);
 }
+static void kalman_forecasts(void) {
+ const uint64_t origin=1000000000000000000ULL;
+ const uint32_t period=999975000;
+ p4_kalman_t k={0};
+ for(unsigned i=0;i<=660;++i){
+  uint64_t edge=origin+i*(uint64_t)period;
+  p4_kalman_observe(&k,edge,edge+10,period+2,true);
+ }
+ assert(k.score[0].samples==600 && k.score[1].samples==20 && k.score[2].samples==2);
+ for(unsigned i=0;i<P4_KALMAN_HORIZONS;++i){
+  assert(k.score[i].kalman_peak_ns<1);
+  assert(k.score[i].pll_peak_ns==10+2*p4_kalman_horizon_s[i]);
+ }
+ uint64_t bad=origin+661*(uint64_t)period+5000;
+ p4_kalman_observe(&k,bad,bad,period,true);
+ assert(k.rejected==1 && k.resets==1 && !k.last_edge_ns);
+ assert(k.score[0].samples==601 && fabs(k.score[0].kalman_peak_ns-5000)<1);
+ p4_kalman_observe(&k,bad+period,bad+period,period,true);
+ p4_kalman_observe(&k,bad+2*period,0,period,false);
+ assert(k.resets==2 && k.warmup==0 && k.score[2].samples==2);
+}
 int main(void){
+ kalman_forecasts();
  oscillator_step();
  reference_changes();
  for(unsigned seed=1;seed<=3;++seed){integrated_noise(seed,0);integrated_noise(seed,1000);}

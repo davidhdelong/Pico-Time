@@ -8,6 +8,14 @@ ESP32-P4 Time introduced an optional IEEE 1588-2008 ordinary clock on wired Ethe
 2. The DS3231 calendar backs startup and helps detect a backwards GNSS date. The RTC's GPIO2 32.768 kHz oscillator, PCNT capture, aging calibration, and qualified holdover remain the same clock's backup. The square wave stays disabled.
 3. The EMAC counter is initialized once by the existing hardware NTP adapter and runs in digital rollover mode. ESP-IDF 6.1.1 exports no external GNSS-edge capture task for this EMAC counter. While PTP is enabled the worker takes eight bracketed EMAC reads four times per second, checks each candidate with a second MAC read to reject torn seconds/subseconds at rollover, and feeds the narrowest bracket into the existing bounded affine fit. The fit rejects delayed brackets, rate discontinuity, stale models and excessive uncertainty. NTP keeps its existing worker and fit of the same counters. Both protocols use the same protected UTC clock model. PTP projects a read-only snapshot, so its cadence does not advance NTP's continuity state.
 4. The affine fit dates each EMAC event against the PPS timer. A protected, immutable UTC snapshot projects the event to UTC. The PTP encoder adds the valid TAI offset and writes a 48-bit seconds field and 32-bit nanoseconds. Absolute Unix timestamps use integers. Floating point applies only to short differences, rates and error statistics.
+
+The PTP worker retains 16 published UTC models. Each model takes effect at its
+sample time. An event uses the last model published at or before its mapped
+capture time, with a 250 ms age limit. A reference generation, source quality,
+UTC offset, role, link, or configuration change invalidates the previous
+history. A fresh read after dequeue checks the event against current time so
+a frame that arrived during the worker pass can be processed normally. The PTP
+worker owns this history and uses the shared GNSS-disciplined UTC model as input.
 5. Sync uses the timestamp returned for its TX descriptor. The worker checks the transmission window, clock generation and link/configuration generation before emitting Follow_Up with the same sequence identifier. Delay_Resp uses the timestamp delivered with the Delay_Req RX descriptor and returns its sequence, requesting port identity and correction field. Zero timestamps, driver failures, excess uncertainty and stale associations suppress the paired message.
 
 The free-running MAC counter preserves NTP's in-flight hardware timestamps and leaves the existing GNSS/RTC servo in control. A physical PPS output would require a disciplined MAC epoch and validation of a board GPIO. The UI and API report precision PPS output and direct external EMAC capture as unsupported. Runtime PTP configuration uses the existing servo gains and capture pins.
@@ -82,6 +90,12 @@ reports `ptp_version` (major) and `ptp_minor_version` (minor).
 | GET /api/ptp/peers | Recently observed foreign masters |
 | GET /api/ptp/history?minutes=60 | Bounded snapshots for 1, 15, 60, 1,440, or 10,080 minutes |
 | POST /api/ptp/stats/reset | Authenticated reset with an empty body |
+
+The statistics include separate RX and TX rejection counts for unavailable
+MAC maps, future and stale timestamps, incompatible UTC models, and exceeding
+the uncertainty budget. TX also counts timestamps older than its send window.
+Requests received while the port is not grandmaster have their own counter.
+The original association and timestamp-error totals remain available.
 
 Unavailable measurements are JSON null. The web UI distinguishes the measured EMAC rate conversion from the applied hardware frequency correction, which is zero. The one-minute ring samples each second and stays in internal RAM. On rev3 with
 PSRAM, the extended ring retains seven days of one-minute samples. The NTP

@@ -42,6 +42,7 @@ static void test_map(void){
     assert(p4_clock_map_observe(&m,1500000000,10500009000,10500011000));
     assert(p4_clock_map_convert(&m,1600000000,10600020000,&system,&bound));
     assert(system>=10600011999&&system<=10600012001&&bound>=1250);
+    assert(p4_clock_map_convert_event(&m,1600000000,10600000000,&system,&bound)==P4_MAP_FUTURE);
     assert(!p4_clock_map_convert(&m,1600000000,12000000000,&system,&bound));
     assert(!p4_clock_map_convert(&m,2600000000,10500010000,&system,&bound));
     assert(!p4_clock_map_observe(&m,1700000000,10700000000,10700100000)); /* Wide bracket ignored. */

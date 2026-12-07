@@ -83,7 +83,7 @@ bool p4_ptp_stamp(const p4_clock_view_t *v, uint64_t event, int offset, p4_ptp_s
         v->sample.time.unix_sec < P4_PTP_MIN_EPOCH || v->sample.time.unix_sec >= P4_PTP_MAX_EPOCH)
         return false;
     uint64_t magnitude = event >= v->now_ns ? event - v->now_ns : v->now_ns - event;
-    if (magnitude > 250000000ULL) return false;
+    if (magnitude > P4_PTP_EVENT_MAX_AGE_NS) return false;
     int64_t delta = event >= v->now_ns ? (int64_t)magnitude : -(int64_t)magnitude;
     int64_t rate_ppb = (int64_t)((v->utc_rate - 1.0) * 1e9);
     int64_t ns = (int64_t)((v->sample.time.fraction * P4_PTP_NS) >> 32) + delta + delta * rate_ppb / NS;
@@ -92,6 +92,45 @@ bool p4_ptp_stamp(const p4_clock_view_t *v, uint64_t event, int offset, p4_ptp_s
     if (ns >= NS) { ns -= NS; ++s; }
     *out = (p4_ptp_stamp_t){s, (uint32_t)ns};
     return true;
+}
+
+static bool timing_qualified(const p4_clock_view_t *view) {
+    return view->sample.time.valid && (view->sample.time.quality == SNTP_QUALITY_PPS ||
+                                      view->sample.time.quality == SNTP_QUALITY_RTC_SQW);
+}
+
+static bool same_reference(const p4_clock_view_t *a, const p4_clock_view_t *b) {
+    return a->generation == b->generation && a->sample.time.quality == b->sample.time.quality;
+}
+
+void p4_ptp_publish_model(p4_ptp_timeline_t *t, const p4_clock_view_t *view, int offset) {
+    if (!timing_qualified(view) || offset < 19 || offset > 99) {
+        t->count = 0;
+        return;
+    }
+    if (t->count) {
+        const p4_clock_view_t *latest = &t->views[(t->next + P4_PTP_MODELS - 1) % P4_PTP_MODELS];
+        if (offset != t->utc_offset || !same_reference(view, latest) || view->now_ns < latest->now_ns)
+            t->count = 0;
+        else if (view->now_ns == latest->now_ns)
+            return;
+    }
+    t->utc_offset = offset;
+    t->views[t->next] = *view;
+    t->next = (t->next + 1) % P4_PTP_MODELS;
+    if (t->count < P4_PTP_MODELS) ++t->count;
+}
+
+const p4_clock_view_t *p4_ptp_event_model(const p4_ptp_timeline_t *t, const p4_clock_view_t *current,
+                                        uint64_t event, int offset) {
+    if (!timing_qualified(current) || t->utc_offset != offset) return NULL;
+    for (unsigned i = 0; i < t->count; ++i) {
+        const p4_clock_view_t *view = &t->views[(t->next + P4_PTP_MODELS - 1 - i) % P4_PTP_MODELS];
+        if (!same_reference(view, current)) return NULL;
+        if (view->now_ns <= event)
+            return event - view->now_ns <= P4_PTP_EVENT_MAX_AGE_NS ? view : NULL;
+    }
+    return NULL;
 }
 
 void p4_ptp_identity(const uint8_t mac[6], uint8_t id[8]) {

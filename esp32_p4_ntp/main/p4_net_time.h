@@ -30,6 +30,9 @@ typedef struct {
 } p4_clock_map_t;
 bool p4_mac_read_pair_valid(uint64_t first, uint64_t next, uint64_t bracket_ns, uint32_t increment_ns);
 bool p4_clock_map_observe(p4_clock_map_t *map,uint64_t mac_ns,uint64_t before,uint64_t after);
+typedef enum { P4_MAP_OK, P4_MAP_UNAVAILABLE, P4_MAP_FUTURE } p4_map_result_t;
+p4_map_result_t p4_clock_map_convert_event(const p4_clock_map_t *map,uint64_t mac_ns,uint64_t now,
+                                           uint64_t *system_ns,uint64_t *bound_ns);
 bool p4_clock_map_convert(const p4_clock_map_t *map,uint64_t mac_ns,uint64_t now,
                            uint64_t *system_ns,uint64_t *bound_ns);
 typedef struct {

@@ -14,6 +14,8 @@
 #define P4_PTP_MANAGEMENT 13u
 #define P4_PTP_MANAGEMENT_REPLY_MAX 80u
 #define P4_PTP_NS 1000000000ULL
+#define P4_PTP_EVENT_MAX_AGE_NS 250000000ULL
+#define P4_PTP_MODELS 16u
 #define P4_PTP_MIN_EPOCH 1577836800LL
 #define P4_PTP_MAX_EPOCH 7258118400LL
 extern const uint8_t p4_ptp_multicast[6];
@@ -51,6 +53,17 @@ typedef struct {
     int64_t seconds;
     uint32_t nanoseconds;
 } p4_ptp_stamp_t;
+
+/* Only the PTP worker writes this timeline. A new view takes effect at
+ * view.now_ns. Ordinary clock updates must never rewrite earlier intervals. */
+typedef struct {
+    p4_clock_view_t views[P4_PTP_MODELS];
+    unsigned count, next;
+    int utc_offset;
+} p4_ptp_timeline_t;
+void p4_ptp_publish_model(p4_ptp_timeline_t *timeline, const p4_clock_view_t *view, int utc_offset);
+const p4_clock_view_t *p4_ptp_event_model(const p4_ptp_timeline_t *timeline,
+                                        const p4_clock_view_t *current, uint64_t event, int utc_offset);
 
 p4_ptp_config_t p4_ptp_defaults(void);
 bool p4_ptp_config_valid(const p4_ptp_config_t *cfg);

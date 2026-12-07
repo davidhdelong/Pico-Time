@@ -4,6 +4,21 @@ Hardware-timestamped PTP grandmaster operation is available on wired Ethernet.
 The PTP page offers PTP 2.0 and 2.1 for the same Layer 2, two-step, end-to-end
 profile. PTP is disabled by default. [PTP architecture and configuration](PTP.md)
 
+The `0.15.5-kalman-test` build runs a two-state phase and frequency Kalman
+filter alongside the serving clock. After 60 valid updates, it compares its
+prediction with the live PLL's prediction of the same next qualified GNSS
+edge. It also compares frozen 30-second and 300-second forecasts. These
+forecasts estimate how each predictor ages without GNSS measurements and
+leave the deployed RTC holdover untouched. Reference gaps and rejected
+observations interrupt the longer forecasts. See **Clock & discipline** or
+`kalman_shadow` in `/api/health` for paired sample counts, RMS and peak errors,
+and resets. Counters accumulate in RAM until reboot. NTP and PTP use the
+existing servo throughout the experiment.
+
+This test build also checks Delay_Req timestamps after dequeue and retains
+the PTP UTC models needed to date queued events at their capture time.
+[PTP timestamp handling and diagnostics](PTP.md)
+
 ESP-IDF 6.1.1 firmware (application 0.15.3) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
