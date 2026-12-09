@@ -95,7 +95,7 @@ fn main() {
         .args(["../tools/export_dashboard.py", "../../main.c", variant])
         .arg(out.join("dashboard.html"));
     if env::var_os("CARGO_FEATURE_WWVB").is_some() {
-        dashboard_command.arg("--wwvb");
+        dashboard_command.args(["--wwvb", "--holdover-ui"]);
     }
     let dashboard = dashboard_command.status().expect("export C dashboard");
     assert!(dashboard.success(), "dashboard extraction failed");

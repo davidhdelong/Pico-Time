@@ -3786,12 +3786,20 @@ static const char http_dashboard[] =
     "<section><h2>WWVB radio-clock output</h2>"
     "<form id=wwvbform><fieldset id=wwvbedit disabled style='border:0;padding:0;margin:0'>"
     "<label><input id=wwvbenabled type=checkbox> Enable 60 kHz output</label>"
+#if WWVB_RTC_HOLDOVER_UI
+    "<p><label><input id=wwvbholdover type=checkbox> Allow broadcast during qualified RTC holdover</label></p>"
+#endif
     "<p><label>Start <input id=wwvbstart type=time value='00:00' required></label> "
     "<label>Stop <input id=wwvbstop type=time value='00:00' required></label></p>"
     "<button type=submit>Apply schedule</button> <span id=wwvbsave role=status></span></fieldset></form>"
     "<p id=wwvbstatus role=status>Waiting for device</p>"
     "<p class=note>Daily appliance time (<span id=wwvbzone>-</span>). "
-    "Stop earlier than start runs overnight. Equal times run all day. Settings reset on reboot.</p></section>"
+    "Stop earlier than start runs overnight. Equal times run all day. "
+#if WWVB_RTC_HOLDOVER_UI
+    "Settings are saved to EEPROM.</p></section>"
+#else
+    "Settings reset on reboot.</p></section>"
+#endif
 #endif
     "<section><h2>RTC / holdover</h2><dl><dt>RTC state</dt><dd id=rtc>-</dd><dt>SQW reference</dt><dd id=sqw>-</dd><dt>SQW offset from GPS</dt><dd id=phase>-</dd><dt>32 kHz reference</dt><dd id=rtc_32k>-</dd><dt>Holdover age</dt><dd id=rtc_age>-</dd><dt>Holdover uncertainty</dt><dd id=rtc_error>-</dd></dl><p class=note id=phase_note>Waiting for a qualified phase mapping.</p></section>"
     "</div><details><summary>Timing diagnostics</summary><div class=grid>"
@@ -3814,15 +3822,26 @@ static const char http_dashboard[] =
     "const wwvbTime=m=>String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');"
     "function wwvbRender(d){if(!Number.isInteger(d.wwvb_start)||!Number.isInteger(d.wwvb_stop))return;"
     "if(!wwvbLoaded){$('wwvbenabled').checked=d.wwvb_enabled;$('wwvbstart').value=wwvbTime(d.wwvb_start);"
+#if WWVB_RTC_HOLDOVER_UI
+    "$('wwvbholdover').checked=d.wwvb_holdover===true;"
+#endif
     "$('wwvbstop').value=wwvbTime(d.wwvb_stop);$('wwvbedit').disabled=false;wwvbLoaded=true;}"
     "v('wwvbzone',d.timezone_name);v('wwvbstatus',['Disabled','Waiting for GPS/PPS','Waiting for timezone',"
-    "'Outside scheduled hours','Waiting for the next UTC minute','Broadcasting','PWM unavailable'][d.wwvb_status]);}"
+    "'Outside scheduled hours','Waiting for the next UTC minute','Broadcasting','PWM unavailable'"
+#if WWVB_RTC_HOLDOVER_UI
+    ",'Broadcasting in RTC holdover'"
+#endif
+    "][d.wwvb_status]);}"
     "$('wwvbform').onsubmit=async e=>{e.preventDefault();if(!wwvbLoaded||wwvbSaving)return;"
     "let a=$('wwvbstart').value,b=$('wwvbstop').value;"
     "if(!/^[0-9]{2}:[0-9]{2}$/.test(a)||!/^[0-9]{2}:[0-9]{2}$/.test(b))return;"
     "wwvbSaving=true;$('wwvbedit').disabled=true;v('wwvbsave','Applying…');"
     "const ac=new AbortController(),timeout=setTimeout(()=>ac.abort(),5000);"
-    "try{const r=await fetch('/api/wwvb/'+($('wwvbenabled').checked?1:0)+'/'+a+'/'+b,"
+    "try{const r=await fetch('/api/wwvb/'+($('wwvbenabled').checked?1:0)+'/'+a+'/'+b"
+#if WWVB_RTC_HOLDOVER_UI
+    "+'/'+($('wwvbholdover').checked?1:0)"
+#endif
+    ","
     "{method:'PUT',cache:'no-store',signal:ac.signal});await r.text();if(!r.ok)throw Error('Rejected');"
     "v('wwvbsave','Applied');tick()}catch(e){v('wwvbsave','Could not confirm settings. Reload to check.')}"
     "finally{clearTimeout(timeout);wwvbSaving=false;$('wwvbedit').disabled=false}};"

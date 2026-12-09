@@ -1,15 +1,20 @@
 //! Legacy WWVB amplitude code and local scheduling for the Pico transmitter.
 //! The local timezone controls the schedule. The transmitted calendar is UTC.
-use crate::{civil, epoch, timezone};
+use crate::{civil, epoch, timezone, timing::Quality};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Schedule {
     pub enabled: bool,
+    pub holdover: bool,
     pub start: u16,
     pub stop: u16,
 }
 
 impl Schedule {
+    pub const fn accepts_clock(self, quality: Quality) -> bool {
+        matches!(quality, Quality::Pps) || (self.holdover && matches!(quality, Quality::RtcSqw))
+    }
+
     pub const fn all_day(self) -> bool {
         self.start == self.stop
     }
@@ -56,8 +61,14 @@ impl Schedule {
         };
         let start = minute(parts.next()?)?;
         let stop = minute(parts.next()?)?;
+        let holdover = match parts.next() {
+            None | Some(b"0") => false,
+            Some(b"1") => true,
+            _ => return None,
+        };
         parts.next().is_none().then_some(Self {
             enabled,
+            holdover,
             start,
             stop,
         })

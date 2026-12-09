@@ -58,6 +58,7 @@ fn run<T>(future: impl Future<Output = T>) -> T {
 
 const OVERNIGHT: Schedule = Schedule {
     enabled: true,
+    holdover: false,
     start: 1320,
     stop: 360,
 };
@@ -65,6 +66,29 @@ const DISABLED: Schedule = Schedule {
     enabled: false,
     ..OVERNIGHT
 };
+
+#[test]
+fn legacy_schedule_and_holdover_switch_survive_reboot() {
+    // WWV1 page from the old layout with generation zero and reserved bytes zero.
+    let mut chip = Memory::blank();
+    chip.slots[0][..16].copy_from_slice(b"WWV1\0\0\0\0\x28\x05\x68\x01\x01\0\0\0");
+    let crc = pico_time_core::broadcast::crc32_ieee(&chip.slots[0][..16]);
+    chip.slots[0][16..].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(run(wwvb_storage::restore(&mut chip)), Some(OVERNIGHT));
+
+    let opted_in = Schedule {
+        holdover: true,
+        ..OVERNIGHT
+    };
+    chip.torn_write = true;
+    assert!(!run(wwvb_storage::save(&mut chip, opted_in)));
+    assert_eq!(run(wwvb_storage::restore(&mut chip)), Some(OVERNIGHT));
+    chip.torn_write = false;
+    assert!(run(wwvb_storage::save(&mut chip, opted_in)));
+    assert_eq!(run(wwvb_storage::restore(&mut chip)), Some(opted_in));
+    assert!(run(wwvb_storage::save(&mut chip, OVERNIGHT)));
+    assert_eq!(run(wwvb_storage::restore(&mut chip)), Some(OVERNIGHT));
+}
 
 #[test]
 fn empty_and_unchanged_saves_read_back_without_extra_writes() {

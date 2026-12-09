@@ -1,6 +1,7 @@
 use pico_time_core::{
     http_request::{Decoder, Route},
     timezone,
+    timing::Quality,
     wwvb::{encode_minute, Envelope, Schedule},
     NS,
 };
@@ -35,10 +36,11 @@ fn frame_contains_utc_bcd_markers_and_us_dst_flags() {
 fn schedule_and_streamed_put_match_the_dashboard() {
     let schedule = Schedule {
         enabled: true,
+        holdover: true,
         start: 1320,
         stop: 360,
     };
-    let line = b"PUT /api/wwvb/1/22:00/06:00 HTTP/1.1\r\nHost: pico\r\n\r\n";
+    let line = b"PUT /api/wwvb/1/22:00/06:00/1 HTTP/1.1\r\nHost: pico\r\n\r\n";
     for size in 1..=line.len() {
         let mut decoder = Decoder::with_wwvb(true);
         let route = line.chunks(size).find_map(|c| decoder.feed(c));
@@ -48,6 +50,7 @@ fn schedule_and_streamed_put_match_the_dashboard() {
         b"PUT /api/wwvb/1/24:00/06:00 HTTP/1.1\r\n\r\n".as_slice(),
         b"PUT /api/wwvb/0/22:00/06:60 HTTP/1.1\r\n\r\n",
         b"PUT /api/wwvb/1/22:00/06:00/ HTTP/1.1\r\n\r\n",
+        b"PUT /api/wwvb/1/22:00/06:00/2 HTTP/1.1\r\n\r\n",
     ] {
         assert_eq!(
             Decoder::with_wwvb(true).feed(malformed),
@@ -55,12 +58,25 @@ fn schedule_and_streamed_put_match_the_dashboard() {
         );
     }
     assert_eq!(Decoder::new().feed(line), Some(Route::NotFound));
+    for request in [
+        b"PUT /api/wwvb/1/22:00/06:00 HTTP/1.1\r\n".as_slice(),
+        b"PUT /api/wwvb/1/22:00/06:00/0 HTTP/1.1\r\n",
+    ] {
+        assert_eq!(
+            Schedule::parse_request(request),
+            Some(Schedule {
+                holdover: false,
+                ..schedule
+            })
+        );
+    }
     let day = 1_772_928_000;
     assert!(schedule.allows(day + 22 * 3600, 0));
     assert!(schedule.allows(day + 6 * 3600 - 1, 0));
     assert!(!schedule.allows(day + 6 * 3600, 0));
     let local = Schedule {
         enabled: true,
+        holdover: false,
         start: 120,
         stop: 240,
     };
@@ -68,6 +84,22 @@ fn schedule_and_streamed_put_match_the_dashboard() {
     assert!(!local.allows(day + 8 * 3600 - 1, chicago));
     assert!(local.allows(day + 8 * 3600, chicago));
     assert!(!local.allows(day + 9 * 3600, chicago));
+}
+
+#[test]
+fn holdover_opt_in_only_allows_qualified_rtc_time() {
+    let default = Schedule::default();
+    let opted_in = Schedule {
+        holdover: true,
+        ..default
+    };
+    assert!(default.accepts_clock(Quality::Pps));
+    assert!(!default.accepts_clock(Quality::RtcSqw));
+    assert!(opted_in.accepts_clock(Quality::Pps));
+    assert!(opted_in.accepts_clock(Quality::RtcSqw));
+    for quality in [Quality::None, Quality::CoarseRtc, Quality::CoarseGps] {
+        assert!(!opted_in.accepts_clock(quality));
+    }
 }
 
 #[test]

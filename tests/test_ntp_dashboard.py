@@ -14,9 +14,10 @@ source = pathlib.Path("main.c").read_text()
 dashboard = source.split("static const char http_dashboard[] =", 1)[1].split(
     "static int rtc_append_health_json", 1
 )[0]
-for variant, wwvb in product((0, 1), repeat=2):
+for variant, (wwvb, holdover_ui) in product((0, 1), ((0, 0), (1, 0), (1, 1))):
     preprocessed = subprocess.run(
-        ["cc", "-E", "-P", "-x", "c", f"-DGPS_PROTOCOL_UBX={variant}", f"-DWWVB_ENABLE={wwvb}", "-"],
+        ["cc", "-E", "-P", "-x", "c", f"-DGPS_PROTOCOL_UBX={variant}", f"-DWWVB_ENABLE={wwvb}",
+         f"-DWWVB_RTC_HOLDOVER_UI={holdover_ui}", "-"],
         input=dashboard, text=True, capture_output=True, check=True,
     ).stdout
     html = "".join(ast.literal_eval(s) for s in re.findall(r'"(?:[^"\\]|\\.)*"', preprocessed))
@@ -45,6 +46,8 @@ for variant, wwvb in product((0, 1), repeat=2):
         if wwvb:
             data.update(wwvb_enabled=False, wwvb_start=0, wwvb_stop=0,
                         wwvb_status=0, timezone_name="America/Chicago")
+        if holdover_ui:
+            data.update(wwvb_holdover=True)
         program = "const ids=" + json.dumps(ids) + ";\n"
         program += "const data=" + json.dumps(data) + ";\n"
         program += r"""
@@ -73,7 +76,15 @@ setTimeout(async()=>{
     elements.wwvbstart.value='22:00';
     elements.wwvbstop.value='06:00';
     await elements.wwvbform.onsubmit({preventDefault(){}});
-    assert.equal(wwvbRequest,'/api/wwvb/1/22:00/06:00');
+    assert.equal(wwvbRequest,elements.wwvbholdover?'/api/wwvb/1/22:00/06:00/1':'/api/wwvb/1/22:00/06:00');
+    if(elements.wwvbholdover){
+      assert.equal(elements.wwvbholdover.checked,true);
+      data.wwvb_status=7;await tick();
+      assert.equal(elements.wwvbstatus.textContent,'Broadcasting in RTC holdover');
+      elements.wwvbholdover.checked=false;
+      await elements.wwvbform.onsubmit({preventDefault(){}});
+      assert.equal(wwvbRequest,'/api/wwvb/1/22:00/06:00/0');
+    }
     assert.equal(elements.wwvbsave.textContent,'Applied');
     data.wwvb_enabled=true;data.wwvb_status=5;
     await tick();

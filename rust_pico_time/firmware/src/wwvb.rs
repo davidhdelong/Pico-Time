@@ -108,7 +108,8 @@ fn configure(schedule: Schedule) {
     CONFIG.store(
         u32::from(schedule.start)
             | (u32::from(schedule.stop) << 11)
-            | (u32::from(schedule.enabled) << 22),
+            | (u32::from(schedule.enabled) << 22)
+            | (u32::from(schedule.holdover) << 23),
         Relaxed,
     );
     CHANGED.signal(());
@@ -120,6 +121,7 @@ fn schedule() -> Schedule {
         start: (packed & 0x7ff) as u16,
         stop: ((packed >> 11) & 0x7ff) as u16,
         enabled: packed & (1 << 22) != 0,
+        holdover: packed & (1 << 23) != 0,
     }
 }
 
@@ -127,8 +129,9 @@ pub fn append_health(out: &mut impl Write) -> core::fmt::Result {
     let settings = schedule();
     write!(
         out,
-        ",\"wwvb_enabled\":{},\"wwvb_start\":{},\"wwvb_stop\":{},\"wwvb_status\":{}}}",
+        ",\"wwvb_enabled\":{},\"wwvb_holdover\":{},\"wwvb_start\":{},\"wwvb_stop\":{},\"wwvb_status\":{}}}",
         settings.enabled,
+        settings.holdover,
         settings.start,
         settings.stop,
         STATUS.load(Relaxed)
@@ -162,7 +165,7 @@ pub async fn task(mut pwm: Pwm<'static>) {
                 let s = s.borrow();
                 (s.clock.selected(crate::now_ns()), s.timezone)
             });
-            if selected.quality != Quality::Pps {
+            if !settings.accepts_clock(selected.quality) {
                 envelope.carrier(None);
                 1
             } else if !settings.all_day() && !zone.valid {
@@ -179,7 +182,11 @@ pub async fn task(mut pwm: Pwm<'static>) {
                 if !allowed {
                     3
                 } else if envelope.active() {
-                    5
+                    if selected.quality == Quality::RtcSqw {
+                        7
+                    } else {
+                        5
+                    }
                 } else {
                     4
                 }

@@ -26,6 +26,8 @@ impl Record {
         bytes[8..10].copy_from_slice(&self.schedule.start.to_le_bytes());
         bytes[10..12].copy_from_slice(&self.schedule.stop.to_le_bytes());
         bytes[12] = u8::from(self.schedule.enabled);
+        // Existing WWV1 records have zero in this reserved byte.
+        bytes[13] = u8::from(self.schedule.holdover);
         let crc = crc32_ieee(&bytes[..16]);
         bytes[16..].copy_from_slice(&crc.to_le_bytes());
         bytes
@@ -34,7 +36,8 @@ impl Record {
     fn decode(bytes: PageRecord) -> Option<Self> {
         if &bytes[..4] != b"WWV1"
             || bytes[12] > 1
-            || bytes[13..16] != [0; 3]
+            || bytes[13] > 1
+            || bytes[14..16] != [0; 2]
             || crc32_ieee(&bytes[..16]) != u32::from_le_bytes(bytes[16..].try_into().unwrap())
         {
             return None;
@@ -48,6 +51,7 @@ impl Record {
             generation: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
             schedule: Schedule {
                 enabled: bytes[12] == 1,
+                holdover: bytes[13] == 1,
                 start,
                 stop,
             },

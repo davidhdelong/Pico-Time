@@ -14,8 +14,9 @@ def declaration(source):
     return source[start:end]
 
 
-def render(source, ubx, wwvb=False):
-    expanded=subprocess.run(['cc','-E','-P','-x','c',f'-DGPS_PROTOCOL_UBX={int(ubx)}',f'-DWWVB_ENABLE={int(wwvb)}','-'],
+def render(source, ubx, wwvb=False, holdover_ui=False):
+    expanded=subprocess.run(['cc','-E','-P','-x','c',f'-DGPS_PROTOCOL_UBX={int(ubx)}',f'-DWWVB_ENABLE={int(wwvb)}',
+                             f'-DWWVB_RTC_HOLDOVER_UI={int(holdover_ui)}','-'],
                             input=declaration(source),text=True,stdout=subprocess.PIPE,check=True).stdout
     html=''.join(ast.literal_eval(token) for token in re.findall(r'"(?:\\.|[^"\\])*"',expanded))
     if not html.startswith('<!doctype html>') or not html.endswith('</html>'):
@@ -25,8 +26,9 @@ def render(source, ubx, wwvb=False):
 
 if __name__=='__main__':
     source,variant,output,*options=sys.argv[1:]
-    assert options in ([], ['--wwvb'])
+    assert options in ([], ['--wwvb'], ['--wwvb', '--holdover-ui'])
     assert variant in ('l76k','ubx')
-    html = render(Path(source).read_text(), variant == 'ubx', bool(options)).encode()
+    html = render(Path(source).read_text(), variant == 'ubx', bool(options),
+                  '--holdover-ui' in options).encode()
     Path(output).write_bytes(html)
     Path(output + '.gz').write_bytes(gzip.compress(html, mtime=0))

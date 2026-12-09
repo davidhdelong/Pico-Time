@@ -23,10 +23,12 @@ signals. WWVB builds require the HTTP dashboard for schedule control. See the
 
 Enable the output and set the daily window in the dashboard. Overnight
 windows follow the appliance's timezone, and equal start and stop times permit
-all-day operation. The envelope uses qualified GPS/PPS UTC and starts on a
-whole UTC minute.
+all-day operation. **Allow broadcast during qualified RTC holdover** is off by
+default. When enabled, the transmitter can use qualified RTC UTC during GPS
+loss and stops when the clock falls below holdover quality. A new frame starts
+on a whole UTC minute.
 
-Rust 0.3.3 saves the enable switch and both times in an AT24C32 EEPROM on the
+The firmware saves both switches and both times in an AT24C32 EEPROM on the
 RTC I²C bus. The default 7-bit address is `0x57`; set
 `PICO_WWVB_EEPROM_ADDR` to the wired address if it differs. The firmware
 reserves two pages at `0x0FC0` and `0x0FE0`. On **Apply schedule**, it
@@ -34,6 +36,7 @@ reads the stored settings and verifies any new write byte for byte before
 reporting success or changing the active schedule. An unchanged save still
 reads and verifies the stored record. On reboot the firmware restores the newest
 valid record, or starts disabled if the EEPROM is missing or unreadable.
+Schedules saved by earlier firmware restore with holdover disabled.
 Physical EEPROM reboot verification and WWVB reception remain pending.
 
 ## Current compatibility build
