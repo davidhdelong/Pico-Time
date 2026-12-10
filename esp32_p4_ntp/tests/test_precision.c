@@ -102,6 +102,7 @@ static void servo(void) {
         double true_edge=1e9,old_error=0,new_error=0;
         uint64_t edge=1000000000;uint32_t rng=12345+scenario;
         (void)p4_clock_pps(&c,edge);
+        assert(p4_clock_utc(&c,1795000000,edge+100000000));
         for(unsigned i=1;i<=36000;++i) {
             /* ten hours per scenario: stationary, slow ramp, thermal cycle,
              * and a frequency step. Captures quantize to the P4's 100 ns tick. */
@@ -116,12 +117,13 @@ static void servo(void) {
             uint32_t measured=(uint32_t)(next-edge);edge=next;
             if(i>1000 && !(scenario==3 && i<18200 && i>=18000)) {
                 double eold=legacy_forecast(&old)-period;
-                double enew=(int64_t)c.servo_period_ns+c.period_rate-period;
+                double enew=(int64_t)c.frequency_period_ns-period;
                 old_error+=eold*eold;new_error+=enew*enew;
             }
             legacy_update(&old,measured);assert(p4_clock_pps(&c,next));
+            assert(p4_clock_utc(&c,1795000000+i,next+100000000));
         }
-        printf("10h servo scenario %u: forecast RMSE legacy %.3f ns, fractional %.3f ns\n",
+        printf("10h servo scenario %u: forecast RMSE legacy %.3f ns, regression %.3f ns\n",
             scenario,sqrt(old_error/35000),sqrt(new_error/35000));
         total_old+=old_error;total_new+=new_error;
     }

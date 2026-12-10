@@ -34,10 +34,9 @@ FIELDS = ('version', 'uptime_s', 'clock_state', 'pps_sequence', 'pps_raw_edge_ns
           'pps_qerr_state', 'pps_qerr_unavailable', 'frequency_source',
           'stability_tau_s', 'stability_adev_ppb', 'stability_terms',
           'stability_window_s', 'stability_observed_s', 'stability_resets',
-          'adaptive_profile_ready', 'adaptive_validation_samples',
-          'adaptive_baseline_rmse_ns', 'adaptive_learning_rmse_ns',
-          'adaptive_slow_rmse_ns', 'adaptive_fast_rmse_ns',
-          'adaptive_correction_ns', 'adaptive_guard_rejections', 'adaptive_switches',
+          'frequency_period_ns', 'frequency_innovation_ns', 'regression_ready',
+          'regression_fit_samples', 'regression_prunes', 'regression_rate_sigma_ppb',
+          'regression_residual_sigma_ns', 'pps_interval_mad_ns',
           'pps_phase_active', 'pps_phase_residual_ns', 'pps_phase_displacement_ns',
           'pps_phase_frequency_trim_ppb', 'pps_phase_samples', 'pps_phase_rejected',
           'pps_phase_reacquisitions', 'pps_phase_resets')
@@ -87,7 +86,8 @@ def record(args):
 
 def analyze(path):
     rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
-    scores = {'baseline': [], 'baseline_when_model_valid': [], 'learned_model': [], 'served_period': []}
+    scores = {'baseline': [], 'baseline_when_model_valid': [], 'learned_model': [],
+              'regression': [], 'served_period': []}
     gaps = 0
     previous = None
     good = [r for r in rows if 'error' not in r]
@@ -95,11 +95,15 @@ def analyze(path):
         if previous and row['version'] == previous['version'] and row['pps_sequence'] == previous['pps_sequence']+1 and row['pps_raw_edge_ns'] > previous['pps_raw_edge_ns']:
             if row['clock_state'] == previous['clock_state'] == 'LOCKED':
                 actual = row['pps_last_interval_ns']
-                scores['baseline'].append(actual-(previous['ab_period_ns']+previous['ab_rate_ns_per_sec']))
                 scores['served_period'].append(actual-previous['pps_period_ns'])
-                if previous['learning_model_valid']:
-                    scores['learned_model'].append(actual-previous['learning_prediction_ns'])
-                    scores['baseline_when_model_valid'].append(actual-(previous['ab_period_ns']+previous['ab_rate_ns_per_sec']))
+                if previous.get('regression_ready') and previous.get('frequency_period_ns') is not None:
+                    scores['regression'].append(actual-previous['frequency_period_ns'])
+                if previous.get('ab_period_ns') is not None and previous.get('ab_rate_ns_per_sec') is not None:
+                    baseline = actual-(previous['ab_period_ns']+previous['ab_rate_ns_per_sec'])
+                    scores['baseline'].append(baseline)
+                    if previous.get('learning_model_valid'):
+                        scores['learned_model'].append(actual-previous['learning_prediction_ns'])
+                        scores['baseline_when_model_valid'].append(baseline)
         elif previous:
             gaps += 1
         previous = row

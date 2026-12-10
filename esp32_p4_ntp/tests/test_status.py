@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
     exe = folder / 'status'
     subprocess.run(['cc', '-DRTC_32K_HOST_TEST=1', '-DRTC_32KHZ_GPIO=2', '-std=c11', '-Wall', '-Wextra', '-Werror',
                     '-I' + str(root), '-I' + str(root / 'esp32_p4_ntp/main'),
-                    str(unit), 'esp32_p4_ntp/main/p4_clock.c', 'esp32_p4_ntp/main/p4_learning.c', 'esp32_p4_ntp/main/p4_stability.c', 'esp32_p4_ntp/main/p4_adaptive.c', 'esp32_p4_ntp/main/p4_phase.c', 'esp32_p4_ntp/main/p4_kalman.c', 'esp32_p4_ntp/main/p4_rtc.c', 'rtc_32k.c',
+                    str(unit), 'esp32_p4_ntp/main/p4_clock.c', 'esp32_p4_ntp/main/p4_stability.c', 'esp32_p4_ntp/main/p4_phase.c', 'esp32_p4_ntp/main/p4_regression.c', 'esp32_p4_ntp/main/p4_rtc.c', 'rtc_32k.c',
                     'rtc_holdover.c', 'ntp_uncertainty.c', 'timezone_lookup.c',
                     'esp32_p4_ntp/main/gnss.c', 'ubx.c',
                     'generated/timezone_data.c', '-lm', '-o', str(exe)], cwd=root, check=True)
@@ -110,21 +110,15 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
     assert nav['rtc_aging_failed'] is False and nav['rtc_aging_adjustments']==nav['rtc_aging_failures']==0
     assert holdover['rtc_trim_test_ready'] is False and holdover['rtc_trim_test_candidate_delta']==0
     assert nav['stability_adev_ppb']==[None]*4
-    assert not nav['kalman_shadow']['ready']
-    assert nav['kalman_shadow']['regression']['rate_ppb'] is None
-    assert all(row['kalman_rms_ns'] is None for row in nav['kalman_shadow']['forecast'])
-    assert stable['kalman_shadow']['ready']
-    assert all(row['samples'] > 0 and row['kalman_rms_ns'] == 0
-               for row in stable['kalman_shadow']['forecast'])
-    assert stable['kalman_shadow']['regression']['rate_ppb']==-27700
-    assert [row['seconds'] for row in stable['kalman_shadow']['forecast']]==[1,30,60,300]
-    assert all(row['regression_rms_ns']==0 and row['regression_covered']==row['samples']
-               for row in stable['kalman_shadow']['forecast'])
-    assert not expired['kalman_shadow']['ready'] and expired['kalman_shadow']['resets'] == 1
+    assert not nav['regression_ready'] and nav['regression_rate_sigma_ppb'] is None
+    assert stable['regression_ready'] and stable['regression_fit_samples']==64
+    assert stable['frequency_period_ns']==999972300
+    assert stable['regression_rate_sigma_ppb']>0
+    assert not expired['regression_ready'] and expired['regression_fit_samples']==0
     assert locked['stability_adev_ppb'][:2]==[0,0] and locked['stability_adev_ppb'][2:]==[None,None]
     assert stable['stability_tau_s']==[1,10,100,1000] and stable['stability_adev_ppb']==[0]*4
     assert stable['stability_reference']=='LOCAL_TIMER_VS_GPS_PPS'
-    assert stable['frequency_source']=='BASELINE' and stable['adaptive_validation_samples']==128
+    assert stable['frequency_source']=='REGRESSION'
     assert expired['stability_adev_ppb']==[None]*4 and expired['frequency_source']=='UNQUALIFIED'
     assert expired['stability_window_s']==0
     assert unavailable['pps_qerr_state']=='RECEIVER_INVALID'
@@ -143,16 +137,15 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
     assert nav['gnss_nmea_frames'] == 10 and nav['gnss_ubx_frames'] == 0
     assert stale['fix'] is False
     assert locked['fix'] is True and locked['clock_state'] == 'LOCKED'
-    assert locked['learning_mode']=='TRAINING' and locked['learning_active'] is False
-    assert locked['learning_blocks'] > 0 and locked['learning_validation_samples']==0
-    assert locked['ab_alpha_shift']==3 and locked['ab_beta_shift']==6
-    assert locked['ab_period_ns']==locked['pps_period_ns']
+    assert locked['frequency_source']=='REGRESSION' and locked['regression_ready']
+    assert locked['frequency_period_ns']==locked['pps_period_ns']
     assert locked['gnss_association_learned'] is True
     assert locked['gnss_association_window_us'] == 25000
     assert locked['gnss_latency_us'] == 100000
     assert locked['satellite_details_valid'] is False
     assert locked['tim_tp_valid'] is False
     assert holdover['clock_state']=='HOLDOVER' and holdover['sntp_stratum']==2
+    assert holdover['frequency_source']=='RTC_HOLDOVER' and not holdover['regression_ready']
     assert holdover['rtc_qualified'] and holdover['rtc_32k_epoch_valid']
     assert holdover['rtc_sqw_present'] is False and holdover['rtc_phase_qualified'] is False
     assert holdover['rtc_32k_capture_bound_ns']==62000

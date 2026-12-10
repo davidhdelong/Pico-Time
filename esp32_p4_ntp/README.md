@@ -4,43 +4,25 @@ Hardware-timestamped PTP grandmaster operation is available on wired Ethernet.
 The PTP page offers PTP 2.0 and 2.1 for the same Layer 2, two-step, end-to-end
 profile. PTP is disabled by default. [PTP architecture and configuration](PTP.md)
 
-The `0.15.7-dropout-test` build compares the serving PLL with the two-state
-Kalman filter and a rolling fit of phase and oscillator rate to qualified GNSS
-PPS captures. The fit retains up to 64 edges and drops the oldest half when
-clusters of same-sign residuals suggest the frequency model has changed.
-After 60 valid updates, all three predictors take the same starting edge for
-each 1, 30, 60 and 300 second forecast. Their estimates are frozen for that
-interval and scored against the later PPS edge. Reference gaps and rejected
-observations interrupt unfinished forecasts.
+The `0.15.8-regression` build uses rolling linear regression as the GPS PPS
+frequency estimator. The startup interval median supplies the rate until the
+fit has 16 qualified edges. The fit uses up to 64 consecutive edges and
+shortens its window when clustered residuals indicate a rate change. The
+phase loop aligns served UTC to PPS and preserves rate and phase continuity.
+An isolated phase spike restarts the fit while retaining the last validated
+rate. Loss of the qualified GNSS reference resets the fit and leaves the
+existing DS3231 32 kHz holdover policy in charge.
 
-**Clock & discipline** and `kalman_shadow` in `/api/health` show paired RMS,
-the regression rate and empirical coverage of its nominal three-sigma
-prediction interval. The API also reports peak errors and mean prediction
-bounds. The regression uses a 100 ns residual noise floor. The nominal
-interval assumes a constant rate over the forecast and can miss real drift.
-Statistics accumulate in RAM until reboot. The experiment leaves NTP, PTP,
-and RTC holdover on the existing clock path.
+The dashboard and `/api/health` report the active frequency source, sample
+count, fit residual spread, rate standard error, and fitted and served
+periods. Fit statistics describe the local timer against GPS PPS. The
+existing conservative uncertainty floor remains in effect for NTP and PTP.
 
-Open **PPS dropout test**, choose 30, 60 or 300 seconds, and enter the device
-update key to start. The test takes the latest qualified models at one GPS
-PPS edge, withholds subsequent updates from those copies, and scores them
-against each later hardware-captured edge. It reports RMS, peak and signed
-error through the end of the gap, plus regression uncertainty coverage.
-A missing or unqualified reference ends the test early. The physical GPS,
-production clock, and RTC remain in normal operation. The experiment measures
-open-loop drift and error at the first returning edge. It does not run the
-production RTC failover or measure settling after GPS reacquisition.
-
-`GET /api/dropout` returns the latest run, kept in RAM until reboot or the
-next run. Send a bodyless `POST /api/dropout?seconds=60` to start or
-`POST /api/dropout?action=cancel` to stop. Both POST commands require
-`X-Update-Key`. Only one test may run at a time.
-
-This test build also checks Delay_Req timestamps after dequeue and retains
+PTP checks Delay_Req timestamps after dequeue and retains
 the PTP UTC models needed to date queued events at their capture time.
 [PTP timestamp handling and diagnostics](PTP.md)
 
-ESP-IDF 6.1.1 firmware (application 0.15.3) for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
+ESP-IDF 6.1.1 firmware for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the
 [Waveshare schematic](https://files.waveshare.com/wiki/ESP32-P4-ETH/ESP32-P4-ETH-datasheet.pdf).
 The internal RMII MAC uses the onboard IP101 PHY, GPIO31 MDC, GPIO52 MDIO,
@@ -68,7 +50,7 @@ The UBX rev3 appliance was updated over Ethernet with the NTP broadcast build. T
   PPS-associated messages, a median/MAD filter learns UART latency and tightens
   the residual window to 25–50 ms. Rejected samples cannot widen the window;
   a three-second UTC-message interruption or PPS fault/gap restarts learning. Four good consecutive intervals qualify
-  the reference. Robust interval rejection and alpha-beta frequency tracking
+  the reference. Robust interval rejection and regression frequency tracking
   discipline the clock; the existing UTC continuity/slew logic is reused.
 - IPv4 Ethernet DHCP, UDP/123 NTP v3/v4 clients, stratum 1 / `GPS ` when locked,
   stratum 2 / `RTC ` during qualified DS3231 holdover.
@@ -216,48 +198,6 @@ count and input level. JSON identifies `rtc_input: "32KHZ"` and exposes
 and `rtc_32k_epoch_fraction_ns`. Legacy SQW fields are explicitly disabled/zero
 with GPIO −1; the old SQW phase field is not repurposed as a physical phase.
 See [the 0.7.0 implementation/build handoff](../docs/esp32-p4-rtc-32k.md).
-
-## Bounded learning time discipline (0.6.0+)
-
-The original alpha-beta servo remains the baseline, with the Pico's gains
-(alpha 1/8, beta 1/64), median/MAD interval rejection, UTC continuity and shared
-GNSS recovery/RTC holdover policy. A separate **online supervised linear
-regression** learns slow PPS-frequency drift; it is not a neural network or a
-new UTC reference. Training uses accepted intervals only while GNSS UTC/PPS is
-qualified. It uses neither NMEA arrival latency nor network/client offsets as
-clock-frequency training targets.
-
-Every 16 accepted intervals form an averaged training block. A rolling window
-of up to 32 blocks fits frequency versus elapsed sample time. After at least
-eight blocks, each one-second forecast is scored against the next PPS interval
-**before** that interval enters training, alongside the actual alpha-beta
-one-step forecast. With 64 fresh validation samples, learning engages after
-30 consecutive accepted PPS updates with more than a 15% reduction in mean
-squared prediction error. It disengages after 30 consecutive updates with
-a reduction of 5% or less. Training restarts after source loss or a clock fault.
-
-Only 25% of the learned prediction difference is applied, limited to ±2 ppm
-(2,000 ns per nominal second). Normal transitions ramp the correction by at
-most 25 ns per accepted interval, including the return to zero. A failed
-guard, invalid model or source loss removes the correction immediately.
-GPS still determines
-phase and epoch; the model cannot promote stratum, replace missing PPS, extend
-RTC holdover or lower uncertainty. Any difference from the baseline period is
-added to the conservative frequency/age uncertainty allowance. RTC 32k
-calibration uses the baseline PPS servo to avoid feedback.
-
-The **Time Discipline** panel and `/api/health` expose the baseline period,
-median/MAD, gains, innovation/rate, served period, learning state, block and
-validation progress, forecast errors, learned correction and drift. Learning
-state is `TRAINING`, `VALIDATING`, `ACTIVE`, or `BASELINE`. Guard counts and
-training history belong to the current learning session and reset with it.
-
-All training data and coefficients stay in bounded RAM, without periodic flash
-writes or network training services. No temperature predictor is enabled: the
-DS3231 sensor is not treated as the P4 oscillator's temperature. Synthetic
-100 ns-quantized PPS tests demonstrate a benefit for the tested slow-drift/noise
-profiles; board accuracy and improvement require hardware measurement after
-flashing. See [the implementation/build handoff](../docs/esp32-p4-learning-discipline.md).
 
 ## Wiring
 
@@ -648,8 +588,7 @@ clock to up to 32 cross timestamps (about eight seconds), and rejects clock-map
 outliers. Timestamp conversion fails closed on a suspected step, stale mapping
 or excessive uncertainty. Model bounds propagate every read bracket and include
 observed residuals and a drift allowance; a smaller bound is not an accuracy
-measurement. The baseline servo now carries integer division remainders to avoid
-a dead band for small innovations, retaining its original gains and limits.
+measurement.
 
 The dashboard shows map sample/residual/rejection statistics and whether a valid
 TIM-TP correction was actually applied. The installed NEO-F10N currently sets
@@ -715,7 +654,7 @@ polling and bounded backoff use one request at a time, pause when hidden, and
 insert device strings as plain text. See
 [the dashboard build/test handoff](../docs/esp32-p4-dashboard.md).
 
-## Measured stability and adaptive filtering (0.10.0+)
+## Measured stability
 
 Overlapping Allan deviation at 1/10/100/1000 seconds now reports the captured
 local timer against qualified GPS PPS, including reference noise/quantization.
@@ -723,17 +662,6 @@ The dashboard displays ppb, window/term counts and explicit warm-up. It does not
 substitute the servo's filtered output or claim absolute UTC/NTP client accuracy.
 The 4097-point RAM window resets on reference loss, capture faults or epoch changes.
 No model/metric data is written to flash.
-
-Slower/faster shadow alpha-beta filters use this stability profile plus 128 causal
-validation scores. A candidate needs at least 5% lower squared prediction error
-than the baseline and any active learner for 32 consecutive evaluations. Its
-correction is capped at 500 ns per nominal second with a 25 ns/PPS ramp; corrections
-are not stacked with the existing learner. Original servo gains, RTC calibration,
-UTC continuity and the baseline uncertainty floor remain intact. BASELINE remains
-a healthy result when a candidate does not qualify.
-
-`frequency_source` reports the actual controller; learning eligibility and applied
-state are separate. See [implementation, measured replay and build/test details](../docs/esp32-p4-stability.md).
 
 PPS phase tracking and its validation are described in
 [the phase-filter notes](../docs/esp32-p4-phase-filter.md).

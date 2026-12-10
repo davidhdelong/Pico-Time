@@ -26,4 +26,13 @@ with tempfile.TemporaryDirectory(prefix='p4-timing-tool-') as folder:
     assert result['learned_model']=={'samples':2,'rmse_ns':1.0}
     assert result['served_period']=={'samples':2,'rmse_ns':2.0}
     assert result['gaps_or_restarts']==2 and result['http_failures']==1
+    for row in rows[:4]:
+        row.update(ab_period_ns=None, ab_rate_ns_per_sec=None, learning_model_valid=None,
+                   frequency_period_ns=10**9-3, regression_ready=True)
+    path.write_text(''.join(json.dumps(row)+'\n' for row in rows[:4]))
+    captured=io.StringIO()
+    with contextlib.redirect_stdout(captured):module.analyze(path)
+    result=json.loads(captured.getvalue())
+    assert result['regression']=={'samples':2,'rmse_ns':3.0}
+    assert result['baseline']['samples']==0
 print('P4 host timing recorder: causal scoring, gaps/reboots, qualification and request error accounting passed')

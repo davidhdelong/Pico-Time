@@ -20,7 +20,7 @@ static uint32_t mad(const p4_clock_t *c, uint32_t center) {
     return median(a, c->count);
 }
 p4_servo_statistics_t p4_clock_servo_statistics(const p4_clock_t *c) {
-    p4_servo_statistics_t s={.median_ns=c->count ? median(c->intervals,c->count) : c->servo_period_ns};
+    p4_servo_statistics_t s={.median_ns=c->count ? median(c->intervals,c->count) : c->frequency_period_ns};
     s.mad_ns=c->count ? mad(c,s.median_ns) : 0;
     s.threshold_ns=(uint64_t)s.mad_ns*6;
     if(s.threshold_ns<50000)s.threshold_ns=50000;
@@ -34,20 +34,26 @@ static void reset_association(p4_clock_t *c) {
 }
 void p4_clock_init(p4_clock_t *c, uint64_t bound) {
     memset(c, 0, sizeof(*c)); c->capture_bound_ns = bound;
-    c->period_ns = c->servo_period_ns = 1000000000u;
+    c->period_ns = c->frequency_period_ns = 1000000000u;
     reset_association(c);
 }
+static void reset_discipline(p4_clock_t *c) {
+    p4_regression_reset(&c->regression);
+    p4_stability_reset(&c->stability);
+    p4_phase_reset(&c->phase);
+    c->frequency_seeded = false;
+    c->phase_previous_outlier = false;
+    c->frequency_suspects = 0;
+    c->period_ns = c->frequency_period_ns;
+}
 void p4_clock_fault(p4_clock_t *c) {
-    p4_kalman_gap(&c->kalman);
     ++c->capture_faults; ++c->generation;
     c->edge_ns = c->raw_edge_ns = c->trusted_ns = c->trusted_raw_ns = 0; c->epoch_known = false;
-    c->servo_valid = false; c->count = c->next = c->samples = 0;
-    c->alpha_remainder=c->beta_remainder=0;
+    c->count = c->next = c->samples = 0;
     c->pulse.pending=c->pulse.active=false;c->pulse.applied_ns=0;
     memset(&c->recovery, 0, sizeof(c->recovery));
     reset_association(c);
-    p4_learning_reset(&c->learning);c->period_ns=c->servo_period_ns;
-    p4_stability_reset(&c->stability);p4_adaptive_reset(&c->adaptive);p4_phase_reset(&c->phase);c->phase_previous_outlier=false;c->frequency_suspects=0;
+    reset_discipline(c);
 }
 bool p4_clock_utc(p4_clock_t *c, int64_t epoch, uint64_t message_ns) {
     /* A sentence describes the preceding rising PPS. Fail closed outside
@@ -72,8 +78,7 @@ bool p4_clock_utc(p4_clock_t *c, int64_t epoch, uint64_t message_ns) {
         p4_rtc_invalidate(&c->rtc);
         memset(&c->recovery, 0, sizeof(c->recovery));
         reset_association(c);
-        p4_learning_reset(&c->learning);c->period_ns=c->servo_period_ns;
-        p4_stability_reset(&c->stability);p4_adaptive_reset(&c->adaptive);p4_phase_reset(&c->phase);c->phase_previous_outlier=false;c->frequency_suspects=0;
+        reset_discipline(c);
     }
     if (c->association_edge_ns != c->edge_ns) {
         c->association_edge_ns = c->edge_ns;
@@ -123,7 +128,7 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
         if(c->recovery.locked && c->epoch_known && c->pulse.epoch_s==c->epoch_s+1 &&
            ns>c->pulse.received_ns && ns-c->pulse.received_ns<1500000000ULL &&
            ns>=c->message_ns && ns-c->message_ns<1500000000ULL && ns>2000) {
-            int64_t correction=llround((double)c->pulse.qerr_ps*1e-3*c->servo_period_ns/1e9);
+            int64_t correction=llround((double)c->pulse.qerr_ps*1e-3*c->frequency_period_ns/1e9);
             ns=correction>=0?ns-(uint64_t)correction:ns+(uint64_t)-correction;
             c->pulse.applied_ns=(int32_t)correction;c->pulse.active=true;++c->pulse.applied;
         } else ++c->pulse.rejected;
@@ -131,7 +136,7 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
     }
     uint64_t delta = c->edge_ns ? ns - c->edge_ns : 0;
     c->last_interval_ns=delta<=UINT32_MAX?(uint32_t)delta:0;
-    int64_t baseline_prediction=(int64_t)c->servo_period_ns+c->period_rate;
+    c->innovation_ns = (int64_t)delta - c->frequency_period_ns;
     bool good = delta >= 995000000ULL && delta <= 1005000000ULL;
     if (good && c->count >= 3) {
         p4_servo_statistics_t statistics=p4_clock_servo_statistics(c);
@@ -146,13 +151,14 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
         p4_servo_statistics_t statistics=p4_clock_servo_statistics(c);
         uint64_t threshold=(uint64_t)statistics.mad_ns*8;
         if(threshold<2000)threshold=2000;
-        phase_outlier=(uint64_t)llabs((int64_t)delta-baseline_prediction)>threshold;
+        phase_outlier=(uint64_t)llabs(c->innovation_ns)>threshold;
     }
     /* A displaced edge contaminates TWO adjacent intervals. Keep both out of
      * frequency training while retaining physical PPS and raw Allan data. */
+    bool rate_changed = false;
     if(phase_outlier) {
         if(c->frequency_suspects && llabs((int64_t)delta-c->frequency_suspect_period)<=1000) {
-            if(c->frequency_suspects<3)++c->frequency_suspects;
+            if(c->frequency_suspects<3) rate_changed = ++c->frequency_suspects == 3;
         } else c->frequency_suspects=1;
         c->frequency_suspect_period=(uint32_t)delta;
     } else c->frequency_suspects=0;
@@ -161,36 +167,21 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
     bool confirmed_rate=c->frequency_suspects>=3;
     bool train_frequency=good && (confirmed_rate || (!phase_outlier && !c->phase_previous_outlier));
     c->phase_previous_outlier=phase_outlier && !confirmed_rate;
+    if (rate_changed) {
+        c->count = c->next = 0;
+        c->frequency_seeded = false;
+        p4_regression_reset(&c->regression);
+    }
     if (train_frequency) {
         c->intervals[c->next] = (uint32_t)delta;
         c->next = (c->next + 1) % P4_INTERVALS;
         if (c->count < P4_INTERVALS) ++c->count;
         if (c->samples < UINT32_MAX) ++c->samples;
-        if (!c->servo_valid) {
-            c->servo_period_ns = (uint32_t)delta; c->period_rate = 0; c->servo_valid = true;
-            c->alpha_remainder=c->beta_remainder=0;
-        }
-        else {
-            int64_t prediction = (int64_t)c->servo_period_ns + c->period_rate;
-            c->innovation_ns = (int64_t)delta - prediction;
-            /* Carry division remainders. Discarding them gives the integer
-             * servo a dead band for small persistent innovations. Gains stay
-             * 1/8 and 1/64; sub-nanosecond updates accumulate without bias. */
-            int64_t beta=c->innovation_ns+c->beta_remainder;
-            c->period_rate += beta / (1LL<<P4_AB_BETA_SHIFT);
-            c->beta_remainder=beta % (1LL<<P4_AB_BETA_SHIFT);
-            if (c->period_rate > 200000) c->period_rate = 200000;
-            if (c->period_rate < -200000) c->period_rate = -200000;
-            int64_t alpha=c->innovation_ns+c->alpha_remainder;
-            prediction += alpha / (1LL<<P4_AB_ALPHA_SHIFT);
-            c->alpha_remainder=alpha % (1LL<<P4_AB_ALPHA_SHIFT);
-            if (prediction < 995000000) prediction = 995000000;
-            if (prediction > 1005000000) prediction = 1005000000;
-            c->servo_period_ns = (uint32_t)prediction;
-        }
+        if (!c->frequency_seeded)
+            c->frequency_period_ns = median(c->intervals,c->count);
     } else if (!good && c->edge_ns) {
         ++c->generation;
-        c->count = c->next = c->samples = 0; c->servo_valid = false;
+        c->count = c->next = c->samples = 0;
         reset_association(c);
     }
     c->edge_ns = ns;
@@ -200,33 +191,23 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
         c->trusted_raw_ns=c->raw_edge_ns;
         c->trusted_qerr_ns=c->pulse.active?(int32_t)llround(c->pulse.qerr_ps*1e-3):0;
     } else if (!good) c->trusted_ns = 0;
-    c->period_ns=c->servo_period_ns;
+    c->period_ns=c->frequency_period_ns;
     if(c->recovery.locked && good && dated) {
         (void)p4_stability_observe(&c->stability,ns);
-        p4_stability_status_t stability=p4_stability_status(&c->stability);
-        if(train_frequency) {
-            c->period_ns=p4_learning_observe(&c->learning,(uint32_t)delta,baseline_prediction,c->servo_period_ns);
-            c->period_ns=p4_adaptive_observe(&c->adaptive,(uint32_t)delta,c->servo_period_ns,
-                c->period_ns,c->learning.active,&stability);
+        if (train_frequency) {
+            if (p4_regression_observe(&c->regression,ns)) {
+                c->frequency_period_ns = c->regression.period_ns;
+                c->frequency_seeded = true;
+            }
         } else {
-            p4_learning_reset(&c->learning);p4_adaptive_reset(&c->adaptive);
+            /* An isolated phase spike must not pollute the fit. Keep the last
+             * accepted rate while a contiguous set of edges is collected. */
+            p4_regression_reset(&c->regression);
         }
-        uint32_t phase_rejections=c->phase.rejected;
-        p4_phase_observe(&c->phase,ns,c->period_ns);
-        /* All frequency helpers share one total 2 ppm correction allowance. */
-        int64_t departure=(int64_t)c->phase.period_ns-c->servo_period_ns;
-        if(departure>2000)departure=2000;
-        if(departure< -2000)departure=-2000;
-        if((int64_t)c->phase.period_ns-c->servo_period_ns!=departure)
-            c->phase.integral_ns=(double)((int64_t)c->servo_period_ns+departure-c->period_ns);
-        c->period_ns=(uint32_t)((int64_t)c->servo_period_ns+departure);
-        c->phase.period_ns=c->period_ns;
-        p4_kalman_observe(&c->kalman, ns, c->phase.anchor_ns, c->phase.period_ns,
-                          phase_rejections==c->phase.rejected);
-    } else {
-        p4_kalman_gap(&c->kalman);
-        p4_learning_reset(&c->learning);
-        p4_stability_reset(&c->stability);p4_adaptive_reset(&c->adaptive);p4_phase_reset(&c->phase);c->phase_previous_outlier=false;c->frequency_suspects=0;
+        p4_phase_observe(&c->phase,ns,c->frequency_period_ns);
+        c->period_ns = c->phase.period_ns;
+    } else if (c->phase.active || c->stability.count || c->regression.count) {
+        reset_discipline(c);
     }
     return good;
 }
@@ -273,10 +254,19 @@ static p4_sample_t clock_sample(const p4_clock_t *c, uint64_t now, p4_sample_t s
         s.uncertainty = ntp_pps_uncertainty(now - c->trusted_raw_ns, c->capture_bound_ns,
             c->count ? (uint64_t)sqrt(square / c->count) : 0,
             c->count ? mad(c, center) : 0, c->innovation_ns, c->samples, continuity->residual_ns);
-        /* Neither learner nor adaptive filter reduces the baseline allowance. Account for
-         * the exact served-period departure, including integer rounding. */
-        uint64_t departure=(uint64_t)llabs((int64_t)c->period_ns-c->servo_period_ns);
-        double error_rate=1e9*(double)departure/((double)c->period_ns*c->servo_period_ns);
+        /* Keep the existing uncertainty floor. The fit spread can increase
+         * the phase allowance but never qualifies a smaller wire uncertainty. */
+        if (c->regression.ready) {
+            uint64_t fit_phase = (uint64_t)ceil(3*c->regression.residual_sigma_ns);
+            if (fit_phase > s.uncertainty.phase_ns) {
+                s.uncertainty.total_ns = ntp_saturating_add(s.uncertainty.total_ns,
+                    fit_phase - s.uncertainty.phase_ns);
+                s.uncertainty.phase_ns = fit_phase;
+            }
+        }
+        /* Account for the exact served-period departure from the fitted rate. */
+        uint64_t departure=(uint64_t)llabs((int64_t)c->period_ns-c->frequency_period_ns);
+        double error_rate=1e9*(double)departure/((double)c->period_ns*c->frequency_period_ns);
         uint64_t extra=departure ? (uint64_t)ceil((double)(now-c->trusted_raw_ns)*error_rate)+1 : 0;
         s.uncertainty.growth_ns=ntp_saturating_add(s.uncertainty.growth_ns,extra);
         s.uncertainty.total_ns=ntp_saturating_add(s.uncertainty.total_ns,extra);
@@ -296,12 +286,9 @@ static p4_sample_t clock_sample(const p4_clock_t *c, uint64_t now, p4_sample_t s
 }
 p4_sample_t p4_clock_sample(p4_clock_t *c, uint64_t now) {
     p4_sample_t s = clock_freshness(c,now);
-    if((c->learning.samples || c->learning.active || c->stability.count || c->adaptive.have_prediction) &&
-       ((now>=c->edge_ns && !s.pps_present) || (now>=c->message_ns && !s.message_fresh))) {
-        p4_kalman_gap(&c->kalman);
-        p4_learning_reset(&c->learning);c->period_ns=c->servo_period_ns;
-        p4_stability_reset(&c->stability);p4_adaptive_reset(&c->adaptive);p4_phase_reset(&c->phase);c->phase_previous_outlier=false;c->frequency_suspects=0;
-    }
+    if ((c->phase.active || c->stability.count || c->regression.count) &&
+        ((now>=c->edge_ns && !s.pps_present) || (now>=c->message_ns && !s.message_fresh)))
+        reset_discipline(c);
     if (c->rtc.edge_ns && now>=c->rtc.edge_ns && !timing_edge_fresh(now,c->rtc.edge_ns,2500000000ULL))
         p4_rtc_invalidate(&c->rtc);
     return clock_sample(c,now,s,&c->holdover,&c->continuity);

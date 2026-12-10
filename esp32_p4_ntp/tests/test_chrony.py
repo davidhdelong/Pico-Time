@@ -16,7 +16,7 @@ runtime='/run/chrony' if Path('/run/chrony').is_dir() and os.access('/run/chrony
 with tempfile.TemporaryDirectory(prefix='p4-chrony-',dir=runtime) as folder:
     p = Path(folder)
     exe = str(p/'server')
-    sources = ['tests/ntp_fixture.c', 'main/p4_interleave.c', 'main/p4_clock.c', 'main/p4_learning.c', 'main/p4_stability.c', 'main/p4_adaptive.c', 'main/p4_phase.c', 'main/p4_kalman.c', 'main/p4_rtc.c']
+    sources = ['tests/ntp_fixture.c', 'main/p4_interleave.c', 'main/p4_clock.c', 'main/p4_stability.c', 'main/p4_phase.c', 'main/p4_regression.c', 'main/p4_rtc.c']
     command = ['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-DRTC_32K_HOST_TEST=1',
                '-I'+str(root), '-I'+str(root/'esp32_p4_ntp/main')]
     command += [str(root/'esp32_p4_ntp'/s) for s in sources]

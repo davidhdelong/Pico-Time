@@ -3,21 +3,17 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "p4_rtc.h"
-#include "p4_learning.h"
-#include "p4_adaptive.h"
+#include "p4_regression.h"
 #include "p4_phase.h"
-#include "p4_kalman.h"
+#include "p4_stability.h"
 #include "../../ubx.h"
 #include "../../ntp_uncertainty.h"
 #define P4_INTERVALS 17u
-#define P4_AB_ALPHA_SHIFT 3u
-#define P4_AB_BETA_SHIFT 6u
 typedef struct {
     uint64_t edge_ns, message_ns, trusted_ns, capture_bound_ns;
     uint64_t raw_edge_ns, trusted_raw_ns, pps_sequence;
     int32_t trusted_qerr_ns;
     uint32_t last_interval_ns, frequency_suspects, frequency_suspect_period;
-    int64_t alpha_remainder, beta_remainder;
     struct {
         int64_t epoch_s;
         uint64_t received_ns;
@@ -25,23 +21,21 @@ typedef struct {
         uint32_t applied, rejected, unavailable;
         bool pending, active;
     } pulse;
-    int64_t epoch_s, trusted_epoch_s, period_rate, innovation_ns;
-    uint32_t period_ns, servo_period_ns, intervals[P4_INTERVALS], count, next, samples;
+    int64_t epoch_s, trusted_epoch_s, innovation_ns;
+    uint32_t period_ns, frequency_period_ns, intervals[P4_INTERVALS], count, next, samples;
     uint64_t rejected, capture_faults;
     uint32_t generation;
     uint32_t association_latency_ns, association_window_ns, association_samples;
     uint32_t association_history[P4_INTERVALS], association_count, association_next;
     uint64_t association_edge_ns, association_rejected;
-    bool epoch_known, servo_valid, phase_previous_outlier;
+    bool epoch_known, frequency_seeded, phase_previous_outlier;
     gnss_recovery_t recovery;
     utc_continuity_t continuity;
     rtc_holdover_t holdover;
     p4_rtc_t rtc;
-    p4_learning_t learning;
     p4_stability_t stability;
-    p4_adaptive_t adaptive;
     p4_phase_t phase;
-    p4_kalman_t kalman;
+    p4_regression_t regression;
 } p4_clock_t;
 typedef struct {
     selected_time_t time;

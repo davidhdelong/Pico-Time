@@ -118,7 +118,7 @@ static uint64_t report(sim_t *s,unsigned index,bool gps,double offset,double ppm
     p4_rtc_update(&s->c.rtc,&registers,true,now);
     p4_sample_t sample=p4_clock_sample(&s->c,now);
     p4_rtc_counter(&s->c.rtc,captured,s->sequence_base+index,bound,sample.locked,s->c.trusted_ns,
-        s->c.trusted_epoch_s,s->c.servo_period_ns,s->c.samples,sample.uncertainty.total_ns);
+        s->c.trusted_epoch_s,s->c.frequency_period_ns,s->c.samples,sample.uncertainty.total_ns);
     return now;
 }
 static void ntp_rtc(p4_clock_t *c,uint64_t now,unsigned stratum) {
