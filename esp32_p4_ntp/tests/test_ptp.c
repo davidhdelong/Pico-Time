@@ -206,6 +206,13 @@ static void event_models(void) {
     ++view.now_ns;
     p4_ptp_publish_model(&timeline,&view,37);
     assert(timeline.count==1 && !p4_ptp_event_model(&timeline,&view,view.now_ns-1,37));
+    uint64_t queued_event = view.now_ns + 5000000;
+    ++view.phase_generation; /* Same UTC source and generation, new phase anchor. */
+    view.now_ns += 20000000;
+    assert(!p4_ptp_event_model(&timeline, &view, queued_event, 37));
+    p4_ptp_publish_model(&timeline, &view, 37);
+    assert(timeline.count == 1 && !p4_ptp_event_model(&timeline, &view, queued_event, 37));
+    assert(p4_ptp_event_model(&timeline, &view, view.now_ns, 37));
     view.sample.time.quality=SNTP_QUALITY_RTC_SQW;
     assert(!p4_ptp_event_model(&timeline,&view,view.now_ns,37));
     ++view.now_ns;

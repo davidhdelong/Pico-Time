@@ -17,6 +17,7 @@
 #include "driver/gptimer.h"
 #include "driver/gptimer_etm.h"
 #include "driver/uart.h"
+#include "driver/uart_select.h"
 #include "driver/i2c_master.h"
 #include "driver/pulse_cnt.h"
 #include "esp_etm.h"
@@ -47,7 +48,11 @@
 static const char *TAG = "esp32-p4-time";
 static gptimer_handle_t edge_timer, read_timer;
 static uint64_t read_origin_ns, origin_bound_ns;
-static QueueHandle_t pps_queue, uart_queue;
+static QueueHandle_t pps_queue, uart_queue, uart_stamps;
+static bool uart_stamp_lost;
+static uint32_t uart_stamp_faults;
+enum { UART_BATCH_DEPTH = 64, UART_BATCH_THRESHOLD = 16, UART_IDLE_SYMBOLS = 2 };
+
 static SemaphoreHandle_t state_mutex, status_mutex;
 static p4_clock_t clock_state;
 static p4_gnss_t gnss_state;
@@ -324,8 +329,8 @@ static p4_ptp_reference_t ptp_reference(void) {
     p4_ptp_reference_t p = {.view=p4_clock_read_view(&clock_state,now),
         .last_pps_ns=clock_state.trusted_raw_ns,.last_gnss_ns=clock_state.message_ns,
         .gnss_epoch=clock_state.trusted_epoch_s,.rejected=clock_state.rejected,
-        .phase_ns=clock_state.innovation_ns,.filtered_ns=clock_state.phase.displacement_ns,
-        .raw_ppb=(int32_t)((int64_t)clock_state.period_ns - 1000000000LL),
+        .phase_ns=clock_state.phase.residual_ns,.filtered_ns=clock_state.phase.displacement_ns,
+        .raw_ppb=(int32_t)((int64_t)clock_state.frequency_period_ns - 1000000000LL),
         .phase_valid=clock_state.phase.active};
     const p4_rtc_t *r = &clock_state.rtc;
     p.calendar_conflict = p.view.sample.locked && r->calendar_valid && now >= r->calendar_ns &&
@@ -422,11 +427,73 @@ static void probe_receiver(void) {
     uart_write_bytes(UART_NUM_1,msg,sizeof(msg));
     ESP_ERROR_CHECK(uart_wait_tx_done(UART_NUM_1,pdMS_TO_TICKS(200)));
 }
+/* The IDF driver calls this in the RX ISR, before it puts the matching
+ * UART_DATA event on uart_queue. That event supplies the batch length. */
+static void IRAM_ATTR stamp_uart_rx(uart_port_t port, uart_select_notif_t event, BaseType_t *wake) {
+    if (port != UART_NUM_1 || event != UART_SELECT_READ_NOTIF) return;
+    uint64_t at = now_ns();
+    if (uxQueueMessagesWaitingFromISR(uart_queue) >= UART_BATCH_DEPTH ||
+        xQueueSendFromISR(uart_stamps, &at, wake) != pdTRUE)
+        __atomic_store_n(&uart_stamp_lost, true, __ATOMIC_RELEASE);
+}
+
+typedef struct {
+    uint8_t data[128];
+    unsigned next, count;
+    uint64_t last_ns;
+} uart_batch_t;
+
+static void reset_uart_rx(void) {
+    /* RX ISR and the GNSS task are pinned to the same CPU. Keep the driver
+     * byte FIFO, its event queue and our timestamp queue in lockstep. */
+    ESP_ERROR_CHECK(uart_disable_rx_intr(UART_NUM_1));
+    xQueueReset(uart_queue);
+    xQueueReset(uart_stamps);
+    __atomic_store_n(&uart_stamp_lost, false, __ATOMIC_RELEASE);
+    ESP_ERROR_CHECK(uart_flush_input(UART_NUM_1));
+    ESP_ERROR_CHECK(uart_enable_rx_intr(UART_NUM_1));
+}
+
+static int stamped_uart_byte(uart_batch_t *batch, uint8_t *byte, uint64_t *at) {
+    const uint32_t baud = P4_GNSS_UBX ? P4_UBX_BAUD : 115200;
+    const uint64_t character_ns = (10000000000ULL + baud / 2) / baud;
+    if (__atomic_load_n(&uart_stamp_lost, __ATOMIC_ACQUIRE)) goto lost;
+    if (batch->next == batch->count) {
+        uart_event_t event;
+        if (xQueueReceive(uart_queue, &event, pdMS_TO_TICKS(10)) != pdTRUE) return 0;
+        if (event.type == UART_FIFO_OVF) __atomic_add_fetch(&uart_fifo_overflows, 1, __ATOMIC_RELAXED);
+        else if (event.type == UART_BUFFER_FULL) __atomic_add_fetch(&uart_buffer_overflows, 1, __ATOMIC_RELAXED);
+        else if (event.type == UART_FRAME_ERR) __atomic_add_fetch(&uart_frame_errors, 1, __ATOMIC_RELAXED);
+        else if (event.type == UART_PARITY_ERR) __atomic_add_fetch(&uart_parity_errors, 1, __ATOMIC_RELAXED);
+        if (event.type != UART_DATA) goto lost;
+        if (!event.size || event.size > sizeof(batch->data) ||
+            xQueueReceive(uart_stamps, &batch->last_ns, 0) != pdTRUE ||
+            uart_read_bytes(UART_NUM_1, batch->data, event.size, 0) != (int)event.size) goto lost;
+        if (event.timeout_flag && batch->last_ns >= UART_IDLE_SYMBOLS * character_ns)
+            batch->last_ns -= UART_IDLE_SYMBOLS * character_ns;
+        batch->next = 0;
+        batch->count = event.size;
+    }
+    /* Estimate RX completion of each byte from the bounded ISR batch. Drop
+     * pre-start observations instead of fabricating a monotonic stamp. */
+    uint64_t back = (batch->count - 1 - batch->next) * character_ns;
+    if (batch->last_ns <= back) goto lost;
+    *byte = batch->data[batch->next++];
+    *at = batch->last_ns - back;
+    return 1;
+lost:
+    batch->next = batch->count = 0;
+    __atomic_add_fetch(&uart_stamp_faults, 1, __ATOMIC_RELAXED);
+    reset_uart_rx();
+    return -1;
+}
+
 static void gnss_task(void *arg) {
     (void)arg;
     static ubx_parser_t parser; static ubx_frame_t frame;
     ubx_parser_init(&parser);
     char line[192]; size_t used = 0; uint64_t first_ns = 0;
+    uart_batch_t batch = {0};
 #if P4_GNSS_UBX
     uint64_t last_config=now_ns(), last_leap_poll=0;
 #endif
@@ -446,21 +513,19 @@ static void gnss_task(void *arg) {
             if (!configured) configure_ubx();
         }
 #endif
-        uart_event_t event;
-        while (xQueueReceive(uart_queue, &event, 0) == pdTRUE) {
-            if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL || event.type == UART_FRAME_ERR || event.type == UART_PARITY_ERR) {
-                if(event.type==UART_FIFO_OVF)__atomic_add_fetch(&uart_fifo_overflows,1,__ATOMIC_RELAXED);
-                if(event.type==UART_BUFFER_FULL)__atomic_add_fetch(&uart_buffer_overflows,1,__ATOMIC_RELAXED);
-                if(event.type==UART_FRAME_ERR)__atomic_add_fetch(&uart_frame_errors,1,__ATOMIC_RELAXED);
-                if(event.type==UART_PARITY_ERR)__atomic_add_fetch(&uart_parity_errors,1,__ATOMIC_RELAXED);
-                uart_flush_input(UART_NUM_1); used = 0; ubx_parser_init(&parser);
-                __atomic_add_fetch(&uart_errors, 1, __ATOMIC_RELAXED);
-                xSemaphoreTake(state_mutex, portMAX_DELAY); p4_clock_fault(&clock_state); xSemaphoreGive(state_mutex);
-            }
-        }
         uint8_t byte;
-        if (uart_read_bytes(UART_NUM_1, &byte, 1, pdMS_TO_TICKS(10)) != 1) continue;
-        uint64_t received = now_ns();
+        uint64_t received;
+        int ingress = stamped_uart_byte(&batch, &byte, &received);
+        if (ingress < 0) {
+            used = 0;
+            first_ns = 0;
+            ubx_parser_init(&parser);
+            __atomic_add_fetch(&uart_errors, 1, __ATOMIC_RELAXED);
+            xSemaphoreTake(state_mutex, portMAX_DELAY);
+            p4_clock_fault(&clock_state);
+            xSemaphoreGive(state_mutex);
+        }
+        if (ingress <= 0) continue;
         __atomic_add_fetch(&uart_rx_bytes,1,__ATOMIC_RELAXED);
         portENTER_CRITICAL(&trace_mux);
         uart_trace[uart_trace_count++%sizeof(uart_trace)]=byte;
@@ -529,15 +594,23 @@ static void start_gnss(void) {
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, .source_clk = UART_SCLK_DEFAULT};
     ESP_ERROR_CHECK(uart_param_config(UART_NUM_1, &cfg));
     ESP_ERROR_CHECK(uart_set_pin(UART_NUM_1, P4_GPS_TX, P4_GPS_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
-    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, 4096, 0, 32, &uart_queue, 0));
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, 4096, 0, UART_BATCH_DEPTH, &uart_queue, ESP_INTR_FLAG_IRAM));
+    uart_stamps = xQueueCreate(UART_BATCH_DEPTH, sizeof(uint64_t));
+    assert(uart_stamps);
+    ESP_ERROR_CHECK(uart_disable_rx_intr(UART_NUM_1));
+    ESP_ERROR_CHECK(uart_set_rx_full_threshold(UART_NUM_1, UART_BATCH_THRESHOLD));
+    ESP_ERROR_CHECK(uart_set_rx_timeout(UART_NUM_1, UART_IDLE_SYMBOLS));
+    uart_set_select_notif_callback(UART_NUM_1, stamp_uart_rx);
+    reset_uart_rx();
 #if !P4_GNSS_UBX
     vTaskDelay(pdMS_TO_TICKS(200)); send_nmea("PCAS01,5");
     vTaskDelay(pdMS_TO_TICKS(150)); ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_1, 115200));
+    reset_uart_rx();
     send_nmea("PCAS02,1000"); send_nmea("PCAS03,1,0,1,1,1,0,0,0,0,0,,,0,0");
 #else
     vTaskDelay(pdMS_TO_TICKS(200));configure_ubx();
 #endif
-    assert(xTaskCreate(gnss_task, "gnss", 8192, NULL, 12, NULL) == pdPASS);
+    assert(xTaskCreatePinnedToCore(gnss_task, "gnss", 8192, NULL, 12, NULL, xPortGetCoreID()) == pdPASS);
 }
 typedef struct { uint32_t address; uint64_t window_ns; unsigned count; bool used; } rate_entry_t;
 static bool rate_ok(rate_entry_t *entries, uint32_t address, uint64_t now) {
@@ -659,7 +732,8 @@ static void format_time(int64_t epoch, char *out, size_t n) {
 static int build_health_body_unlocked(char *body,size_t capacity) {
     p4_net_stats_t net=p4_hwntp_stats();
     uint64_t now; p4_sample_t sample; p4_gnss_t gps;
-    uint64_t faults, rejects, position_age, message_age, association_rejected;bool nav_fresh; uint32_t period, samples; bool link, ready, configured;
+    uint64_t faults, rejects, position_age, message_age, association_rejected;
+    uint64_t association_order_rejected, association_latency_rejected, association_stale_pps;bool nav_fresh; uint32_t period, samples; bool link, ready, configured;
     uint32_t association_latency,association_window,association_samples;
     p4_gnss_diagnostics_t diagnostics;ubx_nav_sat_summary_t satellites;
     p4_stability_status_t stability;
@@ -702,6 +776,9 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     p4_servo_statistics_t servo_statistics=p4_clock_servo_statistics(&clock_state);
     association_latency=clock_state.association_latency_ns;association_window=clock_state.association_window_ns;
     association_samples=clock_state.association_samples;association_rejected=clock_state.association_rejected;
+    association_order_rejected=clock_state.association_order_rejected;
+    association_latency_rejected=clock_state.association_latency_rejected;
+    association_stale_pps=clock_state.association_stale_pps;
     message_age=clock_state.message_ns && now>=clock_state.message_ns ? (now-clock_state.message_ns)/1000000ULL : UINT64_MAX;
     diagnostics=gnss_diagnostics;
     position_age = now >= position_ns ? now - position_ns : UINT64_MAX;
@@ -887,6 +964,8 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     n+=added;if((size_t)n>=capacity)return n;
     int extra=snprintf(body+n,capacity-(size_t)n,
         "\"gnss_message_age_ms\":%lld,\"gnss_latency_us\":%u,\"gnss_association_window_us\":%u,"
+        "\"gnss_order_rejected\":%" PRIu64 ",\"gnss_latency_rejected\":%" PRIu64 ","
+        "\"gnss_stale_label_pps\":%" PRIu64 ",\"uart_timestamp_faults\":%u,"
         "\"gnss_association_samples\":%u,\"gnss_association_rejected\":%llu,\"gnss_association_learned\":%s,"
         "\"position_valid\":%s,\"latitude\":%.7f,\"longitude\":%.7f,\"dop_valid\":%s,\"hdop_valid\":%s,\"pdop\":%.2f,\"hdop\":%.2f,\"vdop\":%.2f,"
         "\"vdop_valid\":%s,\"tdop_valid\":%s,\"tdop\":%.2f,"
@@ -904,6 +983,8 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         "\"pps_interval_median_ns\":%u,\"pps_interval_mad_ns\":%u,\"pps_interval_outlier_threshold_ns\":%llu,"
         "\"rtc_sqw_edges\":%u,\"rtc_sqw_pin_level\":%d,\"rtc_sqw_queue_drops\":%u,\"rtc_input\":\"32KHZ\",\"rtc_32k_reports\":%u,\"rtc_32k_queue_drops\":%u,\"rtc_32k_pin_level\":%d,\"rtc_32k_epoch_valid\":%s,\"rtc_32k_alignment_samples\":%u,\"rtc_32k_capture_bound_ns\":%llu,\"rtc_32k_epoch_fraction_ns\":%lld}",
         message_age==UINT64_MAX ? -1LL : (long long)message_age,(unsigned)(association_latency/1000),(unsigned)(association_window/1000),
+        association_order_rejected, association_latency_rejected, association_stale_pps,
+        (unsigned)__atomic_load_n(&uart_stamp_faults,__ATOMIC_RELAXED),
         (unsigned)association_samples,(unsigned long long)association_rejected,association_samples>=8?"true":"false",
         located?"true":"false",gps.latitude,gps.longitude,dop_valid?"true":"false",hdop_valid?"true":"false",
         diagnostics.pdop,diagnostics.hdop,diagnostics.vdop,

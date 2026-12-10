@@ -28,3 +28,5 @@ python3 esp32_p4_ntp/tests/test_counter_adapter.py
 
 python3 esp32_p4_ntp/tests/test_capture_adapter.py
 python3 esp32_p4_ntp/tests/test_timing_record.py
+
+python3 esp32_p4_ntp/tests/test_uart_timestamps.py

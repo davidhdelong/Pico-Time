@@ -283,7 +283,8 @@ static void sync_frame(public_t *p, const p4_ptp_config_t *cfg, const p4_ptp_lea
     /* IDF returns the timestamp for this descriptor synchronously. Also reject
      * a delivery outside this transaction or a clock/link change in flight. */
     stamp_result_t result = STAMP_MODEL;
-    if (ref.view.generation == p->ref.view.generation && !ref.calendar_conflict &&
+    if (ref.view.generation == p->ref.view.generation &&
+        ref.view.phase_generation == p->ref.view.phase_generation && !ref.calendar_conflict &&
         active(net_gen, cfg_gen) && p4_ptp_offset(cfg, ls, ref.view.sample.time.unix_sec) == p->offset)
         result = stamp_event(map, timeline, mac, &ref, cfg->tx_ns, p->offset, cfg->max_error_ns,
                              before, &stamp, NULL);

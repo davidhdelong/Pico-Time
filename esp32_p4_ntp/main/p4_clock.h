@@ -24,10 +24,11 @@ typedef struct {
     int64_t epoch_s, trusted_epoch_s, innovation_ns;
     uint32_t period_ns, frequency_period_ns, intervals[P4_INTERVALS], count, next, samples;
     uint64_t rejected, capture_faults;
-    uint32_t generation;
+    uint32_t generation, phase_generation;
     uint32_t association_latency_ns, association_window_ns, association_samples;
     uint32_t association_history[P4_INTERVALS], association_count, association_next;
     uint64_t association_edge_ns, association_rejected;
+    uint64_t association_order_rejected, association_latency_rejected, association_stale_pps;
     bool epoch_known, frequency_seeded, phase_previous_outlier;
     gnss_recovery_t recovery;
     utc_continuity_t continuity;
@@ -61,7 +62,7 @@ typedef struct {
     uint64_t now_ns;
     double utc_rate;
     int64_t reference_s;
-    uint32_t generation;
+    uint32_t generation, phase_generation;
 } p4_clock_view_t;
 p4_clock_view_t p4_clock_view(p4_clock_t *clock,uint64_t now);
 /* Project the same current-time view without advancing shared model state. */

@@ -10,6 +10,7 @@ formatter = source[source.index('static int build_health_body_unlocked('):source
 prelude = r'''
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
+#include <inttypes.h>
 #include <time.h>
 #include <math.h>
 #include <string.h>
@@ -43,6 +44,7 @@ static uint32_t uart_rx_bytes,gnss_frames,gnss_utc_messages,config_attempts,conf
 static uint32_t gnss_ubx_frames,gnss_nmea_frames;
 static uint32_t signal_reports=246,signal_drops;
 static uint32_t signal_read_errors,signal_bound_errors,signal_queue_errors,signal_lag_max,signal_compensated;
+static uint32_t uart_stamp_faults;
 static uint32_t uart_fifo_overflows,uart_buffer_overflows,uart_frame_errors,uart_parity_errors;
 '''
 main = r'''

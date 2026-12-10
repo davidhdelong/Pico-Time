@@ -100,7 +100,8 @@ static bool timing_qualified(const p4_clock_view_t *view) {
 }
 
 static bool same_reference(const p4_clock_view_t *a, const p4_clock_view_t *b) {
-    return a->generation == b->generation && a->sample.time.quality == b->sample.time.quality;
+    return a->generation == b->generation && a->phase_generation == b->phase_generation &&
+           a->sample.time.quality == b->sample.time.quality;
 }
 
 void p4_ptp_publish_model(p4_ptp_timeline_t *t, const p4_clock_view_t *view, int offset) {

@@ -60,7 +60,37 @@ static void regression_rate_change(void) {
  assert(!p4_regression_observe(&r,edge+2ULL*period));
  assert(r.count==1 && !r.ready);
 }
+static void brief_label_gap_and_extra_edge(void) {
+ static p4_clock_t c;
+ const uint64_t second = 1000000000ULL;
+ p4_clock_init(&c, 500);
+ for (unsigned i = 1; i <= 80; ++i) {
+  p4_clock_pps(&c, i * second);
+  assert(p4_clock_utc(&c, 1795000000 + i, i * second + 75000000));
+ }
+ assert(c.regression.ready && c.recovery.locked);
+ unsigned resets = c.stability.resets;
+ unsigned count = c.stability.count;
+ assert(!p4_clock_pps(&c, 80 * second + 950000000));
+ assert(c.raw_edge_ns == 80 * second && c.regression.ready && c.stability.count == count);
+ assert(p4_clock_pps(&c, 81 * second)); /* The genuine pulse is still accepted. */
+ unsigned phase_generation = c.phase_generation;
+ uint32_t published_period = c.period_ns;
+ assert(p4_clock_pps(&c, 82 * second)); /* No UTC label for pulse 81. */
+ assert(!c.recovery.locked && c.association_stale_pps == 1);
+ assert(c.stability.resets == resets && c.stability.count == count + 2 && c.regression.ready);
+ assert(c.trusted_raw_ns == 81 * second && c.period_ns == published_period);
+ assert(p4_clock_read_view(&c, 82 * second + 50000000).sample.locked);
+ for (unsigned i = 82; i <= 87; ++i) {
+  assert(p4_clock_utc(&c, 1795000000 + i, i * second + 75000000));
+  assert(p4_clock_pps(&c, (i + 1) * second));
+ }
+ assert(c.recovery.locked && c.regression.ready && c.stability.resets == resets);
+ assert(c.phase_generation > phase_generation);
+}
+
 int main(void){
+ brief_label_gap_and_extra_edge();
  regression_rate_change();
  oscillator_step();
  reference_changes();

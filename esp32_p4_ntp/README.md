@@ -4,14 +4,20 @@ Hardware-timestamped PTP grandmaster operation is available on wired Ethernet.
 The PTP page offers PTP 2.0 and 2.1 for the same Layer 2, two-step, end-to-end
 profile. PTP is disabled by default. [PTP architecture and configuration](PTP.md)
 
-The `0.15.8-regression` build uses rolling linear regression as the GPS PPS
+The `0.15.9-regression` build uses rolling linear regression as the GPS PPS
 frequency estimator. The startup interval median supplies the rate until the
 fit has 16 qualified edges. The fit uses up to 64 consecutive edges and
 shortens its window when clustered residuals indicate a rate change. The
 phase loop aligns served UTC to PPS and preserves rate and phase continuity.
 An isolated phase spike restarts the fit while retaining the last validated
-rate. Loss of the qualified GNSS reference resets the fit and leaves the
-existing DS3231 32 kHz holdover policy in charge.
+rate. A brief UTC-label gap preserves physically continuous PPS fit and Allan
+deviation history. New phase and rate estimates only take effect with a
+qualified PPS/UTC pair. A longer interruption clears the fit and leaves the
+existing DS3231 32 kHz holdover policy in charge. Early extra edges cannot
+replace the pulse reference. UART receive batches are timestamped in the
+interrupt and correlated with the driver's data events. The health API
+separates UTC pairing order, latency rejection, stale-label PPS, and UART
+timestamp-stream faults.
 
 The dashboard and `/api/health` report the active frequency source, sample
 count, fit residual spread, rate standard error, and fitted and served
@@ -21,6 +27,16 @@ existing conservative uncertainty floor remains in effect for NTP and PTP.
 PTP checks Delay_Req timestamps after dequeue and retains
 the PTP UTC models needed to date queued events at their capture time.
 [PTP timestamp handling and diagnostics](PTP.md)
+
+The UBX rev3 appliance passed a live OTA update to this release with broadcast
+support. The boot supervisor confirmed `ota_0`. The RTC and 32 kHz reference
+were qualified at the 353-second check, with zero PPS capture faults, stability
+resets, or UART timestamp faults. All 15 NTP probes returned GPS stratum 1.
+During the steady-state PTP test the grandmaster sent 2,340 matched hardware
+Sync / Follow_Up pairs and returned 551 of 551 Delay_Resp messages. Two queued
+requests were rejected during PTP startup before that steady-state interval.
+The L76K rev3 image cross-built. Host tests cover brief UTC-label gaps, early
+extra PPS edges, phase transitions, and UART timestamp queue recovery.
 
 ESP-IDF 6.1.1 firmware for the ESP32-P4-ETH / ESP32-P4-POE-ETH board family in
 the supplied Amazon listing (ASIN B0FN7JQ2V8). Board wiring follows the

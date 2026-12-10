@@ -3,6 +3,11 @@
 #include <string.h>
 #include <stdlib.h>
 
+#define PPS_MIN_PERIOD_NS 995000000ULL
+#define PPS_MAX_PERIOD_NS 1005000000ULL
+#define PPS_UTC_LABEL_MAX_NS 1500000000ULL
+#define GNSS_MSG_FRESH_NS 3000000000ULL
+
 static uint32_t median(const uint32_t *v, uint32_t n) {
     uint32_t a[P4_INTERVALS];
     memcpy(a, v, n * sizeof(*a));
@@ -38,6 +43,7 @@ void p4_clock_init(p4_clock_t *c, uint64_t bound) {
     reset_association(c);
 }
 static void reset_discipline(p4_clock_t *c) {
+    ++c->phase_generation;
     p4_regression_reset(&c->regression);
     p4_stability_reset(&c->stability);
     p4_phase_reset(&c->phase);
@@ -60,6 +66,7 @@ bool p4_clock_utc(p4_clock_t *c, int64_t epoch, uint64_t message_ns) {
      * that association window, including task/queue backlog. */
     if (!c->edge_ns || message_ns < c->edge_ns || message_ns - c->edge_ns >= 900000000ULL) {
         ++c->association_rejected;
+        ++c->association_order_rejected;
         return false;
     }
     /* Relearn after a UTC interruption, even if PPS itself remained healthy.
@@ -70,6 +77,7 @@ bool p4_clock_utc(p4_clock_t *c, int64_t epoch, uint64_t message_ns) {
     if (c->association_samples >= 8 &&
         llabs((int64_t)latency-c->association_latency_ns) > c->association_window_ns) {
         ++c->association_rejected;
+        ++c->association_latency_rejected;
         return false;
     }
     if (c->epoch_known && epoch != c->epoch_s) {
@@ -117,7 +125,7 @@ bool p4_clock_tim_tp(p4_clock_t *c,const ubx_tim_tp_t *p,uint64_t received) {
     return true;
 }
 bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
-    if (c->raw_edge_ns && (ns <= c->raw_edge_ns || ns - c->raw_edge_ns < 900000000ULL)) {
+    if (c->raw_edge_ns && (ns <= c->raw_edge_ns || ns - c->raw_edge_ns < PPS_MIN_PERIOD_NS)) {
         ++c->rejected; return false; /* preserve genuine-edge baseline */
     }
     c->raw_edge_ns=ns;++c->pps_sequence;
@@ -137,14 +145,14 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
     uint64_t delta = c->edge_ns ? ns - c->edge_ns : 0;
     c->last_interval_ns=delta<=UINT32_MAX?(uint32_t)delta:0;
     c->innovation_ns = (int64_t)delta - c->frequency_period_ns;
-    bool good = delta >= 995000000ULL && delta <= 1005000000ULL;
+    bool good = delta >= PPS_MIN_PERIOD_NS && delta <= PPS_MAX_PERIOD_NS;
     if (good && c->count >= 3) {
         p4_servo_statistics_t statistics=p4_clock_servo_statistics(c);
         uint32_t center=statistics.median_ns;uint64_t threshold=statistics.threshold_ns;
         uint64_t residual = delta > center ? delta - center : center - delta;
         if (residual > threshold) { good = false; ++c->rejected; }
     }
-    if (c->epoch_known && delta >= 995000000ULL && delta <= 1005000000ULL) ++c->epoch_s;
+    if (c->epoch_known && delta >= PPS_MIN_PERIOD_NS && delta <= PPS_MAX_PERIOD_NS) ++c->epoch_s;
     else c->epoch_known = false;
     bool phase_outlier=false;
     if(c->phase.active && good) {
@@ -177,37 +185,46 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
         c->next = (c->next + 1) % P4_INTERVALS;
         if (c->count < P4_INTERVALS) ++c->count;
         if (c->samples < UINT32_MAX) ++c->samples;
-        if (!c->frequency_seeded)
-            c->frequency_period_ns = median(c->intervals,c->count);
     } else if (!good && c->edge_ns) {
         ++c->generation;
         c->count = c->next = c->samples = 0;
         reset_association(c);
     }
     c->edge_ns = ns;
-    bool dated = c->epoch_known && ns >= c->message_ns && ns - c->message_ns < 1500000000ULL;
-    if (gnss_recovery_observe(&c->recovery, ns, good && dated)) {
-        c->trusted_ns = ns; c->trusted_epoch_s = c->epoch_s;
-        c->trusted_raw_ns=c->raw_edge_ns;
-        c->trusted_qerr_ns=c->pulse.active?(int32_t)llround(c->pulse.qerr_ps*1e-3):0;
-    } else if (!good) c->trusted_ns = 0;
-    c->period_ns=c->frequency_period_ns;
-    if(c->recovery.locked && good && dated) {
-        (void)p4_stability_observe(&c->stability,ns);
-        if (train_frequency) {
-            if (p4_regression_observe(&c->regression,ns)) {
-                c->frequency_period_ns = c->regression.period_ns;
-                c->frequency_seeded = true;
-            }
-        } else {
-            /* An isolated phase spike must not pollute the fit. Keep the last
-             * accepted rate while a contiguous set of edges is collected. */
+    bool dated = c->epoch_known && timing_edge_fresh(ns, c->message_ns, PPS_UTC_LABEL_MAX_NS);
+    bool recent_date = c->epoch_known && timing_edge_fresh(ns, c->message_ns, GNSS_MSG_FRESH_NS);
+    if (good && recent_date && !dated) ++c->association_stale_pps;
+
+    /* A briefly missing label does not break physical continuity. Keep the
+     * measurement history, but apply a new rate only with a trusted epoch. */
+    if (good && recent_date) {
+        (void)p4_stability_observe(&c->stability, ns);
+        if (train_frequency)
+            (void)p4_regression_observe(&c->regression, ns);
+        else
             p4_regression_reset(&c->regression);
-        }
-        p4_phase_observe(&c->phase,ns,c->frequency_period_ns);
-        c->period_ns = c->phase.period_ns;
     } else if (c->phase.active || c->stability.count || c->regression.count) {
         reset_discipline(c);
+    }
+
+    if (gnss_recovery_observe(&c->recovery, ns, good && dated)) {
+        c->trusted_ns = ns;
+        c->trusted_epoch_s = c->epoch_s;
+        c->trusted_raw_ns = c->raw_edge_ns;
+        c->trusted_qerr_ns = c->pulse.active ? (int32_t)llround(c->pulse.qerr_ps * 1e-3) : 0;
+        if (c->regression.ready) {
+            c->frequency_period_ns = c->regression.period_ns;
+            c->frequency_seeded = true;
+        } else if (!c->frequency_seeded && c->count) {
+            c->frequency_period_ns = median(c->intervals, c->count);
+        }
+        uint32_t resets = c->phase.resets, reacquisitions = c->phase.reacquisitions;
+        p4_phase_observe(&c->phase, ns, c->frequency_period_ns);
+        if (c->phase.resets != resets || c->phase.reacquisitions != reacquisitions)
+            ++c->phase_generation;
+        c->period_ns = c->phase.period_ns;
+    } else if (!good) {
+        c->trusted_ns = 0;
     }
     return good;
 }
@@ -314,7 +331,7 @@ bool p4_ntp_reply(p4_clock_t *c, const uint8_t *req, size_t len,
 }
 
 p4_clock_view_t p4_clock_view(p4_clock_t *c,uint64_t now) {
-    p4_clock_view_t v={.sample=p4_clock_sample(c,now),.now_ns=now,.generation=c->generation};
+    p4_clock_view_t v={.sample=p4_clock_sample(c,now),.now_ns=now,.generation=c->generation,.phase_generation=c->phase_generation};
     v.utc_rate=c->continuity.initialized?c->continuity.rate:1.0;
     v.reference_s=v.sample.locked?c->trusted_epoch_s:c->rtc.reference_s;
     return v;
@@ -323,7 +340,7 @@ p4_clock_view_t p4_clock_read_view(const p4_clock_t *c,uint64_t now) {
     rtc_holdover_t holdover = c->holdover;
     utc_continuity_t continuity = c->continuity;
     p4_clock_view_t v = {.sample=clock_sample(c,now,clock_freshness(c,now),&holdover,&continuity),
-                         .now_ns=now,.generation=c->generation};
+                         .now_ns=now,.generation=c->generation,.phase_generation=c->phase_generation};
     v.utc_rate = continuity.initialized ? continuity.rate : 1.0;
     v.reference_s = v.sample.locked ? c->trusted_epoch_s : c->rtc.reference_s;
     return v;
