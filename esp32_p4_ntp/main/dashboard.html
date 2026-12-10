@@ -24,10 +24,30 @@
 <section class="panel"><div class="panelhead"><h2>PPS prediction residual</h2><small id=residualrange>Waiting for samples</small></div><div class="chartvalue"><span id=residualcurrent>—</span><span class="unit">ns</span></div><svg class="chart blue" viewBox="0 0 500 80" preserveAspectRatio="none" role="img" aria-label="Recent PPS prediction residual"><line class="baseline" x1="0" y1="79" x2="500" y2="79"/><path id=residualline d=""/></svg><div class="chartlegend"><span>Measured interval − servo prediction</span><span>Latest</span></div><p class="note">Useful for spotting changes in tracking; includes receiver noise and capture quantization.</p></section>
 </div>
 <div class="sectionline"><h2>Detailed diagnostics</h2><p>Expand a section when investigating a change.</p></div>
-<details class=diagnostic><summary><span>Clock & discipline<small>Reference, frequency tracking and uncertainty</small></span><span class=expand aria-hidden=true>+</span></summary><div class=diagnosticgrid><section class=detailpanel><h3>Clock reference</h3><dl><dt>UTC snapshot</dt><dd id=utc>—</dd><dt>Clock state / source</dt><dd id=source>—</dd><dt>Clock uncertainty</dt><dd id=error>—</dd><dt>Local snapshot</dt><dd id=local>—</dd><dt>Zone / database</dt><dd id=tz>—</dd><dt>UTC offset / DST</dt><dd id=zoneoffset>—</dd><dt>Period error</dt><dd id=period>—</dd><dt>Timestamp tick / mapping bound</dt><dd id=capture>—</dd><dt>Independent GPIO placement</dt><dd id=placement>—</dd></dl></section><section class=detailpanel><h3>Discipline</h3><dl><dt>PPS phase filter</dt><dd id=phasefilter>—</dd><dt>Raw phase residual / filter displacement</dt><dd id=phaseresidual>—</dd><dt>Phase frequency trim</dt><dd id=phasetrim>—</dd><dt>Phase spikes / reacquisitions</dt><dd id=phaseguards>—</dd><dt>Kalman experiment</dt><dd id=kalmanstate>—</dd><dt>Forecast RMS · live servo / Kalman</dt><dd id=kalmanforecast>—</dd><dt>Frequency source</dt><dd id=adaptivefilter>—</dd><dt>Adaptive validation</dt><dd id=adaptivevalidation>—</dd><dt>Candidate RMS · baseline / slow / fast</dt><dd id=adaptiveerrors>—</dd><dt>Adaptive period correction</dt><dd id=adaptivecorrection>—</dd><dt>Adaptive guards / selections</dt><dd id=adaptiveguards>—</dd><dt>Baseline servo mode / state</dt><dd id=servostate>—</dd><dt>Baseline period / served period</dt><dd id=servoperiod>—</dd><dt>Frequency slope / innovation</dt><dd id=servorate>—</dd><dt>Median / MAD</dt><dd id=servomedian>—</dd><dt>Reject threshold</dt><dd id=servothreshold>—</dd><dt>Baseline Alpha / Beta</dt><dd id=servogains>—</dd><dt>Frequency learning</dt><dd id=learnmode>—</dd><dt>Training blocks / validation samples</dt><dd id=learnhistory>—</dd><dt>Forecast error ML / baseline</dt><dd id=learnerror>—</dd><dt>Learning candidate correction</dt><dd id=learncorrection>—</dd><dt>Learned period drift</dt><dd id=learndrift>—</dd><dt>Guard rejections</dt><dd id=learnguards>—</dd></dl></section><section class=detailpanel><h3>Uncertainty budget</h3><dl><dt>Capture / handoff</dt><dd id=ucapture>—</dd><dt>Interval residual</dt><dd id=uphase>—</dd><dt>Frequency / age growth</dt><dd id=ugrowth>—</dd><dt>Engineering margin</dt><dd id=umargin>—</dd><dt>Output slew</dt><dd id=uslew>—</dd><dt>Clock total</dt><dd id=utotal>—</dd></dl></section></div></details>
+<details class=diagnostic><summary><span>Clock & discipline<small>Reference, frequency tracking and uncertainty</small></span><span class=expand aria-hidden=true>+</span></summary><div class=diagnosticgrid><section class=detailpanel><h3>Clock reference</h3><dl><dt>UTC snapshot</dt><dd id=utc>—</dd><dt>Clock state / source</dt><dd id=source>—</dd><dt>Clock uncertainty</dt><dd id=error>—</dd><dt>Local snapshot</dt><dd id=local>—</dd><dt>Zone / database</dt><dd id=tz>—</dd><dt>UTC offset / DST</dt><dd id=zoneoffset>—</dd><dt>Period error</dt><dd id=period>—</dd><dt>Timestamp tick / mapping bound</dt><dd id=capture>—</dd><dt>Independent GPIO placement</dt><dd id=placement>—</dd></dl></section><section class=detailpanel><h3>Discipline</h3><dl><dt>PPS phase filter</dt><dd id=phasefilter>—</dd><dt>Raw phase residual / filter displacement</dt><dd id=phaseresidual>—</dd><dt>Phase frequency trim</dt><dd id=phasetrim>—</dd><dt>Phase spikes / reacquisitions</dt><dd id=phaseguards>—</dd><dt>Kalman experiment</dt><dd id=kalmanstate>—</dd><dt>Forecast RMS · live servo / Kalman / regression</dt><dd id=kalmanforecast>—</dd><dt>Regression rate and coverage</dt><dd id=regressionfit>—</dd><dt>Frequency source</dt><dd id=adaptivefilter>—</dd><dt>Adaptive validation</dt><dd id=adaptivevalidation>—</dd><dt>Candidate RMS · baseline / slow / fast</dt><dd id=adaptiveerrors>—</dd><dt>Adaptive period correction</dt><dd id=adaptivecorrection>—</dd><dt>Adaptive guards / selections</dt><dd id=adaptiveguards>—</dd><dt>Baseline servo mode / state</dt><dd id=servostate>—</dd><dt>Baseline period / served period</dt><dd id=servoperiod>—</dd><dt>Frequency slope / innovation</dt><dd id=servorate>—</dd><dt>Median / MAD</dt><dd id=servomedian>—</dd><dt>Reject threshold</dt><dd id=servothreshold>—</dd><dt>Baseline Alpha / Beta</dt><dd id=servogains>—</dd><dt>Frequency learning</dt><dd id=learnmode>—</dd><dt>Training blocks / validation samples</dt><dd id=learnhistory>—</dd><dt>Forecast error ML / baseline</dt><dd id=learnerror>—</dd><dt>Learning candidate correction</dt><dd id=learncorrection>—</dd><dt>Learned period drift</dt><dd id=learndrift>—</dd><dt>Guard rejections</dt><dd id=learnguards>—</dd></dl></section><section class=detailpanel><h3>Uncertainty budget</h3><dl><dt>Capture / handoff</dt><dd id=ucapture>—</dd><dt>Interval residual</dt><dd id=uphase>—</dd><dt>Frequency / age growth</dt><dd id=ugrowth>—</dd><dt>Engineering margin</dt><dd id=umargin>—</dd><dt>Output slew</dt><dd id=uslew>—</dd><dt>Clock total</dt><dd id=utotal>—</dd></dl></section></div></details>
 <details class=diagnostic><summary><span>GPS receiver<small>Reception, satellites and pulse association</small></span><span class=expand aria-hidden=true>+</span></summary><div class=diagnosticgrid><section class=detailpanel><h3>Receiver</h3><dl><dt>Fix / PPS</dt><dd id=gps>—</dd><dt>Position</dt><dd id=position>—</dd><dt>PDOP / HDOP / VDOP</dt><dd id=dop>—</dd><dt>Time DOP</dt><dd id=tdop>—</dd><dt>Visible / used</dt><dd id=visible>—</dd><dt>GPS</dt><dd id=gpssats>—</dd><dt>Galileo</dt><dd id=galileo>—</dd><dt>BeiDou</dt><dd id=beidou>—</dd><dt>GLONASS</dt><dd id=glonass>—</dd><dt>QZSS</dt><dd id=qzss>—</dd><dt>SBAS</dt><dd id=sbas>—</dd><dt>Receiver configuration</dt><dd id=configuration>—</dd><dt>UBX / NMEA frames</dt><dd id=frames>—</dd><dt>NAV-SAT / TIM-TP messages</dt><dd id=ubxmessages>—</dd><dt>GSA / GSV messages</dt><dd id=nmeamessages>—</dd><dt>TIM-TP metadata</dt><dd id=pulse>—</dd><dt>GPS quantization correction</dt><dd id=qerr>—</dd></dl></section><section class=detailpanel><h3>Pulse association</h3><dl><dt>GNSS message age</dt><dd id=messageage>—</dd><dt>Learned message latency</dt><dd id=latency>—</dd><dt>Residual acceptance window</dt><dd id=window>—</dd><dt>Training / rejected associations</dt><dd id=association>—</dd><dt>Capture faults / rejected intervals</dt><dd id=captureerrors>—</dd></dl></section></div></details>
 <details class=diagnostic><summary><span>RTC & holdover<small>Readiness, capture integrity and calibration</small></span><span class=expand aria-hidden=true>+</span></summary><div class=diagnosticgrid><section class=detailpanel><h3>Readiness</h3><dl><dt>Reference</dt><dd id=rtc>—</dd><dt>32 kHz qualification</dt><dd id=counterstate>—</dd><dt>32 kHz input / reports</dt><dd id=counterreports>—</dd><dt>Counter delay / compensated reports</dt><dd id=counterlag>—</dd><dt>Capture read / bound / queue errors</dt><dd id=countererrors>—</dd><dt>GPS epoch alignment</dt><dd id=phase>—</dd><dt>Holdover age / error</dt><dd id=holdover>—</dd></dl></section><section class=detailpanel><h3>Calibration</h3><dl><dt>Calibration state</dt><dd id=calibration>—</dd><dt>Alignment samples / rejected</dt><dd id=phasesamples>—</dd><dt>Alignment jitter</dt><dd id=phasejitter>—</dd><dt>Frequency / uncertainty</dt><dd id=frequency>—</dd><dt>Frequency observation history</dt><dd id=history>—</dd><dt>Aging trim</dt><dd id=aging>—</dd><dt>Long-window calibration</dt><dd id=trimtest>—</dd><dt>GPS-referenced offset</dt><dd id=trimtestppm>—</dd><dt>Suggested trim step</dt><dd id=trimteststep>—</dd><dt>Temperature</dt><dd id=temperature>—</dd><dt>Calendar writes / errors</dt><dd id=writes>—</dd><dt>32 kHz samples / frequency</dt><dd id=signal>—</dd></dl></section></div></details>
 <details class=diagnostic><summary><span>Network & system<small>Packet timestamps, counters and firmware</small></span><span class=expand aria-hidden=true>+</span></summary><div class=diagnosticgrid><section class=detailpanel><h3>NTP & Ethernet</h3><dl><dt>Ethernet</dt><dd id=eth>—</dd><dt>NTP timestamps</dt><dd id=stamps>—</dd><dt>MAC mapping bound</dt><dd id=mapping>—</dd><dt>Mapping samples / residual</dt><dd id=mapfit>—</dd><dt>Mapping rejects / reacquisitions</dt><dd id=mapreject>—</dd><dt>Basic / interleaved</dt><dd id=interleave>—</dd><dt>Fallbacks / timestamp faults</dt><dd id=fallbacks>—</dd><dt>Malformed / limited / send errors</dt><dd id=ntperrors>—</dd><dt>Timing counters</dt><dd id=counters>—</dd></dl></section><section class=detailpanel><h3>System</h3><dl><dt>Uptime / build</dt><dd id=uptime>—</dd><dt>UART errors / queue drops</dt><dd id=errors>—</dd><dt>UART FIFO / buffer / frame / parity errors</dt><dd id=uarterrors>—</dd><dt>HTTP requests / errors</dt><dd id=http>—</dd><dt>Timezone years / rules</dt><dd id=years>—</dd></dl></section></div></details>
+
+<details class=diagnostic id=dropout>
+<summary><span>PPS dropout test<small>Compare three shadow clocks on the same GPS pulses</small></span><span class=expand aria-hidden=true>+</span></summary>
+<div class=historycontent>
+<form id=dropoutform>
+<label>Duration <select id=dropoutseconds><option value=30>30 seconds</option><option value=60 selected>60 seconds</option><option value=300>5 minutes</option></select></label>
+<label>Update key <input id=dropoutkey type=password autocomplete=off maxlength=64 required></label>
+<button type=submit id=dropoutstart>Start test</button>
+<button type=submit id=dropoutcancel disabled>Cancel test</button>
+</form>
+<p class=note>GPS stays connected and serves as the measurement reference. This test does not switch the clock that serves NTP or PTP.</p>
+<p id=dropoutstatus role=status>Open to view test status.</p>
+<p id=dropoutnotice role=status></p>
+<div class=historyscroll tabindex=0 aria-label="Dropout results">
+<table class=historytable><thead><tr><th>Estimator</th><th>RMS (ns)</th><th>Peak (ns)</th><th>Latest signed error (ns)</th></tr></thead>
+<tbody><tr><th scope=row>Current servo</th><td id=dropoutpllrms>—</td><td id=dropoutpllpeak>—</td><td id=dropoutplllatest>—</td></tr>
+<tr><th scope=row>Kalman</th><td id=dropoutkalmanrms>—</td><td id=dropoutkalmanpeak>—</td><td id=dropoutkalmanlatest>—</td></tr>
+<tr><th scope=row>Regression</th><td id=dropoutregressionrms>—</td><td id=dropoutregressionpeak>—</td><td id=dropoutregressionlatest>—</td></tr></tbody></table>
+</div><p class=note id=dropoutcoverage>—</p>
+</div></details>
 
 <details class=diagnostic id=timinghistory>
 <summary><span>24-hour timing history<small>One-minute summaries since startup</small></span><span class=expand aria-hidden=true>+</span></summary>
@@ -106,7 +126,14 @@ function renderStability(d,locked){
   ' · '+kalman.resets+' resets · '+kalman.rejected+' rejected':'Unavailable');
  const forecasts=(kalman?.forecast||[]).filter(f=>f.samples>0);
  put('kalmanforecast',forecasts.length?forecasts.map(f=>f.seconds+' s: '+num(f.pll_rms_ns)+
-  ' / '+num(f.kalman_rms_ns)+' ns ('+f.samples+' samples)').join(' · '):'—');
+  ' / '+num(f.kalman_rms_ns)+(f.regression_rms_ns!=null?' / '+num(f.regression_rms_ns):'')+
+ ' ns ('+f.samples+' samples)').join(' · '):'—');
+ const regression=kalman?.regression;
+ const coverage=forecasts.filter(f=>f.regression_covered!=null).map(f=>f.seconds+' s: '+
+  (100*f.regression_covered/f.samples).toFixed(1)+'%').join(' · ');
+ put('regressionfit',regression?.rate_ppb!=null?num(regression.rate_ppb)+' ± '+
+  num(regression.rate_sigma_ppb)+' ppb (1σ, '+regression.fit_samples+' edges)'+
+  (coverage?' · 3σ coverage '+coverage:''):'Awaiting qualified PPS');
  const adaptive=d.frequency_source||'BASELINE';put('adaptivefilter',adaptive.replaceAll('_',' '));
  put('adaptivevalidation',Number.isFinite(d.adaptive_validation_samples)?d.adaptive_validation_samples+' / 128 samples':'Unavailable');
  put('adaptiveerrors',Number.isFinite(d.adaptive_baseline_rmse_ns)?num(d.adaptive_baseline_rmse_ns)+' / '+num(d.adaptive_slow_rmse_ns)+' / '+num(d.adaptive_fast_rmse_ns)+' ns':'Unavailable');
@@ -162,5 +189,70 @@ const put=(id,v)=>document.getElementById(id).textContent=v;const num=(v,d=1)=>N
  latest.onclick = () => load(0);
  older.onclick = () => load(cursor);
  panel.ontoggle = () => { if (panel.open && !loaded && !latest.disabled) load(0); };
+})();
+</script><script>
+(() => {
+ const panel = document.getElementById('dropout');
+ const form = document.getElementById('dropoutform');
+ const start = document.getElementById('dropoutstart');
+ const cancel = document.getElementById('dropoutcancel');
+ const key = document.getElementById('dropoutkey');
+ let timer, busy = false, running = false;
+ function render(data) {
+   running = data.state === 'running';
+   const state = {idle:'Ready for a test',running:'Running',complete:'Complete',
+     cancelled:'Cancelled',reference_lost:'Stopped because qualified GPS PPS was lost'}[data.state];
+   put('dropoutstatus',state + (data.duration_s ? ' · '+data.samples+' / '+data.duration_s+' edges scored' : ''));
+   for (const name of ['pll','kalman','regression']) {
+     const model = data.models?.[name];
+     for (const metric of ['rms','peak','latest']) {
+       const value = model?.[metric+'_ns'];
+       put('dropout'+name+metric,Number.isFinite(value) ? num(value) : '—');
+     }
+   }
+   const r = data.models?.regression;
+   put('dropoutcoverage',r ? 'Regression uncertainty interval covered '+r.covered+' of '+data.samples+
+     ' edges. Latest interval ±'+num(r.latest_bound_ns)+' ns.' : '—');
+ }
+ async function refresh(command, credential) {
+   clearTimeout(timer);
+   if (busy) return;
+   if (!panel.open || document.hidden) {
+     if (panel.open) timer = setTimeout(refresh,2000);
+     return;
+   }
+   busy = true;
+   start.disabled = cancel.disabled = true;
+   const abort = new AbortController(), timeout = setTimeout(() => abort.abort(),4000);
+   try {
+     const response = await fetch('/api/dropout'+(command ? '?'+command : ''),
+       {method:command?'POST':'GET',headers:command?{'X-Update-Key':credential}:{},
+        cache:'no-store',signal:abort.signal});
+     if (!response.ok) {
+       if (command) { put('dropoutnotice',await response.text()); return; }
+       throw new Error('Dropout status unavailable');
+     }
+     render(await response.json());
+     if (command) put('dropoutnotice','');
+   } catch {
+     put(command?'dropoutnotice':'dropoutstatus',
+       command?'Test command could not be confirmed.':'Dropout status unavailable.');
+   } finally {
+     clearTimeout(timeout);
+     busy = false;
+     start.disabled = running;
+     cancel.disabled = !running;
+     if (panel.open) timer = setTimeout(refresh,2000);
+   }
+ }
+ form.onsubmit = event => {
+   event.preventDefault();
+   if (busy) return;
+   const credential = key.value.trim();
+   key.value = '';
+   refresh(event.submitter === cancel ? 'action=cancel' :
+     'seconds='+document.getElementById('dropoutseconds').value,credential);
+ };
+ panel.ontoggle = () => { if (panel.open) refresh(); else clearTimeout(timer); };
 })();
 </script></body></html>

@@ -667,6 +667,9 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     p4_kalman_score_t kalman_scores[P4_KALMAN_HORIZONS];
     uint64_t kalman_resets, kalman_rejected;
     bool kalman_ready;
+    unsigned regression_count;
+    uint64_t regression_prunes;
+    double regression_rate_ppb, regression_rate_sigma_ppb;
     bool learning_eligible,learning_applied;
     uint64_t raw_edge,sequence;uint32_t last_interval,pulse_applied,pulse_rejected,pulse_unavailable;
     int32_t pulse_correction;bool pulse_active;
@@ -691,9 +694,13 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     adaptive=p4_adaptive_status(&clock_state.adaptive,&stability);
     phase=clock_state.phase;
     memcpy(kalman_scores, clock_state.kalman.score, sizeof(kalman_scores));
-    kalman_ready=sample.locked && clock_state.kalman.warmup>=60;
+    kalman_ready=sample.locked && clock_state.kalman.warmup>=P4_KALMAN_WARMUP;
     kalman_resets=clock_state.kalman.resets;
     kalman_rejected=clock_state.kalman.rejected;
+    regression_count=clock_state.kalman.regression_count;
+    regression_prunes=clock_state.kalman.regression_prunes;
+    regression_rate_ppb=clock_state.kalman.regression_rate_ppb;
+    regression_rate_sigma_ppb=clock_state.kalman.regression_rate_sigma_ppb;
     learning_eligible=learning.active;
     learning_applied=sample.locked && learning.active && adaptive.source==P4_ADAPT_LEARNING;
     learning.active=learning_applied;
@@ -969,20 +976,32 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
 #endif
     if ((size_t)n >= capacity) return n;
     --n;
+    char regression_fit[112]="\"rate_ppb\":null,\"rate_sigma_ppb\":null";
+    if (kalman_ready)
+        snprintf(regression_fit,sizeof(regression_fit),
+            "\"rate_ppb\":%.3f,\"rate_sigma_ppb\":%.3f",regression_rate_ppb,regression_rate_sigma_ppb);
     extra=snprintf(body+n,capacity-(size_t)n,
-        ",\"kalman_shadow\":{\"ready\":%s,\"resets\":%llu,\"rejected\":%llu,\"forecast\":[",
-        kalman_ready?"true":"false",(unsigned long long)kalman_resets,(unsigned long long)kalman_rejected);
+        ",\"kalman_shadow\":{\"ready\":%s,\"resets\":%llu,\"rejected\":%llu,"
+        "\"regression\":{\"fit_samples\":%u,\"prunes\":%llu,%s},\"forecast\":[",
+        kalman_ready?"true":"false",(unsigned long long)kalman_resets,(unsigned long long)kalman_rejected,
+        regression_count,(unsigned long long)regression_prunes,regression_fit);
     if (extra<0) return extra;
     n+=extra;
     for (unsigned i=0; i<P4_KALMAN_HORIZONS; ++i) {
         if ((size_t)n >= capacity) return n;
         const p4_kalman_score_t *s=&kalman_scores[i];
-        char metrics[184]="\"pll_rms_ns\":null,\"kalman_rms_ns\":null,\"pll_peak_ns\":null,\"kalman_peak_ns\":null";
+        char metrics[416]="\"pll_rms_ns\":null,\"kalman_rms_ns\":null,\"pll_peak_ns\":null,\"kalman_peak_ns\":null,"
+            "\"regression_rms_ns\":null,\"regression_peak_ns\":null,\"regression_mean_bound_ns\":null,"
+            "\"regression_covered\":0";
         if (s->samples)
             snprintf(metrics,sizeof(metrics),
-                "\"pll_rms_ns\":%.3f,\"kalman_rms_ns\":%.3f,\"pll_peak_ns\":%.3f,\"kalman_peak_ns\":%.3f",
+                "\"pll_rms_ns\":%.3f,\"kalman_rms_ns\":%.3f,\"pll_peak_ns\":%.3f,\"kalman_peak_ns\":%.3f,"
+                "\"regression_rms_ns\":%.3f,\"regression_peak_ns\":%.3f,\"regression_mean_bound_ns\":%.3f,"
+                "\"regression_covered\":%llu",
                 sqrt(s->pll_squared_ns/s->samples),sqrt(s->kalman_squared_ns/s->samples),
-                s->pll_peak_ns,s->kalman_peak_ns);
+                s->pll_peak_ns,s->kalman_peak_ns,
+                sqrt(s->regression_squared_ns/s->samples),s->regression_peak_ns,
+                s->regression_bound_sum_ns/s->samples,(unsigned long long)s->regression_covered);
         extra=snprintf(body+n,capacity-(size_t)n,
             "%s{\"seconds\":%u,\"samples\":%llu,%s}",i?",":"",
             p4_kalman_horizon_s[i],(unsigned long long)s->samples,metrics);
@@ -1009,6 +1028,61 @@ static esp_err_t health_handler(httpd_req_t *req) {
     if (result != ESP_OK) __atomic_add_fetch(&http_errors, 1, __ATOMIC_RELAXED);
     return result;
 }
+
+static esp_err_t dropout_get(httpd_req_t *req) {
+    static const char *const states[] = {"idle","running","complete","cancelled","reference_lost"};
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    p4_dropout_test_t test = clock_state.kalman.dropout;
+    xSemaphoreGive(state_mutex);
+    const p4_kalman_score_t *s = &test.score;
+    char results[640] = "null";
+    if (s->samples) {
+        snprintf(results,sizeof(results),
+            "{\"pll\":{\"rms_ns\":%.3f,\"peak_ns\":%.3f,\"latest_ns\":%.3f},"
+            "\"kalman\":{\"rms_ns\":%.3f,\"peak_ns\":%.3f,\"latest_ns\":%.3f},"
+            "\"regression\":{\"rms_ns\":%.3f,\"peak_ns\":%.3f,\"latest_ns\":%.3f,"
+            "\"latest_bound_ns\":%.3f,\"covered\":%llu}}",
+            sqrt(s->pll_squared_ns/s->samples),s->pll_peak_ns,test.latest.pll_ns,
+            sqrt(s->kalman_squared_ns/s->samples),s->kalman_peak_ns,test.latest.kalman_ns,
+            sqrt(s->regression_squared_ns/s->samples),s->regression_peak_ns,test.latest.regression_ns,
+            test.latest.regression_bound_ns,(unsigned long long)s->regression_covered);
+    }
+    char body[780];
+    int n = snprintf(body,sizeof(body),
+        "{\"state\":\"%s\",\"duration_s\":%u,\"samples\":%llu,\"models\":%s}",
+        states[test.state],test.duration_s,(unsigned long long)s->samples,results);
+    if (n < 0 || (size_t)n >= sizeof(body))
+        return httpd_resp_send_err(req,HTTPD_500_INTERNAL_SERVER_ERROR,"Dropout response too large");
+    httpd_resp_set_type(req,"application/json");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    return httpd_resp_send(req,body,n);
+}
+
+static esp_err_t dropout_post(httpd_req_t *req) {
+    if (!p4_ota_authenticated(req))
+        return httpd_resp_send_err(req,HTTPD_401_UNAUTHORIZED,"Invalid update key");
+    char query[16];
+    if (req->content_len || httpd_req_get_url_query_str(req,query,sizeof(query)) != ESP_OK)
+        return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Use seconds=30, seconds=60, seconds=300 or action=cancel");
+    bool cancel = strcmp(query,"action=cancel") == 0;
+    unsigned duration = strcmp(query,"seconds=30") == 0 ? 30 :
+        strcmp(query,"seconds=60") == 0 ? 60 : strcmp(query,"seconds=300") == 0 ? 300 : 0;
+    if (!cancel && !duration)
+        return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Invalid dropout command");
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    uint64_t now = now_ns();
+    bool ok = cancel ? p4_dropout_cancel(&clock_state.kalman) :
+        p4_clock_read_view(&clock_state,now).sample.locked &&
+        p4_dropout_start(&clock_state.kalman,now,duration);
+    xSemaphoreGive(state_mutex);
+    if (!ok) {
+        httpd_resp_set_status(req,"409 Conflict");
+        return httpd_resp_sendstr(req,cancel ? "No dropout test is running" :
+            "A test is already running or the PPS estimators are still qualifying");
+    }
+    return dropout_get(req);
+}
+
 static p4_history_t *timing_history;
 static bool timing_history_psram;
 static SemaphoreHandle_t history_mutex;
@@ -1199,6 +1273,10 @@ void app_main(void) {
     ESP_ERROR_CHECK(httpd_register_uri_handler(http, &home)); ESP_ERROR_CHECK(httpd_register_uri_handler(http, &health));
     const httpd_uri_t history = {.uri = "/api/history", .method = HTTP_GET, .handler = history_handler};
     ESP_ERROR_CHECK(httpd_register_uri_handler(http, &history));
+    const httpd_uri_t dropout_status = {.uri = "/api/dropout", .method = HTTP_GET, .handler = dropout_get};
+    const httpd_uri_t dropout_command = {.uri = "/api/dropout", .method = HTTP_POST, .handler = dropout_post};
+    ESP_ERROR_CHECK(httpd_register_uri_handler(http, &dropout_status));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(http, &dropout_command));
     ESP_ERROR_CHECK(p4_ota_register(http));
     ESP_ERROR_CHECK(p4_ptp_register(http));
     ESP_LOGI(TAG, "GNSS %s: RX GPIO%d TX GPIO%d PPS GPIO%d; Ethernet only", P4_GNSS_UBX ? "UBX" : "L76K", P4_GPS_RX, P4_GPS_TX, P4_GPS_PPS);

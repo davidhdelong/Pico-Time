@@ -111,9 +111,14 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
     assert holdover['rtc_trim_test_ready'] is False and holdover['rtc_trim_test_candidate_delta']==0
     assert nav['stability_adev_ppb']==[None]*4
     assert not nav['kalman_shadow']['ready']
+    assert nav['kalman_shadow']['regression']['rate_ppb'] is None
     assert all(row['kalman_rms_ns'] is None for row in nav['kalman_shadow']['forecast'])
     assert stable['kalman_shadow']['ready']
     assert all(row['samples'] > 0 and row['kalman_rms_ns'] == 0
+               for row in stable['kalman_shadow']['forecast'])
+    assert stable['kalman_shadow']['regression']['rate_ppb']==-27700
+    assert [row['seconds'] for row in stable['kalman_shadow']['forecast']]==[1,30,60,300]
+    assert all(row['regression_rms_ns']==0 and row['regression_covered']==row['samples']
                for row in stable['kalman_shadow']['forecast'])
     assert not expired['kalman_shadow']['ready'] and expired['kalman_shadow']['resets'] == 1
     assert locked['stability_adev_ppb'][:2]==[0,0] and locked['stability_adev_ppb'][2:]==[None,None]

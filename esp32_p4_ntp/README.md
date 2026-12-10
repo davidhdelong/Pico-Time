@@ -4,16 +4,37 @@ Hardware-timestamped PTP grandmaster operation is available on wired Ethernet.
 The PTP page offers PTP 2.0 and 2.1 for the same Layer 2, two-step, end-to-end
 profile. PTP is disabled by default. [PTP architecture and configuration](PTP.md)
 
-The `0.15.5-kalman-test` build runs a two-state phase and frequency Kalman
-filter alongside the serving clock. After 60 valid updates, it compares its
-prediction with the live PLL's prediction of the same next qualified GNSS
-edge. It also compares frozen 30-second and 300-second forecasts. These
-forecasts estimate how each predictor ages without GNSS measurements and
-leave the deployed RTC holdover untouched. Reference gaps and rejected
-observations interrupt the longer forecasts. See **Clock & discipline** or
-`kalman_shadow` in `/api/health` for paired sample counts, RMS and peak errors,
-and resets. Counters accumulate in RAM until reboot. NTP and PTP use the
-existing servo throughout the experiment.
+The `0.15.7-dropout-test` build compares the serving PLL with the two-state
+Kalman filter and a rolling fit of phase and oscillator rate to qualified GNSS
+PPS captures. The fit retains up to 64 edges and drops the oldest half when
+clusters of same-sign residuals suggest the frequency model has changed.
+After 60 valid updates, all three predictors take the same starting edge for
+each 1, 30, 60 and 300 second forecast. Their estimates are frozen for that
+interval and scored against the later PPS edge. Reference gaps and rejected
+observations interrupt unfinished forecasts.
+
+**Clock & discipline** and `kalman_shadow` in `/api/health` show paired RMS,
+the regression rate and empirical coverage of its nominal three-sigma
+prediction interval. The API also reports peak errors and mean prediction
+bounds. The regression uses a 100 ns residual noise floor. The nominal
+interval assumes a constant rate over the forecast and can miss real drift.
+Statistics accumulate in RAM until reboot. The experiment leaves NTP, PTP,
+and RTC holdover on the existing clock path.
+
+Open **PPS dropout test**, choose 30, 60 or 300 seconds, and enter the device
+update key to start. The test takes the latest qualified models at one GPS
+PPS edge, withholds subsequent updates from those copies, and scores them
+against each later hardware-captured edge. It reports RMS, peak and signed
+error through the end of the gap, plus regression uncertainty coverage.
+A missing or unqualified reference ends the test early. The physical GPS,
+production clock, and RTC remain in normal operation. The experiment measures
+open-loop drift and error at the first returning edge. It does not run the
+production RTC failover or measure settling after GPS reacquisition.
+
+`GET /api/dropout` returns the latest run, kept in RAM until reboot or the
+next run. Send a bodyless `POST /api/dropout?seconds=60` to start or
+`POST /api/dropout?action=cancel` to stop. Both POST commands require
+`X-Update-Key`. Only one test may run at a time.
 
 This test build also checks Delay_Req timestamps after dequeue and retains
 the PTP UTC models needed to date queued events at their capture time.

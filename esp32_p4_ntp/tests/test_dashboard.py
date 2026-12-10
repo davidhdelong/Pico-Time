@@ -82,3 +82,47 @@ vm.createContext(context);vm.runInContext(SCRIPT,context);
 })().catch(e=>{console.error(e);process.exitCode=1});
 '''.replace("IDS", json.dumps(ids)).replace("SCRIPT", json.dumps(script))
 subprocess.run(["node", "-e", harness], check=True)
+
+dropout_script = re.findall(r"<script>(.*?)</script>", page, re.S)[-1]
+dropout_test = r'''
+const assert=require('node:assert/strict'),vm=require('node:vm');
+const elements=Object.fromEntries(IDS.map(id=>[id,{disabled:false,textContent:''}]));
+let requests=[],data={state:'idle',duration_s:0,samples:0,models:null};
+const key='a'.repeat(64);
+const context={
+ document:{hidden:false,getElementById:id=>elements[id]},AbortController,
+ put:(id,v)=>elements[id].textContent=v,num:n=>n.toFixed(1),
+ setTimeout:()=>0,clearTimeout:()=>{},
+ fetch:async(url,opts)=>{
+  requests.push([url,opts]);
+  return {ok:true,json:async()=>data};
+ }
+};
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+vm.runInNewContext(SCRIPT,context);
+(async()=>{
+ elements.dropout.open=true;
+ elements.dropout.ontoggle();await tick();
+ assert.equal(requests[0][0],'/api/dropout');
+ assert.equal(elements.dropoutcancel.disabled,true);
+ data={state:'running',duration_s:60,samples:1,
+  models:{pll:{rms_ns:6,peak_ns:6,latest_ns:-6},
+   kalman:{rms_ns:4,peak_ns:4,latest_ns:4},
+   regression:{rms_ns:2,peak_ns:2,latest_ns:-2,covered:1,latest_bound_ns:301}}};
+ elements.dropoutkey.value=key;elements.dropoutseconds.value='60';
+ elements.dropoutform.onsubmit({preventDefault(){},submitter:elements.dropoutstart});await tick();
+ assert.equal(requests[1][0],'/api/dropout?seconds=60');
+ assert.equal(requests[1][1].headers['X-Update-Key'],key);
+ assert.equal(elements.dropoutkey.value,'');
+ assert.equal(elements.dropoutstart.disabled,true);
+ assert.equal(elements.dropoutregressionlatest.textContent,'-2.0');
+ assert.match(elements.dropoutcoverage.textContent,/covered 1 of 1/);
+ data.state='cancelled';elements.dropoutkey.value=key;
+ elements.dropoutform.onsubmit({preventDefault(){},submitter:elements.dropoutcancel});await tick();
+ assert.equal(requests[2][0],'/api/dropout?action=cancel');
+ assert.equal(elements.dropoutcancel.disabled,true);
+ assert.match(elements.dropoutstatus.textContent,/Cancelled/);
+ console.log('P4 dropout dashboard: authenticated start and cancel, progress and results passed');
+})().catch(e=>{console.error(e);process.exitCode=1});
+'''.replace("IDS", json.dumps(ids)).replace("SCRIPT", json.dumps(dropout_script))
+subprocess.run(["node", "-e", dropout_test], check=True)
