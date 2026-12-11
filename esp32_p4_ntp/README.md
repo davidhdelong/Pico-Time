@@ -173,8 +173,8 @@ Metadata has its own freshness checks (DOP/TIM-TP three seconds, satellite
 summaries ten seconds). Metadata never refreshes a fix or UTC. `/api/health`
 retains existing fields and adds association learning/rejections, satellite/DOP,
 TIM-TP, RTC phase/frequency history, and UTC uncertainty components. The health
-and serial status responses use separate bounded 8 KiB static buffers rather
-than increasing task-stack use. Independent GPIO low/high placement brackets
+response uses a bounded 8 KiB static buffer. The serial status command
+allocates a separate buffer for each request and frees it after printing. Independent GPIO low/high placement brackets
 are still unavailable on P4 and are labelled as such. Version 0.7.0
 introduced 32 kHz-only RTC holdover on GPIO2. The optional physical display
 remains separate work.
@@ -285,7 +285,8 @@ enabled. `status`, `gps` and `pins` are read-only:
 - `status` followed by Enter prints the same health JSON as `/api/health`.
 - `update-key` prints the persistent network-update key over USB serial only.
   Save it privately; it survives normal reboots and application OTA updates.
-- `gps` prints a bounded 2048-byte snapshot of received GPS bytes in hex/ASCII.
+- `gps` captures up to 2048 GPS UART bytes over a 1.2-second window, then
+  prints them in hex and ASCII. The capture buffer is allocated on demand.
 - `pins` prints GPIO4/5/14 configuration, then samples GPIO14 independently for
   three seconds and reports high/low levels, transitions and raw IRQ edges.
   This diagnostic sampling never supplies clock timestamps or discipline.

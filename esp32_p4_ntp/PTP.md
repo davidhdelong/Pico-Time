@@ -222,6 +222,16 @@ existing constellation settings. A unit without an EEPROM rejects saves.
 
 ## GPS-disciplined frequency output
 
+The standard P4 build omits this feature. Add `--gpsdo` to include it. For
+example, to build UBX firmware for revision 3 with NTP broadcasts and GPSDO:
+
+```sh
+bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --gpsdo
+```
+
+This writes to a separate build directory ending in `-gpsdo`. GPSDO settings
+remain in EEPROM when switching to a build without GPSDO.
+
 Open **GPS clock output** at `/gpsdo`. Select a preset, enter a custom frequency
 from 2 to 20 MHz, or select Off. The setting is accessible on the local network
 without an update key and is saved to the RTC module AT24C32 EEPROM with readback

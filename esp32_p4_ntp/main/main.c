@@ -35,7 +35,9 @@
 #include "board.h"
 #include "gnss.h"
 #include "p4_clock.h"
+#if P4_GPSDO
 #include "p4_gpsdo.h"
+#endif
 #include "p4_broadcast.h"
 #include "p4_history.h"
 #include "p4_capture.h"
@@ -69,7 +71,10 @@ static uint64_t position_ns, navigation_ns;
 static uint32_t queue_drops, ntp_requests, ntp_bad, ntp_limited, ntp_errors, http_requests, http_errors, uart_errors;
 static uint32_t uart_fifo_overflows,uart_buffer_overflows,uart_frame_errors,uart_parity_errors;
 static portMUX_TYPE trace_mux=portMUX_INITIALIZER_UNLOCKED;
-static uint8_t uart_trace[2048];static uint32_t uart_trace_count;
+#define UART_TRACE_CAPACITY 2048
+static uint8_t *uart_trace;
+static size_t uart_trace_count;
+static bool uart_trace_active;
 static uint32_t receiver_probe_requested,pps_probe_active;
 enum { BRIDGE_NORMAL, BRIDGE_ENTER, BRIDGE_ACTIVE, BRIDGE_EXIT };
 static unsigned gnss_bridge;
@@ -674,9 +679,12 @@ static void gnss_task(void *arg) {
         }
         if (ingress <= 0) continue;
         __atomic_add_fetch(&uart_rx_bytes,1,__ATOMIC_RELAXED);
-        portENTER_CRITICAL(&trace_mux);
-        uart_trace[uart_trace_count++%sizeof(uart_trace)]=byte;
-        portEXIT_CRITICAL(&trace_mux);
+        if (__atomic_load_n(&uart_trace_active, __ATOMIC_RELAXED)) {
+            portENTER_CRITICAL(&trace_mux);
+            if (uart_trace && uart_trace_count < UART_TRACE_CAPACITY)
+                uart_trace[uart_trace_count++] = byte;
+            portEXIT_CRITICAL(&trace_mux);
+        }
         if (P4_GNSS_UBX) {
             if (ubx_parser_feed(&parser, byte, received, &frame)) {
                 __atomic_add_fetch(&gnss_frames,1,__ATOMIC_RELAXED);
@@ -1448,18 +1456,35 @@ static void serial_status_task(void *arg) {
             }
 #endif
             if (!overflow && !strcmp(command,"status")) {
-                static char body[8192];int n=build_health_body(body,sizeof(body));
-                if (n>=0 && n<(int)sizeof(body)) printf("%s\n",body);
-                else printf("Status formatting failed\n");
+                const size_t capacity = 8192;
+                char *body = malloc(capacity);
+                int n = body ? build_health_body(body, capacity) : -1;
+                if (n >= 0 && (size_t)n < capacity) printf("%s\n", body);
+                else puts("Status formatting failed");
+                free(body);
                 fflush(stdout);
             } else if (!overflow && !strcmp(command,"gps")) {
-                uint8_t bytes[sizeof(uart_trace)];uint32_t count;
-                portENTER_CRITICAL(&trace_mux);count=uart_trace_count;
-                size_t n=count<sizeof(bytes)?count:sizeof(bytes);
-                for (size_t i=0;i<n;++i) bytes[i]=uart_trace[(count-(uint32_t)n+i)%sizeof(bytes)];
+                uint8_t *bytes = malloc(UART_TRACE_CAPACITY);
+                if (!bytes) {
+                    puts("GPS UART capture unavailable");
+                    fflush(stdout);
+                    used = 0;
+                    continue;
+                }
+                portENTER_CRITICAL(&trace_mux);
+                uart_trace = bytes;
+                uart_trace_count = 0;
+                __atomic_store_n(&uart_trace_active, true, __ATOMIC_RELAXED);
+                portEXIT_CRITICAL(&trace_mux);
+                vTaskDelay(pdMS_TO_TICKS(1200));
+                portENTER_CRITICAL(&trace_mux);
+                size_t n = uart_trace_count;
+                uart_trace = NULL;
+                __atomic_store_n(&uart_trace_active, false, __ATOMIC_RELAXED);
                 portEXIT_CRITICAL(&trace_mux);
                 printf("GPS UART hex:");for (size_t i=0;i<n;++i) printf(" %02x",bytes[i]);
                 printf("\nGPS UART ASCII: ");for (size_t i=0;i<n;++i) putchar(bytes[i]>=32&&bytes[i]<=126?bytes[i]:'.');
+                free(bytes);
                 printf("\n");fflush(stdout);
             } else if (!overflow && !strcmp(command,"pins")) {
                 gpio_dump_io_configuration(stdout,(1ULL<<P4_GPS_TX)|(1ULL<<P4_GPS_RX)|(1ULL<<P4_GPS_PPS));
@@ -1541,6 +1566,7 @@ static esp_err_t gnss_settings_save(httpd_req_t *req) {
 }
 #endif
 
+#if P4_GPSDO
 static uint32_t gpsdo_period(void) {
     if (__atomic_load_n(&gnss_bridge, __ATOMIC_ACQUIRE) != BRIDGE_NORMAL) return 0;
     xSemaphoreTake(state_mutex, portMAX_DELAY);
@@ -1550,6 +1576,8 @@ static uint32_t gpsdo_period(void) {
     xSemaphoreGive(state_mutex);
     return period;
 }
+
+#endif
 
 void app_main(void) {
     p4_ota_init();
@@ -1590,7 +1618,9 @@ void app_main(void) {
     for (size_t i=0; i<sizeof(gnss_routes)/sizeof(gnss_routes[0]); ++i)
         ESP_ERROR_CHECK(httpd_register_uri_handler(http, &gnss_routes[i]));
 #endif
+#if P4_GPSDO
     ESP_ERROR_CHECK(p4_gpsdo_start(http, gpsdo_period, settings_eeprom, settings_eeprom_mutex));
+#endif
     ESP_ERROR_CHECK(p4_ota_register(http));
     ESP_ERROR_CHECK(p4_ptp_register(http));
     ESP_LOGI(TAG, "GNSS %s: RX GPIO%d TX GPIO%d PPS GPIO%d; Ethernet only", P4_GNSS_UBX ? "UBX" : "L76K", P4_GPS_RX, P4_GPS_TX, P4_GPS_PPS);
