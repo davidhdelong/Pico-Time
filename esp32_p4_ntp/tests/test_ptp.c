@@ -109,6 +109,52 @@ static void frames_and_bmca(void) {
     struct ptp_follow_up_s follow={0};
     p4_ptp_header(&follow.header,PTP_MSGTYPE_FOLLOW_UP,sizeof(follow),&c,own.identity,UINT16_MAX);
     assert(!memcmp(sync.header.sequenceid,follow.header.sequenceid,2));
+
+    c.log_sync = -1;
+    c.log_announce = 4;
+    c.log_delay = 5;
+    assert(p4_ptp_config_valid(&c));
+    c.log_announce = 5;
+    assert(!p4_ptp_config_valid(&c));
+    c.log_announce = 4;
+    c.log_delay = 6;
+    assert(!p4_ptp_config_valid(&c));
+}
+
+static void receive_profile(void) {
+    const uint8_t mac[] = {2, 1, 2, 3, 4, 5};
+    const p4_ptp_config_t c = {.minor_version = 1};
+    const p4_ptp_dataset_t gm = {.identity = {4, 1, 2, 0xff, 0xfe, 3, 4, 5}};
+    uint8_t frame[84] = {0};
+    memcpy(frame, p4_ptp_multicast, 6);
+    frame[6] = 4;
+    p4_ptp_put16(frame + 12, P4_PTP_ETHERTYPE);
+    struct ptp_header_s header;
+    struct ptp_delay_req_s delay = {0};
+    p4_ptp_header(&delay.header, PTP_MSGTYPE_DELAY_REQ, sizeof(delay), &c, gm.identity, 7);
+    memcpy(frame + 14, &delay, sizeof(delay));
+    assert(p4_ptp_parse(frame, sizeof(frame), mac, 0, &header));
+    frame[20] = 4; /* unicastFlag on a multicast Ethernet frame */
+    assert(!p4_ptp_parse(frame, sizeof(frame), mac, 0, &header));
+    frame[20] = 0;
+    memcpy(frame, mac, 6);
+    assert(!p4_ptp_parse(frame, sizeof(frame), mac, 0, &header));
+
+    memcpy(frame, p4_ptp_multicast, 6);
+    struct ptp_announce_s announce;
+    p4_ptp_announce(&announce, &c, &gm, 8, 37, 0x3c, true);
+    p4_ptp_put16(announce.header.messagelength, sizeof(frame) - 14);
+    memcpy(frame + 14, &announce, sizeof(announce));
+    uint8_t *tlv = frame + 14 + sizeof(announce);
+    p4_ptp_put16(tlv, 0x8009); /* Optional PAD TLV. */
+    p4_ptp_put16(tlv + 2, 2);
+    assert(p4_ptp_parse(frame, sizeof(frame), mac, 0, &header));
+    p4_ptp_put16(tlv + 2, 4);
+    assert(!p4_ptp_parse(frame, sizeof(frame), mac, 0, &header));
+    p4_ptp_put16(tlv + 2, 1);
+    assert(!p4_ptp_parse(frame, sizeof(frame), mac, 0, &header));
+    p4_ptp_put16(tlv + 2, 0);
+    assert(!p4_ptp_parse(frame, sizeof(frame), mac, 0, &header)); /* Partial next TLV. */
 }
 
 static void management(void) {
@@ -163,7 +209,7 @@ static void management(void) {
     assert(out[1]==0x02 && out[32]==4 && out[79]==0x02);
     c.minor_version=1;
     assert(p4_ptp_management_reply(get,54,&c,&local,P4_PTP_PORT_MASTER,37,0x3c,true,out)==80);
-    assert(out[1]==0x12 && out[32]==0 && out[79]==0x12);
+    assert(out[1]==0x12 && out[32]==0 && out[79]==0x02);
     get[5]=1;
     assert(!p4_ptp_management_reply(get,54,&c,&local,P4_PTP_PORT_MASTER,37,0x3c,true,out));
 }
@@ -230,6 +276,7 @@ int main(void) {
     utc_tai();
     leap_metadata();
     frames_and_bmca();
+    receive_profile();
     management();
     states();
     event_models();

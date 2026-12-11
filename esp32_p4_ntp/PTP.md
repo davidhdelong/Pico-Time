@@ -30,7 +30,27 @@ The P4 pre-3.0 and 3.x builds are separate. Hardware support uses the SDK's SOC_
 
 ## Profile and election
 
-The appliance uses a local Layer 2 E2E profile. The requested 125 ms default is outside the IEEE 1588-2008 Annex J Delay Request-Response default profile's 0.5–2 second Sync range. For devices restricted to that profile, use log_sync 0 or −1 and log_announce 1, and verify the full profile during interoperability testing. See the [UNH InterOperability Laboratory profile summary](https://www.iol.unh.edu/sites/default/files/knowledgebase/1588/ptp_overview.pdf#page=8).
+### IEEE 1588-2019 scope
+
+With transmit version 2.1 selected, the appliance implements a local IEEE 1588-2019
+Layer 2 multicast E2E grandmaster on SDO 0. Annex E specifies EtherType
+0x88F7 and the multicast destination 01:1B:19:00:00:00 for these messages.
+The 2.1 Layer 2 header transmits minorVersionPTP 1 and a zero controlField
+(13.3.2.13). PORT_DATA_SET carries just the major version in its versionNumber
+field (Table 90). The multicast-only port ignores unicast Delay_Req (16.9.3).
+
+The local 125 ms Sync default is an extended interval relative to the
+required range in Annex I.3.2. That clause permits manufacturers to support
+wider ranges. To match the Annex I.3 cadence and priority defaults, select
+domain 0, priorities 128 and 128, `log_sync=0` (1 second), `log_announce=1`
+(2 seconds), `log_delay=0` (1 second), and `announce_timeout=3`.
+These values match the profile's settings. Full Annex I.3 conformance also
+requires the Clause 9.3.2 BMCA and applicable port state behavior. This
+firmware's automatic mode yields to a better grandmaster and stays passive
+while preserving its local GNSS discipline. It implements a subset of the
+election and management behavior and has no PTP receiver servo. Release
+validation covers the local grandmaster and does not certify Annex I.3 or
+independent timing accuracy. See [IEEE 1588-2019](https://standards.ieee.org/ieee/1547/6825/).
 
 - PTPv2 over IEEE 802.3 Layer 2, EtherType 0x88F7, multicast MAC 01:1B:19:00:00:00, two-step Sync and E2E delay requests and responses.
 - The transmit version applies to all outbound messages, including delay and management replies. The port accepts PTP 2.0 and 2.1 frames in its configured domain and profile (transportSpecific 0 in 2.0, SDO ID 0 in 2.1). Clients that require 2.0 headers should use the 2.0 transmit setting. PTP 2.1 support covers this profile's existing messages and excludes optional authentication, peer-delay profiles, and gPTP. [IEEE 1588-2019 changes](https://sagroups.ieee.org/1588/wp-content/uploads/sites/144/2020/04/IEEE-1588-2019-changes.pdf)
@@ -62,9 +82,9 @@ Open **PTP** from the appliance navigation. Saves and statistics resets require 
 | domain | 0 | 0–127 |
 | priority1, priority2 | 128, 100 | 0–255 |
 | log_sync | −3 | −3 to 1, base-2 seconds |
-| log_announce | 0 | −1 to 2, base-2 seconds |
+| log_announce | 0 | −1 to 4, base-2 seconds |
 | announce_timeout | 3 | 2–10 received announce intervals |
-| log_delay | 0 | 0–4, advertised minimum Delay_Req interval |
+| log_delay | 0 | 0–5, advertised minimum Delay_Req interval |
 | antenna_ns | 0 | 0–100,000 ns |
 | input_ns | 0 | ±100,000 ns |
 | tx_ns, rx_ns | 0 | ±100,000 ns |

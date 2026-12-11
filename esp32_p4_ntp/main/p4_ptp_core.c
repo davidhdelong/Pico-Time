@@ -5,6 +5,7 @@
 #define NS ((int64_t)P4_PTP_NS)
 #define DAY 86400LL
 #define GPS_EPOCH 315964800LL
+#define PTP_UNICAST_FLAG (1u << 2)
 
 const uint8_t p4_ptp_multicast[6] = {1, 0x1b, 0x19, 0, 0, 0};
 _Static_assert(sizeof(struct ptp_header_s) == 34 && sizeof(struct ptp_announce_s) == 64 &&
@@ -23,9 +24,9 @@ bool p4_ptp_config_valid(const p4_ptp_config_t *c) {
            (unsigned)c->minor_version <= 1 &&
            (unsigned)c->domain <= 127 && (unsigned)c->priority1 <= 255 &&
            (unsigned)c->priority2 <= 255 && c->log_sync >= -3 && c->log_sync <= 1 &&
-           c->log_announce >= -1 && c->log_announce <= 2 &&
+           c->log_announce >= -1 && c->log_announce <= 4 &&
            c->announce_timeout >= 2 && c->announce_timeout <= 10 &&
-           c->log_delay >= 0 && c->log_delay <= 4 &&
+           c->log_delay >= 0 && c->log_delay <= 5 &&
            c->antenna_ns >= 0 && c->antenna_ns <= 100000 &&
            c->input_ns >= -100000 && c->input_ns <= 100000 &&
            c->rx_ns >= -100000 && c->rx_ns <= 100000 &&
@@ -159,10 +160,22 @@ static bool supported_header(uint8_t type, uint8_t version, uint8_t minor_sdo_id
     return !(type >> 4) && (version == 0x02 || (version == 0x12 && minor_sdo_id == 0));
 }
 
+static bool valid_tlv_lengths(const uint8_t *data, size_t size) {
+    while (size) {
+        if (size < 4) return false;
+        size_t value_size = p4_ptp_get16(data + 2);
+        if ((value_size & 1) || value_size > size - 4) return false;
+        data += 4 + value_size;
+        size -= 4 + value_size;
+    }
+    return true;
+}
+
 bool p4_ptp_parse(const uint8_t *f, size_t size, const uint8_t mac[6], uint8_t domain,
                   struct ptp_header_s *h) {
-    if (size < 14 + sizeof(*h) || p4_ptp_get16(f + 12) != P4_PTP_ETHERTYPE ||
-        (memcmp(f, p4_ptp_multicast, 6) && memcmp(f, mac, 6)) || (f[6] & 1) ||
+    if (size < 14 + sizeof(*h) || p4_ptp_get16(f + 12) != P4_PTP_ETHERTYPE) return false;
+    bool multicast = !memcmp(f, p4_ptp_multicast, 6);
+    if ((!multicast && memcmp(f, mac, 6)) || (f[6] & 1) ||
         memcmp(f + 6, mac, 6) == 0) return false;
     memcpy(h, f + 14, sizeof(*h));
     size_t length = p4_ptp_get16(h->messagelength);
@@ -172,8 +185,14 @@ bool p4_ptp_parse(const uint8_t *f, size_t size, const uint8_t mac[6], uint8_t d
     switch (h->messagetype) {
     case PTP_MSGTYPE_SYNC: return length == sizeof(struct ptp_sync_s);
     case PTP_MSGTYPE_FOLLOW_UP: return length == sizeof(struct ptp_follow_up_s);
-    case PTP_MSGTYPE_ANNOUNCE: return length >= sizeof(struct ptp_announce_s);
-    case PTP_MSGTYPE_DELAY_REQ: return length == sizeof(struct ptp_delay_req_s);
+    case PTP_MSGTYPE_ANNOUNCE:
+        return length >= sizeof(struct ptp_announce_s) &&
+               valid_tlv_lengths(f + 14 + sizeof(struct ptp_announce_s),
+                                 length - sizeof(struct ptp_announce_s));
+    case PTP_MSGTYPE_DELAY_REQ:
+        /* The port implements multicast E2E only (IEEE 1588-2019 16.9.3). */
+        return multicast && !(h->flags[0] & PTP_UNICAST_FLAG) &&
+               length == sizeof(struct ptp_delay_req_s);
     case PTP_MSGTYPE_DELAY_RESP: return length == sizeof(struct ptp_delay_resp_s);
     case 12: return length >= 44; /* Signaling */
     case 13: return length >= 48; /* Management */
@@ -374,7 +393,7 @@ size_t p4_ptp_management_reply(const uint8_t *message, size_t length, const p4_p
         data[21] = (uint8_t)cfg->announce_timeout;
         data[22] = (uint8_t)cfg->log_sync;
         data[23] = 1; /* E2E */
-        data[25] = (uint8_t)(2 | (cfg->minor_version << 4));
+        data[25] = 2; /* Table 90 reserves the high nibble in PORT_DATA_SET. */
         size = 26;
         break;
     default:
@@ -385,7 +404,7 @@ size_t p4_ptp_management_reply(const uint8_t *message, size_t length, const p4_p
     struct ptp_header_s header;
     p4_ptp_header(&header, P4_PTP_MANAGEMENT, DATA + size, cfg, local->identity,
                   p4_ptp_get16(message + 30));
-    header.flags[0] = 4; /* unicastFlag */
+    header.flags[0] = PTP_UNICAST_FLAG;
     if (!cfg->minor_version) header.controlfield = 4;
     header.logmessageinterval = 0x7f;
     memcpy(reply, &header, sizeof(header));
