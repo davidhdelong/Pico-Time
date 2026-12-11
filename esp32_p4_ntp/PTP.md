@@ -211,7 +211,7 @@ The GNSS settings page lets UBX installations select Galileo, BeiDou, QZSS,
 SBAS/WAAS, and NavIC. GPS stays enabled because the appliance asks the receiver
 for USNO UTC. The receiver retains its existing signal plan and per-band
 configuration. NavIC with plan 4 requires Selective L5 to be disabled on the
-receiver. The page uses the existing local update key for writes.
+receiver. Constellation saves use the local web interface without an update key.
 
 On the P4, the AT24C32 at address 0x57 uses two dedicated records at offsets
 0x0e00 and 0x0e20. A save writes the alternate record and verifies it by

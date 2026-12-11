@@ -7,7 +7,7 @@ import subprocess
 
 page = pathlib.Path("esp32_p4_ntp/main/dashboard.html").read_text()
 script = page.split("<script>", 1)[1].split("</script>", 1)[0]
-ids = re.findall(r"id=([a-z][a-z0-9]*)", page)
+ids = re.findall(r"id=([a-z][a-z0-9_]*)", page)
 harness = r'''
 const vm=require('node:vm'),assert=require('node:assert/strict');
 const elements=Object.fromEntries(IDS.map(id=>[id,{textContent:'',className:'',hidden:false,attributes:{},setAttribute(k,v){this.attributes[k]=v}}]));
@@ -22,6 +22,8 @@ vm.createContext(context);vm.runInContext(SCRIPT,context);
 (async()=>{
  await new Promise(r=>setImmediate(r));
  assert.equal(elements.overviewstate.textContent,'GPS locked');
+ assert.equal(elements.glonass_label.hidden,true);assert.equal(elements.glonass.hidden,true);
+ timers.clear();data.gnss='L76K';await context.poll();assert.equal(elements.glonass.hidden,false);data.gnss='UBX';
  assert.equal(elements.tdop.textContent,'Unavailable');
  Object.assign(data,{dop_valid:true,hdop_valid:true,vdop_valid:true,tdop_valid:true,pdop:1.78,hdop:.95,vdop:1.5,tdop:.83});
  timers.clear();await context.poll();

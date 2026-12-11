@@ -19,7 +19,6 @@ label{display:block;margin:.75rem 0}button,input{font:inherit}button{padding:.4r
 <label><input type="checkbox" value="8"> QZSS</label>
 <label><input type="checkbox" value="16"> SBAS / WAAS</label>
 <label><input type="checkbox" value="32"> NavIC</label>
-<label>Update key <input id="key" type="password" required autocomplete="off"></label>
 <button>Save to EEPROM</button>
 </fieldset>
 </form>
@@ -43,15 +42,14 @@ async function load() {
 }
 document.querySelector('#settings').addEventListener('submit', async event => {
   event.preventDefault();
-  const key = document.querySelector('#key');
   const mask = boxes.reduce((sum, box) => sum + (box.checked ? Number(box.value) : 0), 1);
   options.disabled = true;
   try {
-    const reply = await fetch(api, {method:'POST', headers:{'X-Update-Key':key.value}, body:String(mask)});
+    const reply = await fetch(api, {method:'POST', body:String(mask)});
     statusLine.textContent = await reply.text();
     if (reply.ok) setTimeout(() => load().catch(error => {statusLine.textContent = error.message;}), 2000);
   } catch (error) { statusLine.textContent = error.message; }
-  finally { key.value = ''; options.disabled = false; }
+  finally { options.disabled = false; }
 });
 load().catch(error => {statusLine.textContent = error.message;});
 </script>

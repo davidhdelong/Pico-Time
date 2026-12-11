@@ -1490,10 +1490,6 @@ static esp_err_t gnss_settings_get(httpd_req_t *req) {
 }
 
 static esp_err_t gnss_settings_save(httpd_req_t *req) {
-    if (!p4_ota_authenticated(req)) {
-        httpd_resp_set_status(req, "401 Unauthorized");
-        return httpd_resp_sendstr(req, "Invalid update key");
-    }
     char body[4] = {0};
     if (!req->content_len || req->content_len >= sizeof(body))
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid constellation mask");
