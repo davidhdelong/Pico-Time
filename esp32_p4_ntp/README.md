@@ -73,10 +73,9 @@ The UBX rev3 appliance was updated over Ethernet with the NTP broadcast build. T
   Malformed requests are rejected and clients are limited to 16 replies/s per
   address in a bounded 32-entry table. The table is an overload guard, not an
   authentication boundary.
-- Local HTTP dashboard and `/api/health` show UTC, timezone, lock status,
+- Local HTTP dashboard and `/api/health` show UTC, lock status,
   uncertainty, GPS/PPS, Ethernet and error counters. Everything is served
   locally with no browser CDN or firmware download client.
-- Embedded timezone rules/boundaries remain presentation-only, in flash/XIP.
   No Wi-Fi credentials, internet time source, HTTPS client or TLS transport is
   used. TLS transport is explicitly disabled in the SDK configuration.
   ESP-IDF's baseline crypto initialization may still link platform crypto
@@ -100,8 +99,7 @@ No claim is made that all 24 hours will be usable.
 SQW is disabled at the DS3231 and has no P4 capture pin, timer, GPIO interrupt
 or epoch dependency. The DS3231 retains the signed aging register on backup
 power. Calibration and epoch learning are held in RAM and requalify after a
-restart. Local-time presentation retains the last known timezone during GNSS
-loss. RTC, GNSS, servo and NTP operations use UTC. The RTC is optional, and
+restart. The dashboard, RTC, GNSS, servo and NTP use UTC. The RTC is optional, and
 no TM1637 display is required or driven.
 
 ### Automatic RTC aging trim
@@ -280,19 +278,14 @@ The keys follow [SparkFun's receiver library](https://github.com/sparkfun/SparkF
 
 The board's USB-UART console runs at **115200 baud** (separate from the GPS
 UART at 38400). Diagnostics are on demand; no continuous debug stream is
-enabled. `status`, `gps` and `pins` are read-only:
+enabled. `status` and `pins` are read-only:
 
 - `status` followed by Enter prints the same health JSON as `/api/health`.
 - `update-key` prints the persistent network-update key over USB serial only.
   Save it privately; it survives normal reboots and application OTA updates.
-- `gps` captures up to 2048 GPS UART bytes over a 1.2-second window, then
-  prints them in hex and ASCII. The capture buffer is allocated on demand.
 - `pins` prints GPIO4/5/14 configuration, then samples GPIO14 independently for
   three seconds and reports high/low levels, transitions and raw IRQ edges.
   This diagnostic sampling never supplies clock timestamps or discipline.
-- `gpspoll` requests UBX-MON-VER and sends the same volatile NAV-PVT enable
-  command used by the Pico. It does not save settings or qualify UTC. Use
-  `gps` and `status` for the response; the regular configuration gate remains.
 - `ppsprobe` requires a fresh navigation fix and compares three-second floating,
   weak pull-up and weak pull-down samples after receiver startup. Raw edges
   remain counted but are withheld from timing discipline during the probe.
@@ -339,8 +332,8 @@ interleaving, and NTP service during repeated history requests. [Espressif chip 
 Outputs live under `build-p4-<receiver>-<silicon>-idf6.1.1/`. Defaults use DIO, 40 MHz,
 a conservative 4 MB flash layout and no credential files. The rev3 build uses
 PSRAM for diagnostic history when available. Timing-critical allocations stay
-in internal RAM, and the timezone database stays in flash. Larger physical flash does not need to
-be enabled for this layout.
+in internal RAM. Larger physical flash does not need to be enabled for this
+layout.
 Each directory contains `pico_time_p4.bin` (application, USB offset **0x20000**) and
 `pico_time_p4.factory.bin` (merged bootloader/partition/application image for
 offset 0x0). The factory image is generated from the exact IDF flash manifest.
@@ -558,7 +551,7 @@ and silicon directory that matches your hardware. Its DHCP hostname is
 URL. No mDNS `.local` name is configured.
 
 After acquisition, verify valid health JSON, `LOCKED`, fix/PPS present,
-stratum 1 / `GPS ` NTP replies, timezone versions and expected local zone,
+stratum 1 / `GPS ` NTP replies,
 complete dashboard loads with no new HTTP errors, and zero queue/capture
 faults. With an RTC attached, verify `rtc_present`, `rtc_calendar_valid`, `rtc_32k_present`
 and eventually `rtc_qualified`; the dashboard shows Learning/Qualified and any

@@ -19,8 +19,6 @@ prelude = r'''
 static p4_net_stats_t p4_hwntp_stats(void){return (p4_net_stats_t){.supported=true,.enabled=true,.map_valid=true,.map_bound_ns=2000,.hw_rx=11,.hw_tx=10,.basic=7,.interleaved=4,.fallbacks=2,.faults=1,.queue_drops=3};}
 #include "gnss.h"
 #include "board.h"
-#include "timezone_lookup.h"
-#include "generated/timezone_data.h"
 #define P4_GNSS_UBX 1
 #define P4_NTP_BROADCAST 1
 static uint32_t ntp_broadcast_sent=4,ntp_broadcast_errors=1;
@@ -61,7 +59,7 @@ int main(void) {
  int n=build_health_body_unlocked(body,sizeof(body));if(n<0||n>=(int)sizeof(body))return 1;puts(body);
  fake_now+=4900000000ULL;
  gnss_state.fix=false;
- navigation_ns=fake_now-100000000;
+ navigation_ns=position_ns=fake_now-100000000;
  build_health_body_unlocked(body,sizeof(body));puts(body);
  fake_now+=2000000000ULL;build_health_body_unlocked(body,sizeof(body));puts(body);
  gnss_state.fix=true;
@@ -101,10 +99,11 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
     subprocess.run(['cc', '-DRTC_32K_HOST_TEST=1', '-DRTC_32KHZ_GPIO=2', '-std=c11', '-Wall', '-Wextra', '-Werror',
                     '-I' + str(root), '-I' + str(root / 'esp32_p4_ntp/main'),
                     str(unit), 'esp32_p4_ntp/main/p4_clock.c', 'esp32_p4_ntp/main/p4_stability.c', 'esp32_p4_ntp/main/p4_phase.c', 'esp32_p4_ntp/main/p4_regression.c', 'esp32_p4_ntp/main/p4_rtc.c', 'rtc_32k.c',
-                    'rtc_holdover.c', 'ntp_uncertainty.c', 'timezone_lookup.c',
+                    'rtc_holdover.c', 'ntp_uncertainty.c',
                     'esp32_p4_ntp/main/gnss.c', 'ubx.c',
-                    'generated/timezone_data.c', '-lm', '-o', str(exe)], cwd=root, check=True)
+                    '-lm', '-o', str(exe)], cwd=root, check=True)
     rows = [json.loads(line) for line in subprocess.check_output([str(exe)], text=True).splitlines()]
+    assert all("local_time" not in row and "timezone_name" not in row for row in rows)
     nav, between, stale, locked, holdover, unavailable, stable, expired = rows
     assert nav['dop_valid'] and nav['hdop_valid'] and nav['vdop_valid'] and nav['tdop_valid']
     assert [nav[k] for k in ('pdop','hdop','vdop','tdop')]==[1.78,.95,1.5,.83]

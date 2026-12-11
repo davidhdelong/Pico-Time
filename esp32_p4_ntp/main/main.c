@@ -45,8 +45,6 @@
 #include "p4_hwntp.h"
 #include "p4_ptp.h"
 #include "p4_interleave.h"
-#include "../../timezone_lookup.h"
-#include "../../generated/timezone_data.h"
 
 static const char *TAG = "esp32-p4-time";
 static gptimer_handle_t edge_timer, read_timer;
@@ -70,12 +68,7 @@ static char ip_address[16] = "0.0.0.0";
 static uint64_t position_ns, navigation_ns;
 static uint32_t queue_drops, ntp_requests, ntp_bad, ntp_limited, ntp_errors, http_requests, http_errors, uart_errors;
 static uint32_t uart_fifo_overflows,uart_buffer_overflows,uart_frame_errors,uart_parity_errors;
-static portMUX_TYPE trace_mux=portMUX_INITIALIZER_UNLOCKED;
-#define UART_TRACE_CAPACITY 2048
-static uint8_t *uart_trace;
-static size_t uart_trace_count;
-static bool uart_trace_active;
-static uint32_t receiver_probe_requested,pps_probe_active;
+static uint32_t pps_probe_active;
 enum { BRIDGE_NORMAL, BRIDGE_ENTER, BRIDGE_ACTIVE, BRIDGE_EXIT };
 static unsigned gnss_bridge;
 static i2c_master_dev_handle_t settings_eeprom;
@@ -517,17 +510,6 @@ static void configure_ubx(void) {
     poll_ubx_config(__atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE));
 }
 #endif
-/* Read-only identity poll plus the NAV-PVT enable command used by the Pico.
- * This diagnostic does not qualify UTC or save receiver settings. */
-static void probe_receiver(void) {
-    static const uint8_t version[] = {0xb5,0x62,0x0a,0x04,0,0,0x0e,0x34};
-    uint8_t msg[] = {0xb5,0x62,0x06,0x01,8,0,1,7,0,1,0,0,0,0,0,0};
-    uint8_t a=0,b=0;for(size_t i=2;i<sizeof(msg)-2;++i){a+=msg[i];b+=a;}
-    msg[14]=a;msg[15]=b;
-    uart_write_bytes(UART_NUM_1,version,sizeof(version));
-    uart_write_bytes(UART_NUM_1,msg,sizeof(msg));
-    ESP_ERROR_CHECK(uart_wait_tx_done(UART_NUM_1,pdMS_TO_TICKS(200)));
-}
 /* The IDF driver calls this in the RX ISR, before it puts the matching
  * UART_DATA event on uart_queue. That event supplies the batch length. */
 static void IRAM_ATTR stamp_uart_rx(uart_port_t port, uart_select_notif_t event, BaseType_t *wake) {
@@ -635,7 +617,6 @@ static void gnss_task(void *arg) {
             continue;
         }
 #endif
-        if (__atomic_exchange_n(&receiver_probe_requested,0,__ATOMIC_RELAXED)) probe_receiver();
 #if P4_GNSS_UBX
         uint64_t tick=now_ns();
         unsigned requested_mask = __atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE);
@@ -679,12 +660,6 @@ static void gnss_task(void *arg) {
         }
         if (ingress <= 0) continue;
         __atomic_add_fetch(&uart_rx_bytes,1,__ATOMIC_RELAXED);
-        if (__atomic_load_n(&uart_trace_active, __ATOMIC_RELAXED)) {
-            portENTER_CRITICAL(&trace_mux);
-            if (uart_trace && uart_trace_count < UART_TRACE_CAPACITY)
-                uart_trace[uart_trace_count++] = byte;
-            portEXIT_CRITICAL(&trace_mux);
-        }
         if (P4_GNSS_UBX) {
             if (ubx_parser_feed(&parser, byte, received, &frame)) {
                 __atomic_add_fetch(&gnss_frames,1,__ATOMIC_RELAXED);
@@ -929,7 +904,7 @@ static void format_time(int64_t epoch, char *out, size_t n) {
 static int build_health_body_unlocked(char *body,size_t capacity) {
     p4_net_stats_t net=p4_hwntp_stats();
     uint64_t now; p4_sample_t sample; p4_gnss_t gps;
-    uint64_t faults, rejects, position_age, message_age, association_rejected;
+    uint64_t faults, rejects, message_age, association_rejected;
     uint64_t association_order_rejected, association_latency_rejected, association_stale_pps;bool nav_fresh; uint32_t period, samples; bool link, ready, configured;
     uint32_t association_latency,association_window,association_samples;
     p4_gnss_diagnostics_t diagnostics;ubx_nav_sat_summary_t satellites;
@@ -978,7 +953,6 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     association_stale_pps=clock_state.association_stale_pps;
     message_age=clock_state.message_ns && now>=clock_state.message_ns ? (now-clock_state.message_ns)/1000000ULL : UINT64_MAX;
     diagnostics=gnss_diagnostics;
-    position_age = now >= position_ns ? now - position_ns : UINT64_MAX;
     nav_fresh=timing_edge_fresh(now,navigation_ns,3000000000ULL);
     link = link_up; ready = ip_ready; memcpy(ip, ip_address, sizeof(ip));
     configured = receiver_configured;
@@ -1035,37 +1009,22 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     const char *pulse_state=!P4_GNSS_UBX?"NOT_APPLICABLE":pulse_active?"APPLIED":
         !pulse_valid?"NO_DATA":(diagnostics.pulse.flags&16)?"RECEIVER_INVALID":
         (diagnostics.pulse.flags&32)?"PULSE_UNLOCKED":(diagnostics.pulse.flags&3)!=3?"NON_UTC":"WAITING_FOR_MATCH";
-    /* All geographic/rule lookup is presentation-only and outside the timing
-     * mutex. The const tables stay in flash; no update client exists. */
-    /* Status formatting owns this presentation-only last location. A UART outage must
-     * not switch the local-time display to UTC during RTC holdover. */
-    static timezone_id_t last_zone = TIMEZONE_ID_UTC;
-    timezone_id_t zone = last_zone; int32_t offset = 0; bool dst = false;
-    bool located = gps.position_valid && position_age < 10000000000ULL;
-    if (located) {
-        zone = timezone_from_coordinates((int32_t)llround(gps.latitude * 1e7), (int32_t)llround(gps.longitude * 1e7));
-        last_zone = zone;
-    }
-    bool rules = sample.time.valid && timezone_get_offset(zone, sample.time.unix_sec, &offset, &dst);
-    char utc[32] = "", local[32] = "", uncertainty[40], unix_s[40];
+    bool located = gps.position_valid && now >= position_ns && now - position_ns < 10000000000ULL;
+    char utc[32] = "", uncertainty[40], unix_s[40];
     if (sample.time.valid) {
         format_time(sample.time.unix_sec, utc, sizeof(utc));
-        if (rules) format_time(sample.time.unix_sec + offset, local, sizeof(local));
         snprintf(unix_s, sizeof(unix_s), "%lld", (long long)sample.time.unix_sec);
     } else strcpy(unix_s, "null");
     if (sample.time.valid && timing_stratum(sample.time.quality)<16) snprintf(uncertainty, sizeof(uncertainty), "%.3f", sample.uncertainty.total_ns / 1000.0);
     else strcpy(uncertainty, "null");
     int n=snprintf(body, capacity,
         "{\"version\":\"%s\",\"device\":\"ESP32-P4 Ethernet NTP server\",\"gnss\":\"%s\",\"receiver_configured\":%s,"
-        "\"unix\":%s,\"utc\":%s%s%s,\"local_time\":%s%s%s,\"clock_state\":\"%s\",\"synced\":%s,"
+        "\"unix\":%s,\"utc\":%s%s%s,\"clock_state\":\"%s\",\"synced\":%s,"
         "\"sntp_stratum\":%u,\"sntp_refid\":\"%s\",\"clock_uncertainty_us\":%s,"
         "\"pps\":%s,\"fix\":%s,\"sats\":%u,\"pps_period_ns\":%u,\"pps_samples\":%u,"
         "\"pps_capture_faults\":%llu,\"pps_rejected\":%llu,\"queue_drops\":%u,\"uart_errors\":%u,"
         "\"ethernet_link\":%s,\"ip_ready\":%s,\"ip\":\"%s\",\"uptime_s\":%llu,"
         "\"ntp_requests\":%u,\"ntp_malformed\":%u,\"ntp_rate_limited\":%u,\"ntp_send_errors\":%u,\"http_requests\":%u,\"http_errors\":%u,"
-        "\"timezone_name\":\"%s\",\"timezone_lookup_valid\":%s,\"timezone_data_version\":\"%s\","
-        "\"timezone_boundary_version\":\"%s\",\"timezone_data_start_year\":%d,\"timezone_data_end_year\":%d,"
-        "\"timezone_offset_seconds\":%ld,\"timezone_is_dst\":%s,\"timezone_rules_out_of_range\":%s,"
         "\"pps_gpio\":%d,\"gps_rx_gpio\":%d,\"gps_tx_gpio\":%d,\"capture_tick_ns\":%u,\"capture_map_bound_ns\":%llu,"
         "\"gps_baud\":%u,\"rtc_present\":%s,\"rtc_osf\":%s,\"rtc_calendar_valid\":%s,"
         "\"rtc_sqw_present\":%s,\"rtc_qualified\":%s,\"rtc_phase_samples\":%u,\"rtc_capture_faults\":%u,"
@@ -1080,7 +1039,6 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         "\"ntp_timestamp_fallbacks\":%u,\"ntp_timestamp_faults\":%u,\"ntp_raw_queue_drops\":%u,",
         esp_app_get_description()->version,P4_GNSS_UBX ? "UBX" : "L76K", configured ? "true" : "false", unix_s,
         sample.time.valid ? "\"" : "", sample.time.valid ? utc : "null", sample.time.valid ? "\"" : "",
-        rules ? "\"" : "", rules ? local : "null", rules ? "\"" : "",
         sample.locked ? "LOCKED" : sample.time.quality==SNTP_QUALITY_RTC_SQW ? "HOLDOVER" : sample.pps_present ? "ACQUIRING" : "UNSYNCED",
         timing_stratum(sample.time.quality)<16 ? "true" : "false",
         (unsigned)timing_stratum(sample.time.quality),timing_refid(sample.time.quality),uncertainty,
@@ -1091,9 +1049,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         (unsigned)__atomic_load_n(&ntp_bad, __ATOMIC_RELAXED), (unsigned)__atomic_load_n(&ntp_limited, __ATOMIC_RELAXED),
         (unsigned)__atomic_load_n(&ntp_errors, __ATOMIC_RELAXED), (unsigned)__atomic_load_n(&http_requests, __ATOMIC_RELAXED),
         (unsigned)__atomic_load_n(&http_errors, __ATOMIC_RELAXED),
-        timezone_name(zone), located ? "true" : "false", TZDB_VERSION, TZ_BOUNDARY_VERSION,
-        TZ_DATA_START_YEAR, TZ_DATA_END_YEAR, (long)offset, dst ? "true" : "false",
-        sample.time.valid && !rules ? "true" : "false", P4_GPS_PPS, P4_GPS_RX, P4_GPS_TX,
+        P4_GPS_PPS, P4_GPS_RX, P4_GPS_TX,
         P4_TICK_NS, (unsigned long long)origin_bound_ns,
         P4_GNSS_UBX ? P4_UBX_BAUD : 115200u,
         rtc.present?"true":"false",rtc.osf?"true":"false",rtc.calendar?"true":"false",
@@ -1463,37 +1419,11 @@ static void serial_status_task(void *arg) {
                 else puts("Status formatting failed");
                 free(body);
                 fflush(stdout);
-            } else if (!overflow && !strcmp(command,"gps")) {
-                uint8_t *bytes = malloc(UART_TRACE_CAPACITY);
-                if (!bytes) {
-                    puts("GPS UART capture unavailable");
-                    fflush(stdout);
-                    used = 0;
-                    continue;
-                }
-                portENTER_CRITICAL(&trace_mux);
-                uart_trace = bytes;
-                uart_trace_count = 0;
-                __atomic_store_n(&uart_trace_active, true, __ATOMIC_RELAXED);
-                portEXIT_CRITICAL(&trace_mux);
-                vTaskDelay(pdMS_TO_TICKS(1200));
-                portENTER_CRITICAL(&trace_mux);
-                size_t n = uart_trace_count;
-                uart_trace = NULL;
-                __atomic_store_n(&uart_trace_active, false, __ATOMIC_RELAXED);
-                portEXIT_CRITICAL(&trace_mux);
-                printf("GPS UART hex:");for (size_t i=0;i<n;++i) printf(" %02x",bytes[i]);
-                printf("\nGPS UART ASCII: ");for (size_t i=0;i<n;++i) putchar(bytes[i]>=32&&bytes[i]<=126?bytes[i]:'.');
-                free(bytes);
-                printf("\n");fflush(stdout);
             } else if (!overflow && !strcmp(command,"pins")) {
                 gpio_dump_io_configuration(stdout,(1ULL<<P4_GPS_TX)|(1ULL<<P4_GPS_RX)|(1ULL<<P4_GPS_PPS));
                 poll_pps_pin("independent poll");
             } else if (!overflow && !strcmp(command,"update-key")) {
                 p4_ota_print_key();
-            } else if (!overflow && !strcmp(command,"gpspoll")) {
-                __atomic_store_n(&receiver_probe_requested,1,__ATOMIC_RELAXED);
-                printf("Receiver identity / Pico NAV-PVT probe requested; use gps and status for results\n");fflush(stdout);
             } else if (!overflow && !strcmp(command,"ppsprobe")) {
                 xSemaphoreTake(state_mutex,portMAX_DELAY);
                 bool ready=gnss_state.fix && navigation_ns && now_ns()-navigation_ns<3000000000ULL;
@@ -1515,7 +1445,7 @@ static void serial_status_task(void *arg) {
                     __atomic_store_n(&pps_probe_active,0,__ATOMIC_RELAXED);
                     printf("PPS normal input bias restored; clock must reacquire\n");fflush(stdout);
                 }
-            } else if (used || overflow) {printf("Commands: status, gps, pins, gpspoll, ppsprobe, update-key\n");fflush(stdout);}
+            } else if (used || overflow) {printf("Commands: status, pins, ppsprobe, update-key\n");fflush(stdout);}
             used=0;overflow=false;
         } else if (used<sizeof(command)-1) command[used++]=(char)byte;
         else overflow=true;

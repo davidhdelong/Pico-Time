@@ -5,7 +5,6 @@ if(P4_GPSDO)
 endif()
 idf_component_register(SRCS ${gpsdo_source} "main.c" "p4_clock.c" "p4_stability.c" "p4_phase.c" "p4_regression.c" "p4_history.c" "p4_broadcast.c" "gnss.c" "p4_rtc.c" "p4_update.c" "p4_ota.c" "p4_net_time.c" "p4_interleave.c" "p4_hwntp.c" "p4_ptp_core.c" "p4_ptp.c"
     "${ROOT}/rtc_32k.c" "${ROOT}/ubx.c" "${ROOT}/rtc_holdover.c" "${ROOT}/ntp_uncertainty.c"
-    "${ROOT}/timezone_lookup.c" "${ROOT}/generated/timezone_data.c"
     EMBED_TXTFILES ${gpsdo_page} "dashboard.html" "ptp.html" "gnss.html"
     INCLUDE_DIRS "."
     PRIV_REQUIRES esp_psram esp_driver_i2s

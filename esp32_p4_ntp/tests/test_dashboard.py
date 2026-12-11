@@ -12,9 +12,9 @@ harness = r'''
 const vm=require('node:vm'),assert=require('node:assert/strict');
 const elements=Object.fromEntries(IDS.map(id=>[id,{textContent:'',className:'',hidden:false,attributes:{},setAttribute(k,v){this.attributes[k]=v}}]));
 let fail=false,timers=new Map(),counter=0;
-const data={stability_adev_ppb:[50.123,5.25,null,null],stability_terms:[118,100,0,0],stability_window_s:119,frequency_source:'REGRESSION',regression_ready:true,regression_fit_samples:64,regression_prunes:2,regression_residual_sigma_ns:100,regression_rate_sigma_ppb:0.677,rtc_capture_faults:0,ntp_timestamp_faults:0,ntp_send_errors:0,uart_errors:0,uptime_s:3600,pps_sequence:3600,rtc_frequency_valid:true,rtc_frequency_error_ppm:-0.429,frequency_period_ns:999972300,frequency_innovation_ns:26,pps_interval_mad_ns:0,ntp_clock_map_bound_ns:1700,clock_state:'LOCKED',gnss:'UBX',version:'0.2.0',utc:'2026-11-18T12:00:00',local_time:'2026-11-18T06:00:00',
- clock_uncertainty_us:105.3,fix:true,sats:12,pps:true,timezone_name:'America/Chicago',timezone_data_version:'2026e',
- timezone_boundary_version:'2026f',ethernet_link:true,ip:'10.0.0.2',ntp_requests:10,pps_capture_faults:0,queue_drops:0,rtc_32k_gpio:2,rtc_32k_reports:246,rtc_32k_pin_level:1,rtc_32k_epoch_valid:true,rtc_32k_alignment_samples:32,sntp_stratum:1,sntp_refid:'GPS ',satellite_details_valid:true,satellite_constellations_valid:true,satellite_used_valid:true,satellites_visible:20,satellites_used:12,gps_visible:8,gps_used:5,gnss_association_learned:true,gnss_association_window_us:25000,gnss_latency_us:100000,uncertainty_capture_ns:2000,uncertainty_total_ns:105300,rtc_present:true,rtc_osf:false,rtc_qualified:true,rtc_32k_present:true,rtc_32k_qualified:true,rtc_32k_samples:4,rtc_32k_hz:32768,ntp_map_samples:32,ntp_map_rejected:0,ntp_map_resets:1,ntp_map_residual_ns:80,pps_qerr_active:false,pps_qerr_state:'RECEIVER_INVALID',rtc_counter_max_lag_cycles:3,rtc_counter_compensated_reports:1,rtc_counter_read_errors:0,rtc_counter_bound_rejections:0,rtc_counter_queue_overflows:0,ntp_hw_enabled:true,ntp_clock_map_valid:true,ntp_hw_rx:11,ntp_hw_tx:10,ntp_interleaved:4};
+const data={stability_adev_ppb:[50.123,5.25,null,null],stability_terms:[118,100,0,0],stability_window_s:119,frequency_source:'REGRESSION',regression_ready:true,regression_fit_samples:64,regression_prunes:2,regression_residual_sigma_ns:100,regression_rate_sigma_ppb:0.677,rtc_capture_faults:0,ntp_timestamp_faults:0,ntp_send_errors:0,uart_errors:0,uptime_s:3600,pps_sequence:3600,rtc_frequency_valid:true,rtc_frequency_error_ppm:-0.429,frequency_period_ns:999972300,frequency_innovation_ns:26,pps_interval_mad_ns:0,ntp_clock_map_bound_ns:1700,clock_state:'LOCKED',gnss:'UBX',version:'0.2.0',utc:'2026-11-18T12:00:00',
+ clock_uncertainty_us:105.3,fix:true,sats:12,pps:true,
+ ethernet_link:true,ip:'10.0.0.2',ntp_requests:10,pps_capture_faults:0,queue_drops:0,rtc_32k_gpio:2,rtc_32k_reports:246,rtc_32k_pin_level:1,rtc_32k_epoch_valid:true,rtc_32k_alignment_samples:32,sntp_stratum:1,sntp_refid:'GPS ',satellite_details_valid:true,satellite_constellations_valid:true,satellite_used_valid:true,satellites_visible:20,satellites_used:12,gps_visible:8,gps_used:5,gnss_association_learned:true,gnss_association_window_us:25000,gnss_latency_us:100000,uncertainty_capture_ns:2000,uncertainty_total_ns:105300,rtc_present:true,rtc_osf:false,rtc_qualified:true,rtc_32k_present:true,rtc_32k_qualified:true,rtc_32k_samples:4,rtc_32k_hz:32768,ntp_map_samples:32,ntp_map_rejected:0,ntp_map_resets:1,ntp_map_residual_ns:80,pps_qerr_active:false,pps_qerr_state:'RECEIVER_INVALID',rtc_counter_max_lag_cycles:3,rtc_counter_compensated_reports:1,rtc_counter_read_errors:0,rtc_counter_bound_rejections:0,rtc_counter_queue_overflows:0,ntp_hw_enabled:true,ntp_clock_map_valid:true,ntp_hw_rx:11,ntp_hw_tx:10,ntp_interleaved:4};
 const context={document:{hidden:false,body:{className:'stale'},getElementById:id=>{assert(elements[id],id);return elements[id]}},AbortController,
  fetch:async()=>({ok:!fail,status:fail?503:200,json:async()=>data}),
  setTimeout:(f,t)=>{timers.set(++counter,{f,t});return counter},clearTimeout:id=>timers.delete(id)};
@@ -63,8 +63,8 @@ vm.createContext(context);vm.runInContext(SCRIPT,context);
  assert.equal(elements.phaseguards.textContent,'1 / 0');
  assert.equal(elements.regressionfit.textContent,'64 edges / 2 prunes');
  assert.equal(elements.regressionsigma.textContent,'0.68 ppb / 100.0 ns');
- assert.equal(elements.utc.textContent,data.utc);assert.equal(elements.local.textContent,data.local_time);
- assert.match(elements.tz.textContent,/2026f/);assert.match(elements.rtc.textContent,/Qualified.*qualified/);assert.equal(timers.size,1);
+ assert.equal(elements.utc.textContent,data.utc);
+ assert.match(elements.rtc.textContent,/Qualified.*qualified/);assert.equal(timers.size,1);
  timers.clear();data.pps_sequence++;data.uptime_s+=2;await context.poll();assert.match(elements.uncertaintyline.attributes.d,/L/);
  timers.clear();data.pps_sequence++;data.uptime_s+=10;await context.poll();assert.equal((elements.uncertaintyline.attributes.d.match(/M/g)||[]).length,2);
  timers.clear();data.rtc_capture_faults=1;await context.poll();assert.match(elements.notice.textContent,/RTC capture/);
@@ -78,11 +78,11 @@ vm.createContext(context);vm.runInContext(SCRIPT,context);
  assert.equal(context.document.body.className,'stale');
  assert.equal(elements.overviewstate.textContent,'Telemetry unavailable');assert.equal(elements.syncbadge.textContent,'Historical snapshot');
  assert.equal([...timers.values()][0].t,4000);
- timers.clear();fail=false;data.utc=null;data.local_time=null;data.clock_state='UNSYNCED';data.clock_uncertainty_us=null;
+ timers.clear();fail=false;data.utc=null;data.clock_state='UNSYNCED';data.clock_uncertainty_us=null;
  data.ethernet_link=false;data.fix=false;data.pps=false;data.ntp_clock_map_valid=false;await context.poll();
  assert.equal(elements.utc.textContent,'Unqualified');assert.equal(elements.error.textContent,'Unqualified');
  assert.equal(elements.stamps.textContent,'Software fallback');assert.equal(elements.eth.textContent,'Link down');assert.equal(timers.size,1);
- console.log('P4 dashboard: actual embedded JS, healthy/unsynced/offline states, timezone and one polling timer passed');
+ console.log('P4 dashboard: actual embedded JS, healthy/unsynced/offline states and one polling timer passed');
 })().catch(e=>{console.error(e);process.exitCode=1});
 '''.replace("IDS", json.dumps(ids)).replace("SCRIPT", json.dumps(script))
 subprocess.run(["node", "-e", harness], check=True)
