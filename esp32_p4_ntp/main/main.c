@@ -35,6 +35,7 @@
 #include "board.h"
 #include "gnss.h"
 #include "p4_clock.h"
+#include "p4_gpsdo.h"
 #include "p4_broadcast.h"
 #include "p4_history.h"
 #include "p4_capture.h"
@@ -72,10 +73,10 @@ static uint8_t uart_trace[2048];static uint32_t uart_trace_count;
 static uint32_t receiver_probe_requested,pps_probe_active;
 enum { BRIDGE_NORMAL, BRIDGE_ENTER, BRIDGE_ACTIVE, BRIDGE_EXIT };
 static unsigned gnss_bridge;
+static i2c_master_dev_handle_t settings_eeprom;
+static SemaphoreHandle_t settings_eeprom_mutex;
 #if P4_GNSS_UBX
 static unsigned constellation_mask, verified_constellation_mask;
-static i2c_master_dev_handle_t gnss_eeprom;
-static SemaphoreHandle_t gnss_settings_mutex;
 static uint32_t gnss_settings_sequence;
 static unsigned gnss_settings_slot;
 #endif
@@ -323,17 +324,11 @@ static bool constellation_mask_valid(unsigned mask) {
 static bool gnss_eeprom_read(unsigned slot, uint8_t data[12]) {
     uint16_t address = gnss_slot_address[slot];
     uint8_t pointer[] = {address >> 8, address};
-    return i2c_master_transmit_receive(gnss_eeprom, pointer, sizeof(pointer), data, 12, 30) == ESP_OK;
+    return i2c_master_transmit_receive(settings_eeprom, pointer, sizeof(pointer), data, 12, 30) == ESP_OK;
 }
 
 static void start_gnss_settings(void) {
-    gnss_settings_mutex = xSemaphoreCreateMutex();
-    assert(gnss_settings_mutex);
-    if (i2c_master_probe(rtc_bus, 0x57, 20) != ESP_OK) return;
-    const i2c_device_config_t config = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x57, .scl_speed_hz = 100000,
-    };
-    if (i2c_master_bus_add_device(rtc_bus, &config, &gnss_eeprom) != ESP_OK) return;
+    if (!settings_eeprom) return;
     for (unsigned slot = 0; slot < 2; ++slot) {
         uint8_t data[12];
         if (!gnss_eeprom_read(slot, data) || memcmp(data, "PGN1", 4)) continue;
@@ -352,8 +347,8 @@ static void start_gnss_settings(void) {
 }
 
 static bool save_gnss_mask(unsigned mask) {
-    if (!gnss_eeprom || !constellation_mask_valid(mask)) return false;
-    xSemaphoreTake(gnss_settings_mutex, portMAX_DELAY);
+    if (!settings_eeprom || !constellation_mask_valid(mask)) return false;
+    xSemaphoreTake(settings_eeprom_mutex, portMAX_DELAY);
     bool written = true;
     if (mask != __atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE) || !gnss_settings_sequence) {
         unsigned slot = gnss_settings_slot ^ 1;
@@ -364,7 +359,7 @@ static bool save_gnss_mask(unsigned mask) {
         uint8_t record[] = {address >> 8, address, 'P','G','N','1', mask, (uint8_t)~mask,
                             sequence, sequence >> 8, sequence >> 16, sequence >> 24, check, check >> 8};
         uint8_t readback[12];
-        written = i2c_master_transmit(gnss_eeprom, record, sizeof(record), 30) == ESP_OK;
+        written = i2c_master_transmit(settings_eeprom, record, sizeof(record), 30) == ESP_OK;
         if (written) {
             vTaskDelay(pdMS_TO_TICKS(12) + 1);
             written = gnss_eeprom_read(slot, readback) && !memcmp(record + 2, readback, sizeof(readback));
@@ -375,10 +370,21 @@ static bool save_gnss_mask(unsigned mask) {
             __atomic_store_n(&constellation_mask, mask, __ATOMIC_RELEASE);
         }
     }
-    xSemaphoreGive(gnss_settings_mutex);
+    xSemaphoreGive(settings_eeprom_mutex);
     return written;
 }
 #endif
+
+static void start_settings_eeprom(void) {
+    settings_eeprom_mutex = xSemaphoreCreateMutex();
+    assert(settings_eeprom_mutex);
+    if (i2c_master_probe(rtc_bus, 0x57, 20) != ESP_OK) return;
+    const i2c_device_config_t config = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x57, .scl_speed_hz = 100000,
+    };
+    if (i2c_master_bus_add_device(rtc_bus, &config, &settings_eeprom) != ESP_OK)
+        settings_eeprom = NULL;
+}
 
 static void start_rtc(void) {
     i2c_master_bus_config_t cfg={.i2c_port=I2C_NUM_0,.sda_io_num=P4_RTC_SDA,.scl_io_num=P4_RTC_SCL,
@@ -585,6 +591,7 @@ static void gnss_task(void *arg) {
     ubx_parser_init(&parser);
     char line[192]; size_t used = 0; uint64_t first_ns = 0;
     uart_batch_t batch = {0};
+    uint64_t last_pvt_utc_ns = 0;
 #if P4_GNSS_UBX
     uint64_t last_config=now_ns(), last_leap_poll=0, verify_after=0;
     enum { CONFIG_PROBE, CONFIG_ACK, CONFIG_VERIFY, CONFIG_READY } config_phase = CONFIG_PROBE;
@@ -718,6 +725,15 @@ static void gnss_task(void *arg) {
                 ubx_tim_tp_t pulse;
                 if(receiver_configured && ubx_decode_tim_tp(&frame,&pulse))
                     (void)p4_clock_tim_tp(&clock_state,&pulse,frame.first_byte_ns);
+                int64_t utc_epoch;
+                if (receiver_configured &&
+                    !timing_edge_fresh(frame.first_byte_ns, last_pvt_utc_ns, 1500000000ULL) &&
+                    p4_gnss_timeutc(&frame, &gnss_diagnostics.pulse, gnss_diagnostics.pulse_ns, &utc_epoch) &&
+                    clock_state.association_edge_ns != clock_state.edge_ns &&
+                    p4_clock_utc(&clock_state, utc_epoch, frame.first_byte_ns)) {
+                    ++gnss_diagnostics.timeutc_accepted;
+                    __atomic_add_fetch(&gnss_utc_messages, 1, __ATOMIC_RELAXED);
+                }
                 bool leap_message = P4_GNSS_UBX && frame.cls == 0x01 && frame.id == 0x26 &&
                                     receiver_configured && clock_state.trusted_epoch_s >= P4_PTP_MIN_EPOCH &&
                                     frame.first_byte_ns >= clock_state.trusted_raw_ns &&
@@ -730,7 +746,11 @@ static void gnss_task(void *arg) {
                     memset(&clock_state.continuity,0,sizeof(clock_state.continuity));
                 }
                 xSemaphoreGive(state_mutex);
-                p4_gnss_t msg; if (p4_gnss_ubx(&frame, &msg)) accept_gnss(msg, frame.first_byte_ns);
+                p4_gnss_t msg;
+                if (p4_gnss_ubx(&frame, &msg)) {
+                    if (msg.time_valid) last_pvt_utc_ns = frame.first_byte_ns;
+                    accept_gnss(msg, frame.first_byte_ns);
+                }
             }
         }
         /* NMEA is also observed in UBX builds for diagnosis/navigation, but it
@@ -981,13 +1001,16 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     if (!P4_GNSS_UBX) satellite_valid=p4_gnss_gsv_summary(&diagnostics,now,&satellites);
     bool constellation_valid=satellite_valid && (P4_GNSS_UBX ||
         !timing_edge_fresh(now,diagnostics.gsv[5].updated_ns,10000000000ULL));
+    bool nav_pvt_fresh = P4_GNSS_UBX && timing_edge_fresh(now, diagnostics.nav_pvt_ns, 3000000000ULL);
+    char nav_pvt_fix_type[5] = "null";
+    if (nav_pvt_fresh) snprintf(nav_pvt_fix_type, sizeof(nav_pvt_fix_type), "%u", (unsigned)diagnostics.nav_pvt_fix_type);
     bool dop_valid=diagnostics.dop_valid && timing_edge_fresh(now,diagnostics.dop_ns,3000000000ULL);
     bool hdop_valid=dop_valid && diagnostics.hdop_valid;
     bool vdop_valid=hdop_valid;
     bool tdop_valid=false;
     double tdop=0;
-    if (P4_GNSS_UBX && gps.fix && nav_fresh &&
-        timing_edge_fresh(now,diagnostics.nav_dop_ns,3000000000ULL)) {
+    /* Geometry is useful for diagnosing an invalid position too. */
+    if (P4_GNSS_UBX && timing_edge_fresh(now, diagnostics.nav_dop_ns, P4_NAV_DOP_FRESH_NS)) {
         const ubx_nav_dop_t *dop=&diagnostics.nav_dop;
         if (dop->pdop_100) {
             diagnostics.pdop=dop->pdop_100/100.0;
@@ -1042,7 +1065,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         "\"rtc_32k_present\":%s,\"rtc_32k_qualified\":%s,\"rtc_32k_hz\":%.6f,"
         "\"rtc_frequency_error_ppm\":%.6f,\"holdover_age_s\":%llu,\"holdover_error_ns\":%llu,"
         "\"rtc_sda_gpio\":%d,\"rtc_scl_gpio\":%d,\"rtc_sqw_gpio\":%d,\"rtc_32k_gpio\":%d,"
-        "\"uart_rx_bytes\":%u,\"gnss_frames\":%u,\"gnss_utc_messages\":%u,\"gps_config_attempts\":%u,"
+        "\"uart_rx_bytes\":%u,\"gnss_frames\":%u,\"gnss_utc_messages\":%u,\"gnss_timeutc_accepted\":%u,\"gps_config_attempts\":%u,"
         "\"gps_config_acks\":%u,\"gps_config_nacks\":%u,\"pps_edges\":%u,\"pps_pin_level\":%d,\"gnss_ubx_frames\":%u,\"gnss_nmea_frames\":%u,"
         "\"ntp_hw_supported\":%s,\"ntp_hw_enabled\":%s,\"ntp_clock_map_valid\":%s,\"ntp_clock_map_bound_ns\":%llu,"
         "\"ntp_hw_rx\":%u,\"ntp_hw_tx\":%u,\"ntp_basic\":%u,\"ntp_interleaved\":%u,"
@@ -1072,7 +1095,8 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         rtc.frequency_ppm,(unsigned long long)rtc.holdover_age,(unsigned long long)rtc.holdover_error,
         P4_RTC_SDA,P4_RTC_SCL,P4_RTC_SQW,P4_RTC_32K,
         (unsigned)__atomic_load_n(&uart_rx_bytes,__ATOMIC_RELAXED),(unsigned)__atomic_load_n(&gnss_frames,__ATOMIC_RELAXED),
-        (unsigned)__atomic_load_n(&gnss_utc_messages,__ATOMIC_RELAXED),(unsigned)__atomic_load_n(&config_attempts,__ATOMIC_RELAXED),
+        (unsigned)__atomic_load_n(&gnss_utc_messages,__ATOMIC_RELAXED),(unsigned)diagnostics.timeutc_accepted,
+        (unsigned)__atomic_load_n(&config_attempts,__ATOMIC_RELAXED),
         (unsigned)__atomic_load_n(&config_acks,__ATOMIC_RELAXED),(unsigned)__atomic_load_n(&config_nacks,__ATOMIC_RELAXED),
         (unsigned)__atomic_load_n(&pps_edges,__ATOMIC_RELAXED),gpio_get_level(P4_GPS_PPS),
         (unsigned)__atomic_load_n(&gnss_ubx_frames,__ATOMIC_RELAXED),
@@ -1141,6 +1165,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         "\"satellite_details_valid\":%s,\"satellite_used_valid\":%s,\"satellite_constellations_valid\":%s,\"satellites_visible\":%u,\"satellites_used\":%u,"
         "\"gps_visible\":%u,\"gps_used\":%u,\"galileo_visible\":%u,\"galileo_used\":%u,\"beidou_visible\":%u,\"beidou_used\":%u,"
         "\"glonass_visible\":%u,\"glonass_used\":%u,\"qzss_visible\":%u,\"qzss_used\":%u,\"sbas_visible\":%u,\"sbas_used\":%u,"
+        "\"nav_pvt_fix_type\":%s,\"nav_pvt_fix_ok\":%s,"
         "\"ubx_nav_sat_messages\":%u,\"ubx_tim_tp_messages\":%u,\"nmea_gsa_messages\":%u,\"nmea_gsv_messages\":%u,"
         "\"tim_tp_valid\":%s,\"tim_tp_tow_ms\":%u,\"tim_tp_week\":%u,\"tim_tp_qerr_ps\":%ld,\"tim_tp_flags\":%u,\"tim_tp_ref_info\":%u,"
         "\"rtc_phase_qualified\":%s,\"rtc_phase_offset_ns\":%lld,\"rtc_phase_jitter_ns\":%llu,\"rtc_phase_rejected\":%u,"
@@ -1161,6 +1186,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         satellite_valid?"true":"false",satellite_used_valid?"true":"false",constellation_valid?"true":"false",satellites.total,satellites.used,
         satellites.gps_total,satellites.gps_used,satellites.galileo_total,satellites.galileo_used,satellites.beidou_total,satellites.beidou_used,
         satellites.glonass_total,satellites.glonass_used,satellites.qzss_total,satellites.qzss_used,satellites.sbas_total,satellites.sbas_used,
+        nav_pvt_fix_type, nav_pvt_fresh ? (diagnostics.nav_pvt_fix_ok ? "true" : "false") : "null",
         (unsigned)diagnostics.nav_sat_messages,(unsigned)diagnostics.tim_tp_messages,(unsigned)diagnostics.gsa_messages,(unsigned)diagnostics.gsv_messages,
         pulse_valid?"true":"false",(unsigned)diagnostics.pulse.tow_ms,diagnostics.pulse.week,(long)diagnostics.pulse.q_err,diagnostics.pulse.flags,diagnostics.pulse.ref_info,
         "false",0LL,(unsigned long long)rtc.phase_jitter,(unsigned)rtc.phase_rejected,
@@ -1394,7 +1420,7 @@ static void serial_status_task(void *arg) {
                 continue;
             }
             if (!overflow && !strcmp(command, "gnss-eeprom")) {
-                printf("GNSS EEPROM %s mask %u\n", gnss_eeprom ? "present" : "absent",
+                printf("GNSS EEPROM %s mask %u\n", settings_eeprom ? "present" : "absent",
                        __atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE));
                 fflush(stdout);
                 used=0;
@@ -1484,7 +1510,7 @@ static esp_err_t gnss_settings_get(httpd_req_t *req) {
     bool ready = receiver_configured && verified_constellation_mask == mask;
     xSemaphoreGive(state_mutex);
     snprintf(response, sizeof(response), "{\"mask\":%u,\"eeprom\":%s,\"verified\":%s}",
-             mask, gnss_eeprom ? "true" : "false", ready ? "true" : "false");
+             mask, settings_eeprom ? "true" : "false", ready ? "true" : "false");
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, response);
 }
@@ -1515,12 +1541,23 @@ static esp_err_t gnss_settings_save(httpd_req_t *req) {
 }
 #endif
 
+static uint32_t gpsdo_period(void) {
+    if (__atomic_load_n(&gnss_bridge, __ATOMIC_ACQUIRE) != BRIDGE_NORMAL) return 0;
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    p4_clock_view_t view = p4_clock_read_view(&clock_state, now_ns());
+    uint32_t period = view.sample.locked && clock_state.samples >= 60 && clock_state.regression.ready
+        ? clock_state.frequency_period_ns : 0;
+    xSemaphoreGive(state_mutex);
+    return period;
+}
+
 void app_main(void) {
     p4_ota_init();
     state_mutex = xSemaphoreCreateMutex();status_mutex=xSemaphoreCreateMutex();assert(state_mutex&&status_mutex);
     start_timers();
     assert(xTaskCreate(timing_task, "pps", 4096, NULL, 18, NULL) == pdPASS);
     start_rtc();
+    start_settings_eeprom();
 #if P4_GNSS_UBX
     start_gnss_settings();
 #endif
@@ -1536,7 +1573,7 @@ void app_main(void) {
     start_ethernet();
     assert(xTaskCreate(ntp_task, "ntp-server", 6144, NULL, 10, NULL) == pdPASS);
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG(); cfg.stack_size = 8192; cfg.max_open_sockets = 4;
-    cfg.max_uri_handlers = 24;
+    cfg.max_uri_handlers = 28;
     cfg.lru_purge_enable = true; cfg.recv_wait_timeout = cfg.send_wait_timeout = 3;
     httpd_handle_t http; ESP_ERROR_CHECK(httpd_start(&http, &cfg));
     httpd_uri_t home = {.uri = "/", .method = HTTP_GET, .handler = page_handler};
@@ -1553,6 +1590,7 @@ void app_main(void) {
     for (size_t i=0; i<sizeof(gnss_routes)/sizeof(gnss_routes[0]); ++i)
         ESP_ERROR_CHECK(httpd_register_uri_handler(http, &gnss_routes[i]));
 #endif
+    ESP_ERROR_CHECK(p4_gpsdo_start(http, gpsdo_period, settings_eeprom, settings_eeprom_mutex));
     ESP_ERROR_CHECK(p4_ota_register(http));
     ESP_ERROR_CHECK(p4_ptp_register(http));
     ESP_LOGI(TAG, "GNSS %s: RX GPIO%d TX GPIO%d PPS GPIO%d; Ethernet only", P4_GNSS_UBX ? "UBX" : "L76K", P4_GPS_RX, P4_GPS_TX, P4_GPS_PPS);

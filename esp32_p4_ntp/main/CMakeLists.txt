@@ -1,10 +1,10 @@
 set(ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
-idf_component_register(SRCS "main.c" "p4_clock.c" "p4_stability.c" "p4_phase.c" "p4_regression.c" "p4_history.c" "p4_broadcast.c" "gnss.c" "p4_rtc.c" "p4_update.c" "p4_ota.c" "p4_net_time.c" "p4_interleave.c" "p4_hwntp.c" "p4_ptp_core.c" "p4_ptp.c"
+idf_component_register(SRCS "main.c" "p4_gpsdo.c" "p4_clock.c" "p4_stability.c" "p4_phase.c" "p4_regression.c" "p4_history.c" "p4_broadcast.c" "gnss.c" "p4_rtc.c" "p4_update.c" "p4_ota.c" "p4_net_time.c" "p4_interleave.c" "p4_hwntp.c" "p4_ptp_core.c" "p4_ptp.c"
     "${ROOT}/rtc_32k.c" "${ROOT}/ubx.c" "${ROOT}/rtc_holdover.c" "${ROOT}/ntp_uncertainty.c"
     "${ROOT}/timezone_lookup.c" "${ROOT}/generated/timezone_data.c"
-    EMBED_TXTFILES "dashboard.html" "ptp.html" "gnss.html"
+    EMBED_TXTFILES "dashboard.html" "ptp.html" "gnss.html" "gpsdo.html"
     INCLUDE_DIRS "."
-    PRIV_REQUIRES esp_psram
+    PRIV_REQUIRES esp_psram esp_driver_i2s
     REQUIRES esp_eth esp_netif esp_event esp_http_server esp_driver_gpio
              esp_driver_gptimer esp_driver_uart esp_driver_i2c esp_driver_pcnt esp_timer esp_system esp_hw_support app_update nvs_flash bootloader_support esp_app_format)
 if(NOT DEFINED P4_GNSS_UBX)

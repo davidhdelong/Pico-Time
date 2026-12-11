@@ -74,6 +74,36 @@ bool p4_gnss_ubx(const ubx_frame_t *f, p4_gnss_t *o) {
         p.longitude_1e7 >= -1800000000 && p.longitude_1e7 <= 1800000000;
     return true;
 }
+bool p4_gnss_timeutc(const ubx_frame_t *frame, const ubx_tim_tp_t *pulse,
+                     uint64_t pulse_ns, int64_t *epoch) {
+    if (frame->cls != 0x01 || frame->id != 0x21 || frame->len != 20 ||
+        !pulse_ns || frame->first_byte_ns < pulse_ns ||
+        frame->first_byte_ns - pulse_ns >= 1500000000ULL ||
+        (pulse->flags & 0x23) != 0x03 || (pulse->ref_info >> 4) != 3 ||
+        pulse->tow_ms >= 604800000 || pulse->tow_ms % 1000 || pulse->tow_sub_ms)
+        return false;
+
+    const uint8_t *data = frame->payload;
+    if ((data[19] & 0xf7) != 0x37) return false; /* USNO, valid TOW/week/UTC. */
+    uint32_t tow_ms = 0, accuracy_ns = 0, fraction = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        tow_ms |= (uint32_t)data[i] << (8*i);
+        accuracy_ns |= (uint32_t)data[4+i] << (8*i);
+        fraction |= (uint32_t)data[8+i] << (8*i);
+    }
+    int32_t nano = (int32_t)fraction;
+    if (tow_ms >= 604800000 || tow_ms % 1000 || !accuracy_ns || accuracy_ns > 1000000 ||
+        nano < -1000000 || nano > 1000000 ||
+        !calendar(data[12] | data[13] << 8, data[14], data[15],
+                  data[16], data[17], data[18], epoch))
+        return false;
+
+    /* TIM-TP describes the upcoming pulse. UART ordering permits its
+     * latest report to label either this navigation epoch or the next. */
+    int64_t pulse_epoch = 315964800LL + (int64_t)pulse->week * 604800 + pulse->tow_ms / 1000;
+    return pulse_epoch == *epoch || pulse_epoch == *epoch + 1;
+}
+
 /* NMEA-PUBX-CONFIG can reopen UBX input/output on a NMEA-only UART.
  * It retains the current baud and does not issue a save or reset command. */
 size_t p4_gnss_ubx_uart_config(char *out, size_t capacity) {
@@ -87,7 +117,7 @@ size_t p4_gnss_ubx_uart_config(char *out, size_t capacity) {
 static const struct {uint32_t key, value; unsigned size;} settings[] = {
         {0x10740001,1,1}, /* UART1 UBX output */
         {0x20910007,1,1}, /* NAV-PVT every navigation epoch */
-        {0x20910039,5,1}, /* NAV-DOP UART1 */
+        {0x20910039,P4_NAV_DOP_PERIOD_S,1}, /* NAV-DOP UART1 */
         {0x20910016,1,1}, /* NAV-SAT UART1 */
         {0x2091017e,1,1}, /* TIM-TP UART1; validity-gated pulse correction */
         {0x30210001,1000,2}, {0x30210002,1,2}, /* 1 Hz navigation */
@@ -208,6 +238,9 @@ bool p4_gnss_diagnostics_ubx(p4_gnss_diagnostics_t *d, const ubx_frame_t *f, uin
         return true;
     }
     if (ubx_decode_nav_pvt(f,&p)) {
+        d->nav_pvt_ns = now;
+        d->nav_pvt_fix_type = p.fix_type;
+        d->nav_pvt_fix_ok = (p.flags & 1u) != 0;
         d->pdop=p.pdop_100/100.0;d->dop_ns=now;
         d->dop_valid=(p.flags&1u) && p.fix_type>=2 && p.pdop_100>0;
         d->hdop_valid=false; /* NAV-PVT supplies PDOP, not HDOP. */

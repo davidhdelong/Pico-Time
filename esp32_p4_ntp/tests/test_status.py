@@ -59,7 +59,12 @@ int main(void) {
  gnss_diagnostics.nav_dop_ns=fake_now-100000000;
  gnss_diagnostics.nav_dop=(ubx_nav_dop_t){.pdop_100=178,.hdop_100=95,.vdop_100=150,.tdop_100=83};
  int n=build_health_body_unlocked(body,sizeof(body));if(n<0||n>=(int)sizeof(body))return 1;puts(body);
- fake_now+=4000000000;build_health_body_unlocked(body,sizeof(body));puts(body);
+ fake_now+=4900000000ULL;
+ gnss_state.fix=false;
+ navigation_ns=fake_now-100000000;
+ build_health_body_unlocked(body,sizeof(body));puts(body);
+ fake_now+=2000000000ULL;build_health_body_unlocked(body,sizeof(body));puts(body);
+ gnss_state.fix=true;
  for(unsigned i=1;i<=120;++i) {
   p4_clock_pps(&clock_state,(uint64_t)i*1000000000);
   if(!p4_clock_utc(&clock_state,1795000000+i,(uint64_t)i*1000000000+100000000))return 2;
@@ -100,9 +105,12 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
                     'esp32_p4_ntp/main/gnss.c', 'ubx.c',
                     'generated/timezone_data.c', '-lm', '-o', str(exe)], cwd=root, check=True)
     rows = [json.loads(line) for line in subprocess.check_output([str(exe)], text=True).splitlines()]
-    nav, stale, locked, holdover, unavailable, stable, expired = rows
+    nav, between, stale, locked, holdover, unavailable, stable, expired = rows
     assert nav['dop_valid'] and nav['hdop_valid'] and nav['vdop_valid'] and nav['tdop_valid']
     assert [nav[k] for k in ('pdop','hdop','vdop','tdop')]==[1.78,.95,1.5,.83]
+    assert not between['fix']
+    assert all(between[k] for k in ('dop_valid','hdop_valid','vdop_valid','tdop_valid'))
+    assert [between[k] for k in ('pdop','hdop','vdop','tdop')]==[1.78,.95,1.5,.83]
     assert not any(stale[k] for k in ('dop_valid','hdop_valid','vdop_valid','tdop_valid'))
     assert locked['dop_valid'] and locked['pdop']==1.8
     assert not any(locked[k] for k in ('hdop_valid','vdop_valid','tdop_valid'))
@@ -165,7 +173,7 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
                                'ntp_timestamp_fallbacks','ntp_timestamp_faults','ntp_raw_queue_drops']] == [11,10,7,4,2,1,3]
 print('P4 status: actual C formatter, fresh/stale NMEA fix independent of UTC lock, GPS lock, bounded JSON passed')
 
-assert rows[2]['pps_phase_active'] is True
-assert rows[5]['pps_phase_active'] is True
-assert rows[6]['pps_phase_active'] is False
-assert abs(rows[5]['pps_phase_displacement_ns']) < 10
+assert locked['pps_phase_active'] is True
+assert stable['pps_phase_active'] is True
+assert expired['pps_phase_active'] is False
+assert abs(stable['pps_phase_displacement_ns']) < 10

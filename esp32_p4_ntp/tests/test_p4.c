@@ -80,6 +80,29 @@ int main(void) {
     frame.payload[11]=7;frame.payload[20]=3;frame.payload[21]=1;frame.payload[23]=12;
     assert(p4_gnss_ubx(&frame,&msg)&&msg.time_valid&&msg.epoch_s==1709164800);
     frame.payload[11]=0;assert(p4_gnss_ubx(&frame,&msg)&&!msg.time_valid);
+    /* Valid time-only UTC through a navigation outage, with corroborating TIM-TP. */
+    const int64_t epoch = 1709164800;
+    uint64_t utc_since_gps = epoch - 315964800;
+    ubx_tim_tp_t pulse = {.week=utc_since_gps/604800, .tow_ms=(utc_since_gps%604800)*1000,
+                          .flags=0x1b, .ref_info=0x3f};
+    frame = (ubx_frame_t){.cls=1,.id=0x21,.len=20,.first_byte_ns=1200000000,
+                         .payload={0,0,0,0,50,0,0,0,0,0,0,0,0xe8,7,2,29,0,0,0,0x37}};
+    int64_t utc;
+    assert(p4_gnss_timeutc(&frame,&pulse,950000000,&utc) && utc==epoch);
+    pulse.tow_ms += 1000;
+    assert(p4_gnss_timeutc(&frame,&pulse,950000000,&utc) && utc==epoch);
+    pulse.tow_ms += 1000;
+    assert(!p4_gnss_timeutc(&frame,&pulse,950000000,&utc));
+    pulse.tow_ms -= 2000;
+    pulse.flags |= 0x20;
+    assert(!p4_gnss_timeutc(&frame,&pulse,950000000,&utc));
+    pulse.flags &= ~0x20;
+    assert(!p4_gnss_timeutc(&frame,&pulse,0,&utc));
+    frame.payload[19] = 0x33;
+    assert(!p4_gnss_timeutc(&frame,&pulse,950000000,&utc));
+    frame.payload[19] = 0x37;
+    frame.payload[18] = 60;
+    assert(!p4_gnss_timeutc(&frame,&pulse,950000000,&utc));
     char port_cfg[96];const char expected_port[]="$PUBX,41,1,0003,0003,38400,0*24\r\n";
     assert(p4_gnss_ubx_uart_config(port_cfg,sizeof(port_cfg))==sizeof(expected_port)-1);
     assert(!strcmp(port_cfg,expected_port));assert(!p4_gnss_ubx_uart_config(port_cfg,8));

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPS clock output</title>
+<style>
+body{font:16px system-ui;max-width:36rem;margin:3rem auto;padding:0 1rem;color-scheme:light dark}
+label{display:block;margin:.75rem 0}label[hidden]{display:none}button,input,select{font:inherit}button{padding:.4rem .85rem}
+</style>
+<a href="/">P4 dashboard</a>
+<h1>GPS clock output</h1>
+<p>Connect GPIO15 and ground to a compatible logic input. Select a preset or enter a custom frequency from 2 to 20 MHz.</p>
+<form id="config">
+<label>Output frequency
+<select id="preset" disabled>
+<option value="0">Off</option>
+<option value="2000000">2 MHz</option>
+<option value="4000000">4 MHz</option>
+<option value="5000000">5 MHz</option>
+<option value="10000000">10 MHz</option>
+<option value="12000000">12 MHz</option>
+<option value="12288000">12.288 MHz</option>
+<option value="16000000">16 MHz</option>
+<option value="19200000">19.2 MHz</option>
+<option value="20000000">20 MHz</option>
+<option value="custom">Custom</option>
+</select></label>
+<label id="custom" hidden>Custom frequency in Hz
+<input id="frequency" type="number" min="2000000" max="20000000" step="1" required disabled>
+</label>
+<button id="save" disabled>Save frequency</button>
+</form>
+<p id="status" role="status">Loading</p>
+<p id="result" role="status"></p>
+<p>The output follows GPS frequency. Retuning can interrupt the clock briefly. The reported frequency is the driver’s estimate.</p>
+<script>
+const endpoint = '/api/gpsdo';
+const element = id => document.getElementById(id);
+const hz = element('frequency');
+const preset = element('preset');
+let loaded = false;
+function updateCustom() {
+  const custom = preset.value === 'custom';
+  element('custom').hidden = !custom;
+  hz.disabled = !custom;
+}
+preset.addEventListener('change', updateCustom);
+async function refresh() {
+  try {
+    const response = await fetch(endpoint, {cache:'no-store'});
+    if (!response.ok) throw Error('Could not load clock output status');
+    const config = await response.json();
+    if (!loaded) {
+      preset.value = String(config.frequency_hz);
+      if (!preset.value) {
+        preset.value = 'custom';
+        hz.value = config.frequency_hz;
+      }
+      updateCustom();
+      preset.disabled = false;
+      loaded = true;
+    }
+    element('status').textContent = 'GPIO'+config.gpio+' · '+config.state+
+      (config.driver_hz ? ' · '+config.driver_hz.toLocaleString()+' Hz driver estimate' : '');
+    element('save').disabled = false;
+  } catch (error) { element('status').textContent = error.message; }
+}
+element('config').addEventListener('submit', async event => {
+  event.preventDefault();
+  try {
+    const response = await fetch(endpoint, {method:'POST', headers:{'Content-Type':'application/json'}, body:preset.value === 'custom' ? hz.value : preset.value});
+    element('result').textContent = await response.text();
+    if (response.ok) await refresh();
+  } catch (error) {element('result').textContent = error.message;}
+});
+refresh();
+setInterval(refresh, 2000);
+</script>
+</html>

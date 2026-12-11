@@ -219,3 +219,27 @@ reading it back. The selected mask is applied to receiver RAM through the
 GNSS task and verified by VALGET. The receiver configuration must qualify
 again after a change. A unit without a saved selection uses its receiver's
 existing constellation settings. A unit without an EEPROM rejects saves.
+
+## GPS-disciplined frequency output
+
+Open **GPS clock output** at `/gpsdo`. Select a preset, enter a custom frequency
+from 2 to 20 MHz, or select Off. The setting is accessible on the local network
+without an update key and is saved to the RTC module AT24C32 EEPROM with readback
+verification. API writes use `POST /api/gpsdo` with `Content-Type: application/json`
+and an integer frequency in Hz. Use 0 for Off.
+Existing GPSDO settings in P4 flash migrate to EEPROM at startup. Output starts
+disabled on a new installation.
+
+The P4 routes I²S MCLK from its audio PLL to **GPIO15** on the Waveshare
+Ethernet board. Use a common ground and a compatible high-impedance logic
+input. Use a suitable output buffer for coax or a 50 Ω instrument input.
+
+The output waits for GPS lock and 60 accepted PPS intervals with an active
+frequency fit. The P4 uses that fit to correct the requested frequency and
+retunes at most every 30 seconds for a change of at least 2 ppm. In holdover
+it retains the last setting for up to five minutes, then stops the output.
+The dashboard shows the driver-reported frequency and the output state.
+
+The MCLK output is frequency disciplined. Its edges have no defined UTC
+phase. APLL retunes can interrupt the output. Output amplitude, jitter,
+frequency error, and retune continuity require bench measurement.
