@@ -1,5 +1,51 @@
 # Rust Pico 2 W build validation — 2026-11-21
 
+## 0.3.8 PPS recovery and GNSS selection build
+
+Both receiver variants passed the full Rust host suite (200 tests), 33 build
+configuration checks, the dashboard DOM and save-flow checks, and ELF/UF2,
+GPIO IRQ and RAM bounds checks. The deprecated Pico C variants and their
+timezone, GPS validation and UBX host tests also built and passed. The P4
+C regression is linked into the Rust host test directly for comparison.
+
+The GNSS regression tests compare served UTC, uncertainty, oscillator
+period and stratum with the P4 fit monitor enabled and disabled. They also
+exercise RTC stratum 2 during a receiver change, reacquisition of GPS PPS
+stratum 1, and UART messages rejected by PPS pairing until a shifted delay
+can relearn. Constellation tests check L76K mode encoding, F10N RAM-only
+configuration and UTC grid, UBX ACK/NAK framing, HTTP validation and EEPROM
+readback with interrupted writes. Actual receiver behavior after changing
+constellations and rebooting remains a hardware check for these images.
+
+The GP18/WWVB images use 1,236,288 flash bytes (L76K) and 1,214,880
+flash bytes (UBX), with 308,892 BSS bytes each. IANA and boundaries were both
+2026f, with 2020–2050 data (301 zones, 73,617 points, 1,374 rings and 6,721
+transitions). The timezone audit found lookups in position policy, local
+display/dashboard and WWVB presentation. PPS capture, NTP, RTC and the servo
+use UTC. Neither 0.3.8 image was flashed in this build handoff.
+
+## L76K PPS trigger and reference settings, 2026-12-10
+
+The L76K Pico (BOOTSEL serial `44E15817A454A436`) booted the WWVB build with
+`PICO_PPS_TRIGGER_GPIO=18`. The flashed UF2 SHA-256 was
+`33a014e8a3a3beef600659c0a61cf3ae11879b2c9b4b42a48958545f98d7e944`.
+The firmware reported GP18, L76K, GPS PPS lock by the first sample at
+14 seconds, and timezone America/Chicago with IANA and boundaries 2026f.
+Six dashboard requests to both URLs and 10 NTP probes passed. NTP reported
+GPS stratum 1. HTTP and TM1637 error counters stayed at zero.
+
+The onboard LED command matched UTC parity on 12 distinct PPS seconds.
+Median firmware-reported latency from PPS was 1,987 µs to LED command
+completion and 3,235 µs to display transfer completion. Those timestamps
+describe software completion. The GP18 output still needs an external
+electrical timing measurement. The EEPROM restored WWVB holdover enabled
+with the transmitter disabled.
+
+All 188 Rust host tests and 33 Python checks passed. Standard, WWVB and
+GP18/WWVB builds passed for L76K and UBX. Host tests cover the generated PIO
+instructions, pin conflicts, both pulse edges, configurable reference
+expiry, and the contiguous GNSS recovery threshold. UBX was cross-built.
+
 ## L76K 0.3.2 HTTP update, 2026-11-29
 
 The L76K was identified in BOOTSEL by serial `44E15817A454A436`.

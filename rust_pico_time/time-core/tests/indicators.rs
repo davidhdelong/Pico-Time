@@ -82,3 +82,42 @@ fn missed_notifications_use_latest_captured_epoch_and_minute() {
     assert_eq!(snapshot.utc_seconds.unwrap() % 60, 0);
     assert_eq!(snapshot.digits(0)[1] & 0x80 != 0, snapshot.on);
 }
+
+#[test]
+fn configured_reference_timeouts_control_led_and_rtc_fallback() {
+    let mut c = clock(1_790_000_001);
+    c.reference_policy.pps_timeout_ns = 1_100_000_000;
+    c.reference_policy.sqw_timeout_ns = 1_600_000_000;
+    assert!(c.pps_present(121_099_999_999));
+    assert_eq!(Indicators::snapshot(&c, 121_099_999_999).mode, Mode::Pps);
+    assert!(!c.pps_present(121_100_000_000));
+    assert_eq!(Indicators::snapshot(&c, 121_100_000_000).mode, Mode::Rtc);
+    assert_eq!(Indicators::snapshot(&c, 121_900_000_000).mode, Mode::Off);
+
+    c.reference_policy.gps_message_timeout_ns = 500_000_000;
+    assert!(c.gps_message_fresh(120_600_000_000));
+    assert!(!c.gps_message_fresh(120_600_000_001));
+    assert!(!c.raw_pps_locked(120_600_000_001));
+}
+
+#[test]
+fn configured_recovery_requires_contiguous_qualified_pulses() {
+    let mut c = Clock::new();
+    c.reference_policy.recovery_good_pulses = 7;
+    let mut saw_six = false;
+    for n in 1..=30u64 {
+        let p = n * NS as u64;
+        c.pulse(p);
+        assert!(c.fix(1_790_000_000 + n as i64, p + 20_000_000, p + 100_000_000));
+        if c.recovery.good_pulses == 6 {
+            saw_six = true;
+            assert!(!c.gps_locked(p + 100_000_000));
+        }
+        if c.gps_locked(p + 100_000_000) {
+            assert!(saw_six);
+            assert_eq!(c.recovery.good_pulses, 7);
+            return;
+        }
+    }
+    panic!("PPS did not qualify after the configured recovery interval");
+}

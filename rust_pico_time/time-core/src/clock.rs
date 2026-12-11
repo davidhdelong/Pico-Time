@@ -1,6 +1,7 @@
 use crate::{
     frequency_learning::Learner,
     message_phase::MessagePhase,
+    pps_regression::Regression,
     servo::{Accuracy, Servo},
     timing::{
         self, Continuity, FrequencyFilter, Holdover, HoldoverPolicy, Observation, PhaseFilter,
@@ -9,6 +10,23 @@ use crate::{
     uncertainty::{self, EdgeBracket, Uncertainty},
     NS,
 };
+
+#[derive(Clone, Copy)]
+pub struct ReferencePolicy {
+    pub pps_timeout_ns: u64,
+    pub gps_message_timeout_ns: u64,
+    pub sqw_timeout_ns: u64,
+    pub recovery_good_pulses: u32,
+}
+
+impl ReferencePolicy {
+    pub const DEFAULT: Self = Self {
+        pps_timeout_ns: 1_500_000_000,
+        gps_message_timeout_ns: 10_000_000_000,
+        sqw_timeout_ns: 2_500_000_000,
+        recovery_good_pulses: Recovery::DEFAULT_GOOD_PULSES,
+    };
+}
 
 #[derive(Clone, Copy)]
 struct Calendar {
@@ -75,9 +93,17 @@ pub struct Clock {
     pub phase_ns: i64,
     pub frequency_ppb: f64,
     pub servo: Servo,
+    pub regression_monitor: bool,
+    pub regression: Regression,
+    pub regression_seeded: bool,
+    regression_last_edge: u64,
+    regression_previous_outlier: bool,
+    regression_suspect_period: u64,
+    regression_suspects: u8,
     pub message_phase: MessagePhase,
     pub accuracy: Accuracy,
     pub last_utc_message_ns: u64,
+    last_paired_utc_message_ns: u64,
     pub pps_timing_ticks: u32,
     last_fix_pulse_count: u64,
     pub trusted_pps: u64,
@@ -104,6 +130,7 @@ pub struct Clock {
     pub rtc_frequency_interval_ns: u64,
     pub holdover: Holdover,
     pub holdover_policy: HoldoverPolicy,
+    pub reference_policy: ReferencePolicy,
     pub continuity: Continuity,
     pub recovery: Recovery,
     rtc_epoch: i64,
@@ -151,9 +178,17 @@ impl Clock {
             phase_ns: 0,
             frequency_ppb: 0.,
             servo: Servo::new(),
+            regression_monitor: false,
+            regression: Regression::new(),
+            regression_seeded: false,
+            regression_last_edge: 0,
+            regression_previous_outlier: false,
+            regression_suspect_period: 0,
+            regression_suspects: 0,
             message_phase: MessagePhase::new(),
             accuracy: Accuracy::inactive(),
             last_utc_message_ns: 0,
+            last_paired_utc_message_ns: 0,
             pps_timing_ticks: 0,
             last_fix_pulse_count: 0,
             trusted_pps: 0,
@@ -185,6 +220,7 @@ impl Clock {
                 frequency_uncertainty_ppm: 0.,
             },
             holdover_policy: HoldoverPolicy::DEFAULT,
+            reference_policy: ReferencePolicy::DEFAULT,
             continuity: Continuity {
                 initialized: false,
                 counter_ns: 0,
@@ -278,6 +314,49 @@ impl Clock {
             )
         }
     }
+    fn reset_regression(&mut self) {
+        self.regression.reset();
+        self.regression_seeded = false;
+        self.regression_last_edge = 0;
+        self.regression_previous_outlier = false;
+        self.regression_suspects = 0;
+    }
+
+    fn train_regression(&mut self, edge: u64) {
+        let interval = edge.saturating_sub(self.regression_last_edge);
+        self.regression_last_edge = edge;
+        if !(crate::servo::MIN_PERIOD..=crate::servo::MAX_PERIOD).contains(&interval) {
+            self.regression.reset();
+            self.regression_previous_outlier = false;
+            self.regression_suspects = 0;
+            self.regression.observe(edge);
+            return;
+        }
+        // A displaced edge corrupts the periods on both sides. The P4 guard
+        // retains the last trained rate until another contiguous fit qualifies.
+        let threshold = self.servo.mad_ns().saturating_mul(8).max(2_000);
+        let outlier = self.regression_seeded
+            && interval.abs_diff(u64::from(self.regression.period_ns)) > threshold;
+        if outlier && self.regression_suspect_period.abs_diff(interval) <= 1_000 {
+            self.regression_suspects = self.regression_suspects.saturating_add(1);
+        } else {
+            self.regression_suspects = u8::from(outlier);
+        }
+        self.regression_suspect_period = interval;
+        let confirmed = self.regression_suspects >= 3;
+        let train = confirmed || (!outlier && !self.regression_previous_outlier);
+        self.regression_previous_outlier = outlier && !confirmed;
+        if self.regression_suspects == 3 {
+            self.regression.reset();
+            self.regression_seeded = false;
+        }
+        if train {
+            self.regression_seeded |= self.regression.observe(edge).is_some();
+        } else {
+            self.regression.reset();
+        }
+    }
+
     pub fn capture_fault(&mut self) {
         self.trim_pps_generation = self.trim_pps_generation.wrapping_add(1);
         self.trim_pps_intervals = 0;
@@ -285,6 +364,7 @@ impl Clock {
         self.last_pps = 0;
         self.recovery = Recovery::default();
         self.servo.recover();
+        self.reset_regression();
         self.message_phase.reset();
         self.accuracy = Accuracy::inactive();
         self.trusted_pps = 0;
@@ -296,18 +376,34 @@ impl Clock {
         // RTC mapping uses the independent monotonic counter and survives GNSS
         // capture faults. Discarding it here would defeat holdover on PPS loss.
     }
+    pub fn gnss_reconfigured(&mut self, now: u64) {
+        self.tick(now);
+        self.clear_message_reference();
+        self.raw_epoch_known = false;
+        self.last_fix_pps = 0;
+        self.last_fix_pulse_count = 0;
+        self.gps_calendar = Calendar::new();
+        self.trusted_pps = 0;
+        self.tick(now);
+    }
+
     pub fn message_fault(&mut self) {
+        self.clear_message_reference();
+        self.rejected = self.rejected.saturating_add(1);
+        // The last trusted edge expires normally after a UART fault.
+    }
+
+    fn clear_message_reference(&mut self) {
+        self.reset_regression();
         self.pending_pps = None;
         self.samples = 0;
         self.message_phase.reset();
         self.utc_anchor_valid = false;
         self.last_utc_message_ns = 0;
+        self.last_paired_utc_message_ns = 0;
         self.pps_timing_ticks = 0;
         self.accuracy = Accuracy::inactive();
         self.recovery = Recovery::default();
-        self.rejected = self.rejected.saturating_add(1);
-        // Physical PPS/counter and RTC mapping remain intact. The last trusted
-        // edge expires normally; new UART data must requalify its association.
     }
     pub fn pulse(&mut self, mono: u64) {
         self.pulse_at(mono, mono);
@@ -326,6 +422,7 @@ impl Clock {
         let valid_interval = self.last_pps == 0
             || (995_000_000..=1_005_000_000).contains(&mono.saturating_sub(self.last_pps));
         if !valid_interval {
+            self.reset_regression();
             self.servo.discard_rate_candidate();
             self.samples = 0;
             self.message_phase.reset();
@@ -334,11 +431,7 @@ impl Clock {
         }
         self.last_pps = mono;
         self.pulses += 1;
-        if valid_interval
-            && self.last_utc_message_ns > 0
-            && mono >= self.last_utc_message_ns
-            && mono - self.last_utc_message_ns <= 10_000_000_000
-        {
+        if valid_interval && self.gps_message_fresh(mono) {
             self.pps_timing_ticks = self.pps_timing_ticks.saturating_add(1);
         } else {
             self.pps_timing_ticks = 0;
@@ -347,7 +440,7 @@ impl Clock {
             self.raw_epoch =
                 self.previous_epoch + self.pulses.saturating_sub(self.last_fix_pulse_count) as i64;
         }
-        if self.samples > 0 && self.message_phase.consecutive >= 2 {
+        if self.samples > 0 && self.message_phase.qualified() {
             self.utc_anchor_valid = true;
         }
         let prediction = self.servo.period_ns as i64 + self.servo.rate_ns_per_sec;
@@ -367,7 +460,7 @@ impl Clock {
             self.trim_pps_intervals = 0;
         }
         let accepted = servo_accepted && self.raw_pps_locked(mono);
-        let baseline = self.pps_period_ns();
+        let baseline = self.servo.period_ns as u32;
         let mut served = baseline;
         if let Some(learner) = learning {
             // Training requires a consecutive interval from a previously
@@ -378,7 +471,7 @@ impl Clock {
                 learner.reset();
             }
         }
-        if self.recovery.observe(mono, accepted) {
+        if self.recovery.observe_with_required(mono, accepted, self.reference_policy.recovery_good_pulses) {
             if self.physical_bounds_required
                 && (mono > observed || !uncertainty::placement(mono, &self.pps_brackets).valid)
             {
@@ -454,6 +547,7 @@ impl Clock {
         }
         let contiguous = self.last_fix_pps != 0 && self.pps_epoch() == Some(seconds);
         if !contiguous || self.samples == 0 {
+            self.reset_regression();
             self.samples = 1;
             self.phase_ns = 0;
             self.recovery.observe(p, false);
@@ -464,6 +558,7 @@ impl Clock {
             self.samples = self.samples.saturating_add(1);
         }
         self.last_fix_pps = p;
+        self.last_paired_utc_message_ns = now;
         self.last_fix_pulse_count = self.pulses;
         self.previous_epoch = seconds;
         // Initialize calendar metadata once; later UART corrections are
@@ -479,15 +574,22 @@ impl Clock {
     pub fn gps_locked(&self, now: u64) -> bool {
         self.raw_pps_locked(now) && self.recovery.locked
     }
+    pub fn pps_present(&self, now: u64) -> bool {
+        timing::edge_fresh(now, self.last_pps, self.reference_policy.pps_timeout_ns)
+    }
+    pub fn gps_message_fresh(&self, now: u64) -> bool {
+        self.last_utc_message_ns > 0
+            && now >= self.last_utc_message_ns
+            && now - self.last_utc_message_ns <= self.reference_policy.gps_message_timeout_ns
+    }
     pub fn raw_pps_locked(&self, now: u64) -> bool {
         self.samples > 0
             && self.utc_anchor_valid
             && self.servo.valid
             && self.phase_ns.abs() < 1_000_000
-            && timing::edge_fresh(now, self.last_pps, 1_500_000_000)
-            && self.last_utc_message_ns > 0
-            && now >= self.last_utc_message_ns
-            && now - self.last_utc_message_ns <= 10_000_000_000
+            && self.pps_present(now)
+            && self.gps_message_fresh(now)
+            && timing::edge_fresh(now, self.last_paired_utc_message_ns, self.reference_policy.gps_message_timeout_ns)
     }
     pub fn pps_epoch(&self) -> Option<i64> {
         if !self.raw_epoch_known || self.last_fix_pps == 0 || self.last_pps < self.last_fix_pps {
@@ -527,7 +629,7 @@ impl Clock {
     ) -> Option<crate::trim32k::Reference> {
         if !self.gps_locked(observed_ns)
             || self.trim_pps_intervals < 60
-            || !timing::edge_fresh(observed_ns, self.trusted_pps, 1_500_000_000)
+            || !timing::edge_fresh(observed_ns, self.trusted_pps, self.reference_policy.pps_timeout_ns)
             || capture_ns > observed_ns
         {
             return None;
@@ -563,7 +665,7 @@ impl Clock {
         let mut phase = None;
         if settled {
             let pps = self.last_pps;
-            if now < pps || now - pps >= 1_500_000_000 {
+            if !self.pps_present(now) {
                 return;
             }
             let mut raw = (now - pps) as i64;
@@ -653,7 +755,8 @@ impl Clock {
         self.rtc_edge_level(now, true);
     }
     pub fn rtc_qualified(&self, now: u64) -> bool {
-        self.rtc_phase.qualified && timing::edge_fresh(now, self.rtc_mono, 2_500_000_000)
+        self.rtc_phase.qualified
+            && timing::edge_fresh(now, self.rtc_mono, self.reference_policy.sqw_timeout_ns)
     }
     /// Diagnostic RTC epoch; does not select or change the served UTC source.
     pub fn rtc_epoch_at(&self, now: u64) -> Option<i64> {
@@ -693,12 +796,12 @@ impl Clock {
         Observation {
             now_ns: now,
             pps_ns: self.trusted_pps,
-            pps_timeout_ns: 1_500_000_000,
+            pps_timeout_ns: self.reference_policy.pps_timeout_ns,
             pps_epoch_s: self.trusted_epoch,
             pps_period_ns: self.trusted_period,
             rtc_valid: self.rtc_phase.qualified,
             rtc_edge_ns: self.rtc_mono,
-            rtc_timeout_ns: 2_500_000_000,
+            rtc_timeout_ns: self.reference_policy.sqw_timeout_ns,
             rtc_qualified_ns: self.rtc_qualified_ns,
             rtc_epoch_s: self.rtc_epoch,
             rtc_phase_ns: self.rtc_phase_ns,
@@ -714,19 +817,23 @@ impl Clock {
     }
     pub fn tick(&mut self, now: u64) {
         if self.message_phase.samples > 0
-            && ((self.last_pps > 0 && now.saturating_sub(self.last_pps) > 1_500_000_000)
-                || (self.last_utc_message_ns > 0
-                    && now.saturating_sub(self.last_utc_message_ns) > 10_000_000_000))
+            && ((self.last_pps > 0 && now.saturating_sub(self.last_pps) > self.reference_policy.pps_timeout_ns)
+                || (self.last_paired_utc_message_ns > 0
+                    && now.saturating_sub(self.last_paired_utc_message_ns) > self.reference_policy.gps_message_timeout_ns))
         {
+            // Received UTC may still be valid for calendar fallback. It must not
+            // renew precision lock unless its label was accepted for a PPS.
             self.message_phase.reset();
             self.utc_anchor_valid = false;
+            self.recovery = Recovery::default();
+            self.reset_regression();
         }
         // Signal presence follows physical edges of either polarity, as in C.
         // An outlier is still an observed edge, although it cannot refresh the
         // accepted mapping used by rtc_qualified()/UTC source selection.
         if self.rtc_last_observed_ns > 0
             && now >= self.rtc_last_observed_ns
-            && now - self.rtc_last_observed_ns >= 2_500_000_000
+            && now - self.rtc_last_observed_ns >= self.reference_policy.sqw_timeout_ns
         {
             self.rtc_last_reject = RtcReject::SqwTimeout;
             self.rtc_last_observed_ns = 0;
@@ -754,6 +861,9 @@ impl Clock {
                 self.trusted_epoch = pending.epoch_s;
                 self.trusted_period = pending.period_ns;
                 self.trusted_baseline_period = pending.baseline_period_ns;
+                if self.regression_monitor {
+                    self.train_regression(pending.edge_ns);
+                }
                 self.pending_pps = None;
                 selected = timing::select_with_policy(
                     &self.observation(now),
@@ -761,7 +871,7 @@ impl Clock {
                     &mut self.continuity,
                     self.holdover_policy,
                 );
-            } else if now.saturating_sub(pending.edge_ns) >= 1_500_000_000 {
+            } else if now.saturating_sub(pending.edge_ns) >= self.reference_policy.pps_timeout_ns {
                 self.pending_pps = None;
             }
         }

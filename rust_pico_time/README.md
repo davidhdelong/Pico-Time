@@ -45,12 +45,15 @@ Physical EEPROM reboot verification and WWVB reception remain pending.
 receiver startup, RTC calendar sync and holdover limits, servo gains, and
 Wi-Fi authentication and retry timing.
 
-**0.3.4-rust-test** ports the P4's fractional alpha-beta updates and guarded
-frequency learning. The learner uses 64 PPS validation samples and waits for
-30 consecutive updates to engage above a 15% mean squared error advantage or
-disengage at 5% or less. Normal transitions slew the correction, and invalid
-PPS or a failed guard clears it. The served-rate correction contributes to
-the advertised NTP uncertainty.
+**0.3.8-rust-test** restores the Pico's fractional alpha-beta frequency
+discipline and guarded learning assist. The P4's 64-edge regression still
+runs on hardware-verified PPS edges and is visible in Time Discipline.
+Its residual and rate estimates serve as diagnostics only. PPS lock,
+served UTC, and the DS3231 rate reference use the previous Pico timing
+path. The last UTC message accepted for a PPS determines precision freshness.
+A receiver message can continue to update coarse calendar time without
+extending an old PPS lock. If the learned UART delivery window goes stale,
+the Pico relearns it and qualifies PPS again.
 
 With the DS3231 32 kHz input enabled, aging trim uses a separate PPS-referenced
 fit with at least six hours of data and at most 0.05 ppm uncertainty. The
@@ -63,7 +66,7 @@ projection agrees with the RTC report count. Long gaps, capture faults, and
 UTC discontinuities start a fresh fit. An aging write requires a fresh,
 qualified GPS reference.
 Builds with 32 kHz explicitly disabled retain SQW-based calibration.
-`/api/health` reports the 32 kHz trim fit and frequency learner statistics.
+`/api/health` reports the 32 kHz trim fit and GNSS frequency regression statistics.
 The Pico still uses SQW for holdover phase. Hardware validation of this
 calibration and servo update is pending.
 
@@ -72,7 +75,7 @@ that accept gzip. The plain HTML remains available for other clients.
 The HTTP workers use larger send queues and allow four seconds for a
 response to complete. Health JSON breaks down `http_errors` into accept,
 request timeout, request I/O, health formatting, response timeout and
-response I/O counters. The L76K is running this build with WWVB support.
+response I/O counters. The L76K hardware was tested with WWVB support.
 See [VALIDATION.md](VALIDATION.md) for the live results.
 
 On **0.3.1-rust-test**, the user confirmed that the PPS-driven LED and display
@@ -137,8 +140,9 @@ The broader C compatibility migration is tracked in
   NMEA fractional seconds and UBX nano metadata do not replace PPS phase.
 - Rising-edge PPS captured by PIO1 SM0 at 100 MHz, including counter wrap and
   pulse-path overhead correction. FIFO stalls/backlogs invalidate the clock.
-- The C integer alpha-beta PPS interval servo, with a five-sample median/MAD
-  outlier gate, 60-sample jitter diagnostics and bounded served-clock phase slew.
+- The Pico fractional alpha-beta PPS servo and guarded learning assist, with a
+  configurable median/MAD interval gate, 60-sample jitter diagnostics and
+  bounded served-clock phase slew. The P4 regression runs for diagnostics.
   GPS lock requires qualified recovery pulses, fresh UTC/PPS pairs and less than
   1 ms residual phase error. Invalid or missing input advertises NTP unsynchronized.
 - UART0 RX timestamps each byte in its interrupt, with FIFO disabled as in C.
@@ -190,8 +194,8 @@ The broader C compatibility migration is tracked in
   pad-observation path and RTC changes is still required.
 - `/api/health` JSON, a local dashboard at `/`, and TM1637 local time display.
   A missing display does not prevent clock/network operation.
-- The same offline geographic timezone database as C: IANA **2026e**, boundaries
-  **2026f**, years **2020–2050**, 301 zones, 73617 points, 1374 rings and 6723
+- The same offline geographic timezone database as C: IANA **2026f**, boundaries
+  **2026f**, years **2020–2050**, 301 zones, 73617 points, 1374 rings and 6721
   transitions. Rust tables are translated from the existing generated const
   data during the host build and remain in flash/XIP. Only the HTTP/display
   presentation code calls timezone lookup. There is no runtime download or TLS.
@@ -219,6 +223,63 @@ settings and hardware source-loss cases are tracked in
 The original C firmware decodes TIM-TP but does not apply quantization correction.
 The LED and display follow captured PPS rather than Wi-Fi link state.
 Timezone names/offsets are presentation only; UTC remains the clock/NTP/RTC basis.
+
+### GNSS constellations
+
+In **GNSS constellations**, check the systems you want and select
+**Save selection**. On the u-blox NEO-F10N, check GPS alone for GPS-only
+operation, or choose among GPS, BeiDou, Galileo, QZSS, SBAS and NavIC. At
+least one of GPS, BeiDou or Galileo must remain enabled. QZSS and NavIC
+require GPS. The Pico sends the selection to receiver RAM with UBX CFG-VALSET
+and shows whether the receiver acknowledged it. The timepulse grid stays
+in UTC. [NEO-F10N integration manual](https://content.u-blox.com/sites/default/files/documents/NEO-F10N_IntegrationManual_UBXDOC-963802114-12193.pdf#page=10)
+
+The L76K exposes GPS, BeiDou and GLONASS. Selecting just GPS sends the
+documented GPS mode. The module handles QZSS internally. The Pico confirms
+UART transmission because PCAS04 has no documented acknowledgement or
+readback. [Quectel L76K protocol specification](https://www.waveshare.net/w/upload/d/dd/Quectel_L76K_GNSS_Protocol_Specification_V1.1.pdf#page=26)
+
+The Pico verifies the selection in the RTC module's AT24C32 EEPROM before
+sending the receiver command. Each receiver variant uses its own pair of
+CRC-protected pages. The newest valid record is applied at startup. Blank
+pages leave the existing receiver setup alone. EEPROM addresses are
+`0x0f00` and `0x0f20` for L76K or `0x0f40` and `0x0f60` for UBX, separate
+from GP18 and WWVB settings. Changing the receiver selection withdraws the
+old GNSS precision reference until fresh UTC/PPS qualify. A qualified RTC
+can continue to serve during reacquisition. Builds using
+`PICO_GPS_CONFIGURE_MODULE=0` keep receiver setup under external control.
+
+### Optional hardware PPS trigger
+
+Build with `PICO_PPS_TRIGGER_GPIO=18` to expose the receiver's raw pulse per
+second (PPS) on GP18, physical header pin 24. The dashboard's **PPS test output**
+card appears when the firmware has a trigger pin. Clear **Enable raw GNSS PPS**
+and select **Save to EEPROM** to stop the output and drive the pin low. With the
+switch enabled, the output waits for the input to be low, then starts at the next
+rising edge. The default build setting of `-1` omits the trigger entirely.
+The build checks the assigned pin against all other uses, including WWVB.
+
+The GNSS receiver's PPS arrives at GP16 in the default wiring. A PIO2 state
+machine reads that pad and drives GP18 high on the rising edge and low on the
+falling edge. The output preserves the receiver's pulse polarity and width,
+subject to the fixed hardware sampling and output delay. It runs independently
+of Wi-Fi, HTTP, and executor scheduling. Use a shared ground with a scope or
+logic analyzer, or a series resistor with an external LED. GP18 uses 3.3 V logic.
+
+The pulse is an electrical indicator of receiver activity. It carries no UTC
+timestamp or quality flag and follows any pulse the receiver emits before time
+qualification. When the receiver stops pulsing, PIO produces no replacement
+pulses during holdover. The onboard CYW43 LED and TM1637 colon continue to
+indicate UTC second parity and clock source. The RP2350 PIO inputs see the PPS
+pad while PIO1 owns timestamp capture. [RP2350 datasheet](https://pip-assets.raspberrypi.com/categories/1214-rp2350/documents/RP-008373-DS-4-rp2350-datasheet.pdf#page=20)
+
+The switch uses two CRC-protected records in the DS3231 board's AT24C32 EEPROM
+at offsets `0x0f80` and `0x0fa0`, separate from the WWVB schedule. The controller
+reads the record back before applying a change or confirming the save. Repeating
+a saved value verifies the existing record without rewriting it. The pin starts
+low until EEPROM restore succeeds. Blank pages default to enabled for a
+trigger-capable build. If the EEPROM cannot be read or both records fail
+validation, the pin remains off until a setting is verified.
 
 ## Default wiring
 
@@ -253,12 +314,17 @@ L76K normally starts at 9600 baud and switches to 115200. UBX normally opens at
 `PICO_GPS_UART_BOOT_BAUD` for the L76K startup rate and
 `PICO_GPS_CONFIGURE_MODULE=0` to use a preconfigured receiver at the operating
 baud. UBX startup commands select messages and preserve the receiver baud.
+The C setting `PICO_GPS_NMEA_TIME_OFFSET_SEC` defaults to zero and applies a
+signed whole-second UTC epoch correction to either receiver before PPS
+association. Display timezone settings are separate.
 
 ### Deployment tuning
 
 | Setting | Default |
 | --- | --- |
 | `PICO_PPS_AB_ALPHA_SHIFT` / `PICO_PPS_AB_BETA_SHIFT` | 3 / 6 |
+| `PICO_PPS_PRESENT_TIMEOUT_US` / `PICO_GPS_HOLDOVER_TIMEOUT_MS` | 1500000 µs / 10000 ms |
+| `PICO_RTC_SQW_PRESENT_TIMEOUT_US` / `PICO_GNSS_RECOVERY_GOOD_PULSES` | 2500000 µs / 4 |
 | `PICO_RTC_HOLDOVER_MAX_DURATION_S` / `PICO_RTC_HOLDOVER_MAX_ERROR_NS` / `PICO_RTC_HOLDOVER_MARGIN_NS` | 86400 s / 100000000 ns / 2000000 ns |
 | `PICO_RTC_SYNC_INTERVAL_MS` / `PICO_RTC_SYNC_EXTENDED_MS` / `PICO_RTC_SYNC_FORCE_SET_SEC` | 1000 ms / 1000 ms / 5 s |
 | `PICO_WIFI_CONNECT_TIMEOUT_MS` / `PICO_WIFI_RETRY_MIN_MS` / `PICO_WIFI_RETRY_MAX_MS` | 30000 ms / 30000 ms / 600000 ms |

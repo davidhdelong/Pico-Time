@@ -3801,13 +3801,40 @@ static const char http_dashboard[] =
     "Settings reset on reboot.</p></section>"
 #endif
 #endif
+#if PPS_TRIGGER_UI
+    "<section id=gnsspanel hidden><h2>GNSS constellations</h2>"
+    "<form id=gnssform><fieldset id=gnssfields style='border:0;padding:0;margin:0'>"
+    "<label><input type=checkbox id=gnss1> GPS</label><br><label><input type=checkbox id=gnss2> BeiDou</label><br>"
+#if GPS_PROTOCOL_UBX
+    "<label><input type=checkbox id=gnss8> Galileo</label><br><label><input type=checkbox id=gnss16> QZSS</label><br>"
+    "<label><input type=checkbox id=gnss32> SBAS</label><br><label><input type=checkbox id=gnss64> NavIC</label>"
+    "<p class=note>QZSS and NavIC require GPS. Changing the selection can briefly interrupt PPS lock.</p>"
+#else
+    "<label><input type=checkbox id=gnss4> GLONASS</label>"
+    "<p class=note>L76K manages QZSS automatically and does not report a configuration acknowledgement.</p>"
+#endif
+    "<button type=submit>Save selection</button> <span id=gnsssave role=status></span></fieldset></form>"
+    "<p id=gnssstate role=status>Reading receiver settings…</p></section>"
+    "<section id=triggerpanel hidden><h2>PPS test output</h2>"
+    "<form id=triggerform><label><input id=triggercheck type=checkbox> Enable raw GNSS PPS on <span id=triggerpin></span></label>"
+    "<p><button id=triggerapply type=submit>Save to EEPROM</button> <span id=triggersave role=status></span></p></form>"
+    "<p id=triggerstate role=status></p>"
+    "<p class=note>Mirrors the receiver pulse for a scope or external LED. Disabled drives the pin low.</p></section>"
+#endif
     "<section><h2>RTC / holdover</h2><dl><dt>RTC state</dt><dd id=rtc>-</dd><dt>SQW reference</dt><dd id=sqw>-</dd><dt>SQW offset from GPS</dt><dd id=phase>-</dd><dt>32 kHz reference</dt><dd id=rtc_32k>-</dd><dt>Holdover age</dt><dd id=rtc_age>-</dd><dt>Holdover uncertainty</dt><dd id=rtc_error>-</dd></dl><p class=note id=phase_note>Waiting for a qualified phase mapping.</p></section>"
     "</div><details><summary>Timing diagnostics</summary><div class=grid>"
 #if GPS_PROTOCOL_UBX
     "<section><h2>UBX Satellites</h2><dl><dt>Visible / used</dt><dd id=ubxsats>-</dd><dt>GPS</dt><dd id=ubxgps>-</dd><dt>Galileo</dt><dd id=ubxgal>-</dd><dt>BeiDou</dt><dd id=ubxbds>-</dd><dt>GLONASS</dt><dd id=ubxglo>-</dd><dt>QZSS</dt><dd id=ubxqzss>-</dd><dt>SBAS</dt><dd id=ubxsbas>-</dd></dl></section>"
 #endif
     "<section><h2>PPS capture</h2><dl><dt>Accuracy mode</dt><dd id=accuracy>-</dd><dt>GNSS message age</dt><dd id=rmc>-</dd><dt>Association window</dt><dd id=window>-</dd><dt>Period error</dt><dd id=period_error>-</dd><dt>Jitter RMS</dt><dd id=jitter_ns>-</dd><dt>Jitter samples</dt><dd id=jitter_samples>-</dd></dl></section>"
-    "<section><h2>Time Discipline</h2><dl><dt>Servo mode</dt><dd id=disc_mode>-</dd><dt>Servo state</dt><dd id=disc_valid>-</dd><dt>Period</dt><dd id=ab_period>-</dd><dt>Frequency estimate</dt><dd id=ab_rate>-</dd><dt>Servo innovation</dt><dd id=ab_innovation>-</dd><dt>Median interval</dt><dd id=ab_median>-</dd><dt>MAD</dt><dd id=ab_mad>-</dd><dt>Reject threshold</dt><dd id=ab_threshold>-</dd><dt>Rejected samples</dt><dd id=ab_rejected>-</dd><dt>Alpha / Beta</dt><dd id=ab_gains>-</dd></dl></section>"
+    "<section><h2>Time Discipline</h2><dl><dt>Servo mode</dt><dd id=disc_mode>-</dd><dt>Servo state</dt><dd id=disc_valid>-</dd><dt>Period</dt><dd id=ab_period>-</dd><dt>Frequency estimate</dt><dd id=ab_rate>-</dd><dt>Servo innovation</dt><dd id=ab_innovation>-</dd><dt>Median interval</dt><dd id=ab_median>-</dd><dt>MAD</dt><dd id=ab_mad>-</dd><dt>Reject threshold</dt><dd id=ab_threshold>-</dd><dt>Rejected samples</dt><dd id=ab_rejected>-</dd>"
+#if PPS_TRIGGER_UI
+    "<dt>Frequency source</dt><dd id=reg_source>-</dd><dt>Fit edges</dt><dd id=reg_edges>-</dd>"
+    "<dt>Regression residual scatter</dt><dd id=reg_residual>-</dd><dt>Regression rate uncertainty</dt><dd id=reg_rate>-</dd>"
+#else
+    "<dt>Alpha / Beta</dt><dd id=ab_gains>-</dd>"
+#endif
+    "</dl></section>"
     "<section><h2>RTC calibration</h2><dl><dt>Calibration</dt><dd id=rtc_calibration>-</dd><dt>Observation history</dt><dd id=rtc_learning>-</dd><dt>Frequency trim</dt><dd id=rtc_aging>-</dd><dt>Residual frequency</dt><dd id=rtc_frequency>-</dd><dt>Phase jitter</dt><dd id=rtc_jitter>-</dd><dt>Temperature</dt><dd id=rtc_temperature>-</dd><dt>Calendar writes / boot</dt><dd id=rtc_writes>-</dd><dt>Oscillator stopped at boot</dt><dd id=rtc_osf>-</dd></dl><p class=note>Trim changes rate; SQW offset is compensated in software. Qualification of 32 kHz is separate from aging calibration.</p></section>"
     "<section><h2>NTP uncertainty</h2><dl><dt>Source</dt><dd id=disp_source>-</dd><dt>Base / handoff</dt><dd id=disp_base>-</dd><dt>Interval residual</dt><dd id=disp_phase>-</dd><dt>Frequency / age</dt><dd id=disp_growth>-</dd><dt>Margin</dt><dd id=disp_margin>-</dd><dt>Output slew</dt><dd id=disp_slew>-</dd><dt>Clock total</dt><dd id=disp_total>-</dd><dt>Wire (rounded up)</dt><dd id=disp_wire>-</dd></dl></section>"
     "<section><h2>PPS timestamp placement</h2><dl><dt>Observation window</dt><dd id=pps_window>-</dd><dt>Timestamp offset</dt><dd id=pps_offset>-</dd></dl><p class=note>Window: time between observed low and high pin levels. Offset: reconstructed timestamp minus window midpoint; positive means later. Midpoint is an estimate, not the exact edge. A narrow window with a large offset suggests timestamp displacement; a wide window limits what we can conclude. Available for the active GPS/PPS source only.</p></section>"
@@ -3846,9 +3873,54 @@ static const char http_dashboard[] =
     "v('wwvbsave','Applied');tick()}catch(e){v('wwvbsave','Could not confirm settings. Reload to check.')}"
     "finally{clearTimeout(timeout);wwvbSaving=false;$('wwvbedit').disabled=false}};"
 #endif
+#if PPS_TRIGGER_UI
+    "const gnssBits=[1,2,4,8,16,32,64].filter(bit=>$('gnss'+bit));"
+    "let gnssBusy=false,gnssEdited=false;"
+    "const gnssStates={STARTING:'Reading receiver settings…',RECEIVER_DEFAULT:'Using existing receiver settings',"
+    "APPLYING:'Applying saved selection…',RECEIVER_CONFIRMED:'Receiver confirmed the saved selection',"
+    "COMMAND_SENT:'Saved selection sent to receiver',RECEIVER_UNCONFIRMED:'Saved selection could not be confirmed by receiver',"
+    "EEPROM_UNAVAILABLE:'EEPROM setting unavailable'};"
+    "function renderGnss(d){if(!d.gnss_configurable)return;$('gnsspanel').hidden=false;if(gnssBusy)return;"
+    "const mask=d.gnss_saved_mask||"
+#if GPS_PROTOCOL_UBX
+    "43;"
+#else
+    "3;"
+#endif
+    "if(!gnssEdited)for(const bit of gnssBits)$('gnss'+bit).checked=!!(mask&bit);"
+    "v('gnssstate',gnssStates[d.gnss_config_status]);}"
+    "for(const bit of gnssBits)$('gnss'+bit).onchange=()=>{gnssEdited=true;v('gnsssave','Unsaved');};"
+    "$('gnssform').onsubmit=async e=>{e.preventDefault();if(gnssBusy)return;"
+    "const mask=gnssBits.reduce((m,bit)=>m|($('gnss'+bit).checked?bit:0),0);"
+    "if(!(mask&15)){v('gnsssave','Select at least one navigation constellation');return;}"
+    "if((mask&80)&&!(mask&1)){v('gnsssave','QZSS and NavIC require GPS');return;}"
+    "const ac=new AbortController(),timeout=setTimeout(()=>ac.abort(),12000);"
+    "gnssBusy=$('gnssfields').disabled=true;v('gnsssave','Saving…');"
+    "try{const r=await fetch('/api/gnss/'+mask,{method:'PUT',cache:'no-store',signal:ac.signal});"
+    "v('gnsssave',(await r.text()).trim());if(r.ok||r.status===502)gnssEdited=false;}"
+    "catch(e){v('gnsssave','Save could not be confirmed');}"
+    "finally{clearTimeout(timeout);gnssBusy=$('gnssfields').disabled=false;}};"
+    "let triggerBusy=false,triggerEdited=false;"
+    "function triggerRender(d){if(!(d.pps_trigger_gpio>=0))return;$('triggerpanel').hidden=false;"
+    "v('triggerpin','GP'+d.pps_trigger_gpio);if(triggerBusy)return;"
+    "if(!triggerEdited)$('triggercheck').checked=d.pps_trigger_enabled===true;"
+    "v('triggerstate',!d.pps_trigger_ready?'Output off · EEPROM setting unavailable':d.pps_trigger_enabled?'Output enabled':'Output disabled');}"
+    "$('triggercheck').onchange=()=>{triggerEdited=true;v('triggersave','Unsaved');};"
+    "$('triggerform').onsubmit=async e=>{e.preventDefault();if(triggerBusy)return;triggerBusy=true;"
+    "const checked=$('triggercheck').checked,ac=new AbortController(),timeout=setTimeout(()=>ac.abort(),5000);"
+    "$('triggerapply').disabled=$('triggercheck').disabled=true;v('triggersave','Saving…');"
+    "try{const r=await fetch('/api/pps-trigger/'+(checked?1:0),{method:'PUT',cache:'no-store',signal:ac.signal});"
+    "await r.text();if(!r.ok)throw Error('Save failed');triggerEdited=false;v('triggersave','Saved and verified');"
+    "v('triggerstate',checked?'Output enabled':'Output disabled');}"
+    "catch(e){v('triggersave','Save could not be confirmed');}"
+    "finally{clearTimeout(timeout);triggerBusy=false;$('triggerapply').disabled=$('triggercheck').disabled=false;}};"
+#endif
     "async function tick(){if(tickBusy||document.hidden)return;tickBusy=true;const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),5000);try{const r=await fetch('/api/health',{cache:'no-store',signal:ac.signal});if(!r.ok)throw Error('HTTP '+r.status);let d=await r.json();if(!Number.isFinite(d.unix)||!Number.isFinite(d.sntp_stratum))throw Error('Invalid health snapshot');if(document.hidden)return;lastSuccess=Date.now();failures=0;document.body.className='';"
 #if WWVB_ENABLE
     "wwvbRender(d);"
+#endif
+#if PPS_TRIGGER_UI
+    "triggerRender(d);renderGnss(d);"
 #endif
     "const locked=d.sntp_stratum===1&&d.clock_uncertainty_valid,holdover=d.sntp_stratum===2&&d.clock_uncertainty_valid;$('status').className='sub '+(locked?'good':'warn');"
     "v('status',locked?'GPS disciplined / UTC synchronized':holdover?'RTC holdover / GPS precision unavailable':'Unqualified time / do not use as a precision reference');v('freshness','Live snapshot');"
@@ -3864,9 +3936,16 @@ static const char http_dashboard[] =
     "v('pos',d.lat_ok&&d.lon_ok?d.lat.toFixed(5)+', '+d.lon.toFixed(5):'-');v('pps',d.pps?'Present':'Absent');"
     "v('tzmode',d.timezone_mode);v('tzname',d.timezone_name);v('localtime',d.local_time);v('tzsource',d.timezone_source);v('tzoffset',d.timezone_offset_text);v('tzdst',d.timezone_is_dst?'Active':'No');v('tzcandidate',d.timezone_candidate+' ('+d.timezone_candidate_count+')');v('tzrules',d.timezone_rules_out_of_range?'Out of range':'OK');v('tzdata',d.timezone_data_version+' '+d.timezone_data_start_year+'-'+d.timezone_data_end_year);"
     "v('tzboundary',d.timezone_boundary_version);v('accuracy',d.accuracy_mode?'Active':'Inactive');v('rmc',d.rmc_age_ms>=0?d.rmc_age_ms+' ms':'-');v('window',d.rmc_pps_window_us+' us');v('period_error',(d.pps_period_error_ns>=0?'+':'')+d.pps_period_error_ns+' ns');v('jitter_ns',d.pps_jitter_rms_ns+' ns');v('jitter_samples',d.pps_jitter_samples);"
-    "v('disc_mode',d.discipline_mode);v('disc_valid',d.ab_servo_valid?'Valid':'Not initialized');v('ab_period',d.ab_period_ns+' ns');v('ab_rate',d.ab_rate_ns_per_sec+' ns/s');v('ab_innovation',d.ab_innovation_ns+' ns');v('ab_median',d.ab_median_ns+' ns');v('ab_mad',d.ab_mad_ns+' ns');v('ab_threshold',d.ab_outlier_threshold_ns+' ns');v('ab_rejected',d.ab_rejected);v('ab_gains',(1<<d.ab_alpha_shift)+' / '+(1<<d.ab_beta_shift));"
+    "v('disc_mode',d.discipline_mode);v('disc_valid',d.ab_servo_valid?'Valid':'Not initialized');v('ab_period',d.ab_period_ns+' ns');v('ab_rate',d.ab_rate_ns_per_sec+' ns/s');v('ab_innovation',d.ab_innovation_ns+' ns');v('ab_median',d.ab_median_ns+' ns');v('ab_mad',d.ab_mad_ns+' ns');v('ab_threshold',d.ab_outlier_threshold_ns+' ns');v('ab_rejected',d.ab_rejected);"
     "v('rtc',d.rtc_state+(d.rtc_status?'':' / fault'));v('sqw',d.rtc_sqw_time?'Qualified':d.rtc_sqw?'Learning':'Absent');"
     "v('phase',d.rtc_sqw_time?(d.rtc_phase_offset_ns/1e6).toFixed(3)+' ms':'Unqualified');v('phase_note',d.rtc_sqw_time?'SQW offset is compensated in software; it is not the NTP time error.':'Waiting for a qualified phase mapping.');v('ip',d.ip);v('wifi',d.wifi_link?'Connected':'Offline');"
+#if PPS_TRIGGER_UI
+    "v('reg_source',d.frequency_source);v('reg_edges',d.regression_fit_samples);"
+    "v('reg_residual',d.regression_residual_sigma_ns==null?'Unavailable':d.regression_residual_sigma_ns+' ns');"
+    "v('reg_rate',d.regression_rate_sigma_ppb==null?'Unavailable':d.regression_rate_sigma_ppb+' ppb');"
+#else
+    "v('ab_gains',(1<<d.ab_alpha_shift)+' / '+(1<<d.ab_beta_shift));"
+#endif
     "v('rtc_jitter',(d.rtc_phase_jitter_ns/1000).toFixed(1)+' us');v('rtc_frequency',d.rtc_frequency_valid?d.rtc_frequency_error_ppm.toFixed(3)+' ppm':'Learning');v('rtc_aging',d.rtc_aging_valid?d.rtc_aging+' / '+(d.rtc_aging_enabled?'automatic':'fixed'):'Unread');v('rtc_calibration',d.rtc_calibration_status);v('rtc_learning',(d.rtc_calibration_observed_s/3600).toFixed(1)+' / '+(d.rtc_calibration_required_s/3600).toFixed(1)+' h');v('rtc_writes',d.rtc_calendar_write_count);v('rtc_temperature',d.rtc_temperature_valid?d.rtc_temperature_c.toFixed(2)+' C':'Unavailable');v('rtc_age',d.rtc_holdover_active?d.rtc_holdover_age_s+' s':'Not active');v('rtc_error',d.rtc_holdover_active?(d.rtc_estimated_error_ns/1e6).toFixed(2)+' ms':'Not in holdover');v('rtc_32k',!d.rtc_32k_enabled?'Disabled':d.rtc_32k_valid?'Qualified / '+d.rtc_32k_frequency_error_ppm.toFixed(3)+' ppm':'Learning / '+d.rtc_32k_sample_count+' accepted');v('rtc_osf',d.rtc_osf_boot_read?(d.rtc_osf_at_boot?'Yes':'No'):'Unread');"
     "if(d.rtc_32k_enabled&&!d.rtc_32k_valid&&(d.rtc_32k_age_ms<0||d.rtc_32k_age_ms>2500))v('rtc_32k','No signal');"
     "v('rssi',d.wifi_rssi+' dBm');v('uptime',Math.floor(d.uptime_s/86400)+'d '+Math.floor(d.uptime_s%86400/3600)+'h '+Math.floor(d.uptime_s%3600/60)+'m');v('version',d.version);v('build',d.build);"

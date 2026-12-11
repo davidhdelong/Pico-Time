@@ -300,6 +300,40 @@ class PresentationConfigurationTests(unittest.TestCase):
             with self.subTest(address=bad), self.assertRaises(ValueError):
                 self.render(PICO_WWVB_EEPROM_ADDR=bad)
 
+    def test_hardware_pps_trigger_requires_an_unused_header_pin(self):
+        self.assertIn('None::<embassy_rp::Peri<embassy_rp::peripherals::PIN_18>>', self.render())
+        output = self.render(PICO_PPS_TRIGGER_GPIO='18', PICO_GPS_PPS_PIN='19')
+        self.assertIn('const GPS_PPS_GPIO: u8 = 19;', output)
+        self.assertIn('Some($p.PIN_18)', output)
+        for pin in ('0', '4', '14', '16', '17', '22', '23', '29', '-2', 'invalid'):
+            with self.subTest(pin=pin), self.assertRaises(ValueError):
+                self.render(PICO_PPS_TRIGGER_GPIO=pin)
+        with self.assertRaisesRegex(ValueError, 'conflicts'):
+            self.render(PICO_PPS_TRIGGER_GPIO='21', CARGO_FEATURE_WWVB='1')
+
+    def test_receiver_utc_epoch_correction_matches_c_for_both_variants(self):
+        for variant in ({}, {'CARGO_FEATURE_UBX': '1'}):
+            self.assertIn('GPS_NMEA_TIME_OFFSET_SEC: i64 = 0;', self.render(**variant))
+            self.assertIn('GPS_NMEA_TIME_OFFSET_SEC: i64 = -1;',
+                          self.render(PICO_GPS_NMEA_TIME_OFFSET_SEC='-1', **variant))
+        for bad in ('1.5', '2147483648', '-2147483649', '1 + 2'):
+            with self.subTest(offset=bad), self.assertRaises(ValueError):
+                self.render(PICO_GPS_NMEA_TIME_OFFSET_SEC=bad)
+
+    def test_reference_timeout_and_recovery_controls(self):
+        settings = {
+            'PPS_PRESENT_TIMEOUT_US': ('1500000', '1400000', 'u64'),
+            'GPS_HOLDOVER_TIMEOUT_MS': ('10000', '12500', 'u64'),
+            'RTC_SQW_PRESENT_TIMEOUT_US': ('2500000', '3500000', 'u64'),
+            'GNSS_RECOVERY_GOOD_PULSES': ('4', '7', 'u32'),
+        }
+        for name, (default, custom, ty) in settings.items():
+            with self.subTest(option=name):
+                self.assertIn(f'{name}: {ty} = {default};', self.render())
+                self.assertIn(f'{name}: {ty} = {custom};', self.render(**{'PICO_'+name: custom}))
+                with self.assertRaises(ValueError):
+                    self.render(**{'PICO_'+name: '0'})
+
     def test_timing_and_display_pin_overrides_preserve_unique_ownership(self):
         output = self.render(CARGO_FEATURE_WWVB='1', PICO_WWVB_GPIO='16',
                              PICO_GPS_PPS_PIN='8', PICO_RTC_SQW_PIN='27',

@@ -14,10 +14,10 @@ source = pathlib.Path("main.c").read_text()
 dashboard = source.split("static const char http_dashboard[] =", 1)[1].split(
     "static int rtc_append_health_json", 1
 )[0]
-for variant, (wwvb, holdover_ui) in product((0, 1), ((0, 0), (1, 0), (1, 1))):
+for variant, (wwvb, holdover_ui), trigger_ui in product((0, 1), ((0, 0), (1, 0), (1, 1)), (0, 1)):
     preprocessed = subprocess.run(
         ["cc", "-E", "-P", "-x", "c", f"-DGPS_PROTOCOL_UBX={variant}", f"-DWWVB_ENABLE={wwvb}",
-         f"-DWWVB_RTC_HOLDOVER_UI={holdover_ui}", "-"],
+         f"-DWWVB_RTC_HOLDOVER_UI={holdover_ui}", f"-DPPS_TRIGGER_UI={trigger_ui}", "-"],
         input=dashboard, text=True, capture_output=True, check=True,
     ).stdout
     html = "".join(ast.literal_eval(s) for s in re.findall(r'"(?:[^"\\]|\\.)*"', preprocessed))
@@ -25,7 +25,7 @@ for variant, (wwvb, holdover_ui) in product((0, 1), ((0, 0), (1, 0), (1, 1))):
     ids = [a or b for a, b in ids]
     assert len(ids) == len(set(ids)), "duplicate DOM IDs"
     script = html.split("<script>", 1)[1].split("</script>", 1)[0]
-    bound_ids = set(re.findall(r"(?:v|\$)\('([^']+)'", script))
+    bound_ids = set(re.findall(r"(?:v|\$)\('([^']+)'(?=[,)])", script))
     assert bound_ids <= set(ids), f"missing DOM elements: {bound_ids-set(ids)}"
     assert "Rephases" not in html
     assert "Leap Data" not in html and "d.leap_" not in script
@@ -48,6 +48,9 @@ for variant, (wwvb, holdover_ui) in product((0, 1), ((0, 0), (1, 0), (1, 1))):
                         wwvb_status=0, timezone_name="America/Chicago")
         if holdover_ui:
             data.update(wwvb_holdover=True)
+        if trigger_ui:
+            data.update(pps_trigger_gpio=18, pps_trigger_ready=True, pps_trigger_enabled=True,
+                        gnss_configurable=True, gnss_saved_mask=1, gnss_config_status="RECEIVER_CONFIRMED")
         program = "const ids=" + json.dumps(ids) + ";\n"
         program += "const data=" + json.dumps(data) + ";\n"
         program += r"""
@@ -55,10 +58,10 @@ const assert=require('node:assert/strict');
 const elements=Object.fromEntries(ids.map(id=>[id,{textContent:'-',className:''}]));
 const events={};
 const document={hidden:false,body:{className:'stale'},getElementById:id=>elements[id],addEventListener:(n,f)=>events[n]=f};
-let fetchCount=0,fetchMode='ok',wwvbRequest=null;
+let fetchCount=0,fetchMode='ok',putRequest=null;
 const fetch=async(url,opts)=>{if(opts?.method==='PUT'){
-  wwvbRequest=url;
-  return {ok:true,text:async()=>''};
+  putRequest=url;
+  return {ok:fetchMode!=='save-error',text:async()=>''};
 }fetchCount++;if(fetchMode==='network')throw Error('offline');return {ok:fetchMode!=='http',status:503,json:async()=>{if(fetchMode==='json')throw Error('bad JSON');return new Proxy(data,{get:(o,k)=>k in o?o[k]:0})}}};
 const scheduled=[];
 const setTimeout=(fn,ms)=>{if(ms>=2000){scheduled.push(ms);return 0}return global.setTimeout(fn,ms)};
@@ -76,20 +79,58 @@ setTimeout(async()=>{
     elements.wwvbstart.value='22:00';
     elements.wwvbstop.value='06:00';
     await elements.wwvbform.onsubmit({preventDefault(){}});
-    assert.equal(wwvbRequest,elements.wwvbholdover?'/api/wwvb/1/22:00/06:00/1':'/api/wwvb/1/22:00/06:00');
+    assert.equal(putRequest,elements.wwvbholdover?'/api/wwvb/1/22:00/06:00/1':'/api/wwvb/1/22:00/06:00');
     if(elements.wwvbholdover){
       assert.equal(elements.wwvbholdover.checked,true);
       data.wwvb_status=7;await tick();
       assert.equal(elements.wwvbstatus.textContent,'Broadcasting in RTC holdover');
       elements.wwvbholdover.checked=false;
       await elements.wwvbform.onsubmit({preventDefault(){}});
-      assert.equal(wwvbRequest,'/api/wwvb/1/22:00/06:00/0');
+      assert.equal(putRequest,'/api/wwvb/1/22:00/06:00/0');
     }
     assert.equal(elements.wwvbsave.textContent,'Applied');
     data.wwvb_enabled=true;data.wwvb_status=5;
     await tick();
     assert.equal(elements.wwvbstatus.textContent,'Broadcasting');
     assert.equal(elements.wwvbstart.value,'22:00');
+  }
+  if(elements.gnsspanel){
+    assert.equal(elements.gnsspanel.hidden,false);
+    assert.equal(elements.gnss1.checked,true);
+    assert.equal(elements.gnss2.checked,false);
+    assert.equal(elements.gnssstate.textContent,'Receiver confirmed the saved selection');
+    elements.gnss1.checked=false;
+    elements.gnss1.onchange();
+    await tick();
+    assert.equal(elements.gnss1.checked,false);
+    putRequest=null;
+    await elements.gnssform.onsubmit({preventDefault(){}});
+    assert.equal(putRequest,null);
+    assert.equal(elements.gnsssave.textContent,'Select at least one navigation constellation');
+    elements.gnss2.checked=true;
+    await elements.gnssform.onsubmit({preventDefault(){}});
+    assert.equal(putRequest,'/api/gnss/2');
+  }
+  if(elements.triggerpanel){
+    assert.equal(elements.triggerpanel.hidden,false);
+    assert.equal(elements.triggerpin.textContent,'GP18');
+    assert.equal(elements.triggercheck.checked,true);
+    elements.triggercheck.checked=false;
+    elements.triggercheck.onchange();
+    await tick();
+    assert.equal(elements.triggercheck.checked,false);
+    await elements.triggerform.onsubmit({preventDefault(){}});
+    assert.equal(putRequest,'/api/pps-trigger/0');
+    assert.equal(elements.triggersave.textContent,'Saved and verified');
+    assert.equal(elements.triggerstate.textContent,'Output disabled');
+    data.pps_trigger_enabled=false;await tick();
+    elements.triggercheck.checked=true;elements.triggercheck.onchange();
+    fetchMode='save-error';
+    await elements.triggerform.onsubmit({preventDefault(){}});
+    assert.equal(putRequest,'/api/pps-trigger/1');
+    assert.equal(elements.triggersave.textContent,'Save could not be confirmed');
+    assert.equal(elements.triggerstate.textContent,'Output disabled');
+    fetchMode='ok';
   }
   assert.equal(elements.disp_source.textContent,'GPS ');
   assert.equal(elements.disp_base.textContent,'5.0 us');

@@ -158,6 +158,7 @@ pub enum Event {
     Pvt(NavPvt),
     Satellites(NavSat),
     TimePulse(TimTp),
+    Ack { accepted: bool, class: u8, id: u8 },
     Other(u8, u8, u16),
 }
 pub fn decode(class: u8, id: u8, p: &[u8]) -> Event {
@@ -165,6 +166,11 @@ pub fn decode(class: u8, id: u8, p: &[u8]) -> Event {
         (1, 7) => NavPvt::decode(p).map(Event::Pvt),
         (1, 0x35) => NavSat::decode(p).map(Event::Satellites),
         (0x0d, 1) => TimTp::decode(p).map(Event::TimePulse),
+        (5, 0 | 1) if p.len() == 2 => Some(Event::Ack {
+            accepted: id == 1,
+            class: p[0],
+            id: p[1],
+        }),
         _ => None,
     }
     .unwrap_or(Event::Other(class, id, p.len() as u16))

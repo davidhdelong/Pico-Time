@@ -4,6 +4,7 @@
 mod bridge;
 mod broadcast;
 mod display;
+mod gnss_config;
 mod gps_uart;
 mod http_request;
 mod mailbox;
@@ -12,6 +13,9 @@ mod pps_dma;
 mod pps_dma_config;
 mod pps_dma_ring;
 mod pps_program;
+mod eeprom;
+mod pps_trigger;
+mod trigger_control;
 mod sqw_irq;
 mod status;
 mod usb;
@@ -26,7 +30,7 @@ use embassy_rp::{
     bind_interrupts, dma,
     gpio::{Input, Level, Output, Pull},
     i2c,
-    peripherals::{DMA_CH0, I2C0, I2C1, PIO0, PIO1},
+    peripherals::{DMA_CH0, I2C0, I2C1, PIO0, PIO1, PIO2},
     pio::{self, program::pio_asm, Config as PioConfig, Pio, StateMachine},
     uart::Config as UartConfig,
 };
@@ -40,10 +44,11 @@ use embedded_hal_async::i2c::I2c as _;
 use gps_uart::TimestampedUart;
 use pico_time_core::{
     trim32k::{ResetReason, Trim32k},
-    clock::{pio_elapsed, pio_first},
-    edge_observer::RisingEdgeObserver,
     frequency_learning::Learner,
+    clock::{pio_elapsed, pio_first, ReferencePolicy},
+    edge_observer::RisingEdgeObserver,
     gnss::{self, Ubx},
+    message_phase::MessagePhase,
     rtc, timezone_policy, timing, ubx,
 };
 use static_cell::StaticCell;
@@ -71,6 +76,13 @@ static LEARNER: Mutex<ThreadModeRawMutex, RefCell<Learner>> =
     Mutex::new(RefCell::new(Learner::new()));
 static RTC_TRIM: Mutex<ThreadModeRawMutex, RefCell<Trim32k>> =
     Mutex::new(RefCell::new(Trim32k::new()));
+
+const REFERENCE_POLICY: ReferencePolicy = ReferencePolicy {
+    pps_timeout_ns: PPS_PRESENT_TIMEOUT_US * 1_000,
+    gps_message_timeout_ns: GPS_HOLDOVER_TIMEOUT_MS * 1_000_000,
+    sqw_timeout_ns: RTC_SQW_PRESENT_TIMEOUT_US * 1_000,
+    recovery_good_pulses: GNSS_RECOVERY_GOOD_PULSES,
+};
 
 fn reset_trim(s: &mut State, reason: ResetReason) {
     RTC_TRIM.lock(|trim| {
@@ -153,6 +165,7 @@ async fn timing_heartbeat(mut reports: mailbox::Subscriber<'static, bridge::Coun
 bind_interrupts!(struct Irqs {
     PIO0_IRQ_0 => pio::InterruptHandler<PIO0>;
     PIO1_IRQ_0 => pio::InterruptHandler<PIO1>;
+    PIO2_IRQ_0 => pio::InterruptHandler<PIO2>;
     DMA_IRQ_0 => dma::InterruptHandler<DMA_CH0>;
     I2C0_IRQ => i2c::InterruptHandler<I2C0>;
     I2C1_IRQ => i2c::InterruptHandler<I2C1>;
@@ -227,7 +240,9 @@ async fn pps_task(
             };
             let observed = now_ns();
             state(|s| s.pps_dma_captures = s.pps_dma_captures.saturating_add(1));
-            if last_observed != 0 && observed.saturating_sub(last_observed) > 1_500_000_000 {
+            if last_observed != 0
+                && observed.saturating_sub(last_observed) > REFERENCE_POLICY.pps_timeout_ns
+            {
                 capture_fault("CAPTURE_GAP", false);
                 break;
             }
@@ -345,12 +360,25 @@ async fn sqw_task(mut capture: sqw_irq::Capture) {
     }
 }
 
-async fn nmea_send(uart: &mut TimestampedUart, body: &str) {
+async fn nmea_send(uart: &mut TimestampedUart, body: &str) -> bool {
     let mut text = heapless::String::<128>::new();
     let checksum = body.bytes().fold(0, |a, b| a ^ b);
     let _ = write!(text, "${body}*{checksum:02X}\r\n");
-    let _ = uart.write_all(text.as_bytes()).await;
-    let _ = uart.flush().await;
+    uart.write_all(text.as_bytes()).await.is_ok() && uart.flush().await.is_ok()
+}
+
+async fn ubx_send(uart: &mut TimestampedUart, class: u8, id: u8, payload: &[u8]) -> bool {
+    let mut frame = heapless::Vec::<u8, 48>::new();
+    assert!(payload.len() <= frame.capacity() - 8);
+    frame.extend_from_slice(&[0xb5, 0x62, class, id, payload.len() as u8, 0]).unwrap();
+    frame.extend_from_slice(payload).unwrap();
+    let (mut a, mut b) = (0u8, 0u8);
+    for &byte in &frame[2..] {
+        a = a.wrapping_add(byte);
+        b = b.wrapping_add(a);
+    }
+    frame.extend_from_slice(&[a, b]).unwrap();
+    uart.write_all(&frame).await.is_ok() && uart.flush().await.is_ok()
 }
 
 async fn ubx_enable(uart: &mut TimestampedUart) {
@@ -363,23 +391,14 @@ async fn ubx_enable(uart: &mut TimestampedUart) {
         &[0, 1, 0, 0, 0x07, 0x00, 0x91, 0x20, 1][..],
     ] {
         let id = if payload.len() == 8 { 1 } else { 0x8a };
-        let mut frame = heapless::Vec::<u8, 32>::new();
-        let _ = frame.extend_from_slice(&[0xb5, 0x62, 6, id, payload.len() as u8, 0]);
-        let _ = frame.extend_from_slice(payload);
-        let (mut a, mut b) = (0u8, 0u8);
-        for &c in &frame[2..] {
-            a = a.wrapping_add(c);
-            b = b.wrapping_add(a);
-        }
-        let _ = frame.extend_from_slice(&[a, b]);
-        let _ = uart.write_all(&frame).await;
-        let _ = uart.flush().await;
+        ubx_send(uart, 6, id, payload).await;
         Timer::after_millis(100).await;
     }
 }
 
 #[embassy_executor::task]
-async fn gnss_task(mut uart: TimestampedUart) {
+async fn gnss_task(mut uart: TimestampedUart, bus: &'static SharedRtcBus) {
+    use embassy_futures::select::{select, Either};
     Timer::after_millis(300).await;
     if GPS_CONFIGURE_MODULE && cfg!(feature = "l76k") {
         if let Some(command) = GPS_CHANGE_BAUD_COMMAND {
@@ -395,13 +414,29 @@ async fn gnss_task(mut uart: TimestampedUart) {
     // Match C: module/baud setup completes before RX IRQ owns the stream.
     Timer::after_millis(50).await;
     uart.start_receive();
+    if GPS_CONFIGURE_MODULE {
+        gnss_config::restore(bus, &mut uart).await;
+    }
+    let mut valid_since = now_ns();
     let mut parser = Ubx::new();
     let mut line = heapless::Vec::<u8, 192>::new();
     let (mut start, mut last_byte) = (0, 0);
     loop {
-        let byte = match uart.receive().await {
-            Ok(byte) => byte,
-            Err(()) => {
+        let byte = match select(gnss_config::REQUEST.wait(), uart.receive()).await {
+            Either::First(mask) => {
+                let (result, reconfigured) = gnss_config::store_and_apply(bus, &mut uart, mask).await;
+                if reconfigured {
+                    parser.reset();
+                    line.clear();
+                    valid_since = now_ns();
+                    last_byte = 0;
+                }
+                gnss_config::RESPONSE.signal(result);
+                continue;
+            }
+            Either::Second(Ok(byte)) if byte.at_ns >= valid_since => byte,
+            Either::Second(Ok(_)) => continue,
+            Either::Second(Err(())) => {
                 parser.reset();
                 line.clear();
                 last_byte = 0;
@@ -484,9 +519,16 @@ async fn gnss_task(mut uart: TimestampedUart) {
                         }
                     });
                 }
-                let f = gnss::rmc(&line);
+                let fix = match gnss::rmc_status(&line) {
+                    Some(gnss::Rmc::Valid(fix)) => Some(fix),
+                    Some(gnss::Rmc::Void) => {
+                        state(|s| s.clock.rejected = s.clock.rejected.saturating_add(1));
+                        None
+                    }
+                    None => None,
+                };
                 line.clear();
-                f
+                fix
             } else {
                 if line.push(c).is_err() {
                     line.clear();
@@ -498,7 +540,8 @@ async fn gnss_task(mut uart: TimestampedUart) {
         if let Some(f) = fix {
             state(|s| {
                 let now = now_ns();
-                s.clock.fix(f.epoch, start, now);
+                // The C receiver offset corrects UTC labels for both protocols.
+                s.clock.fix(f.epoch + GPS_NMEA_TIME_OFFSET_SEC, start, now);
                 if f.position_valid {
                     s.navigation_position(f.lat_e7, f.lon_e7, start, now);
                 }
@@ -795,6 +838,9 @@ async fn main(spawner: Spawner) {
     spawner.spawn(usb::task(p.USB).unwrap());
     state(|s| {
         s.clock.physical_bounds_required = true;
+        s.clock.regression_monitor = true;
+        s.clock.reference_policy = REFERENCE_POLICY;
+        s.pps_trigger_gpio = PPS_TRIGGER_GPIO;
         s.signal.rate.enabled = RTC_32K_ENABLE;
         s.timezone = timezone_policy::Policy::new(TIMEZONE_CONFIG).view();
         s.display_local = DISPLAY_LOCAL;
@@ -806,6 +852,8 @@ async fn main(spawner: Spawner) {
         s.clock.rtc_frequency_interval_ns = AGING_CONFIG.sample_interval_ns();
         s.wifi_auth = WIFI_AUTH_NAME;
         s.clock.servo.set_gains(PPS_AB_ALPHA_SHIFT, PPS_AB_BETA_SHIFT);
+        s.clock.servo.set_interval_filter(PPS_MEDIAN_WINDOW, PPS_OUTLIER_FLOOR_NS);
+        s.clock.message_phase = MessagePhase::with_config(MESSAGE_PHASE_CONFIG);
         s.clock.holdover_policy = timing::HoldoverPolicy {
             max_seconds: RTC_HOLDOVER_MAX_DURATION_S,
             max_error_ns: RTC_HOLDOVER_MAX_ERROR_NS,
@@ -828,6 +876,22 @@ async fn main(spawner: Spawner) {
     let physical_pps = Input::new(unsafe { pps_pin.clone_unchecked() }, Pull::Down);
     let mut pin = timing.common.make_pio_pin(pps_pin);
     pin.set_pull(Pull::Down);
+    // PIO2 reads the same pad without changing its PIO1 capture mux.
+    // Leave the output low until the EEPROM setting has been restored.
+    let pps_trigger = if let Some(pin) = trigger_pin!(p) {
+        let mut trigger = Pio::new(p.PIO2, Irqs);
+        let output = trigger.common.make_pio_pin(pin);
+        let program = trigger.common.load_program(&pps_trigger::program(GPS_PPS_GPIO));
+        let mut config = PioConfig::default();
+        config.use_program(&program, &[]);
+        config.set_set_pins(&[&output]);
+        trigger.sm0.set_config(&config);
+        trigger.sm0.set_pins(Level::Low, &[&output]);
+        trigger.sm0.set_pin_dirs(pio::Direction::Out, &[&output]);
+        Some((trigger, output, config))
+    } else {
+        None
+    };
     let mut cfg = PioConfig::default();
     cfg.use_program(&loaded, &[]);
     cfg.set_jmp_pin(&pin);
@@ -871,7 +935,6 @@ async fn main(spawner: Spawner) {
     uc.baudrate = GPS_START_BAUD;
     let (uart, tx, rx) = gps_uart_pins!(p);
     let uart = TimestampedUart::new(uart, tx, rx, GpsIrqs, uc).await;
-    spawner.spawn(gnss_task(uart).unwrap());
     let (controller, scl, sda) = rtc_i2c_pins!(p);
     let mut i2c_config = i2c::Config::default();
     i2c_config.frequency = RTC_I2C_BAUD;
@@ -879,6 +942,10 @@ async fn main(spawner: Spawner) {
     static RTC_BUS: StaticCell<SharedRtcBus> = StaticCell::new();
     let bus: &'static SharedRtcBus = RTC_BUS.init(SharedRtcBus::new(bus));
     spawner.spawn(rtc_task(bus).unwrap());
+    spawner.spawn(gnss_task(uart, bus).unwrap());
+    if let Some((pio, output, config)) = pps_trigger {
+        spawner.spawn(trigger_control::task(pio, output, config, bus).unwrap());
+    }
     spawner.spawn(timezone_task().unwrap());
     #[cfg(feature = "wwvb")]
     {

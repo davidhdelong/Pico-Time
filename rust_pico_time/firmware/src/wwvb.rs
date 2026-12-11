@@ -9,11 +9,10 @@ use embassy_sync::{
     signal::Signal,
 };
 use embassy_time::{with_timeout, Timer};
-use embedded_hal_async::i2c::I2c as _;
 use pico_time_core::{
     timing::Quality,
     wwvb::{Envelope, Schedule},
-    wwvb_storage::{self, PageRecord, Storage, RECORD_BYTES},
+    wwvb_storage,
     NS,
 };
 
@@ -35,46 +34,14 @@ pub async fn save(schedule: Schedule) -> bool {
     SAVE_RESULT.wait().await
 }
 
-struct Eeprom(&'static crate::SharedRtcBus);
-
-impl Storage for Eeprom {
-    async fn read(&mut self, slot: usize) -> Option<PageRecord> {
-        let mut bytes = [0; RECORD_BYTES];
-        let address = SLOT_ADDRESSES[slot].to_be_bytes();
-        let mut bus = self.0.lock().await;
-        with_timeout(
-            crate::RTC_DEADLINE,
-            bus.write_read(crate::WWVB_EEPROM_ADDR, &address, &mut bytes),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        Some(bytes)
-    }
-
-    async fn write(&mut self, slot: usize, record: &PageRecord) {
-        let mut bytes = [0; 2 + RECORD_BYTES];
-        bytes[..2].copy_from_slice(&SLOT_ADDRESSES[slot].to_be_bytes());
-        bytes[2..].copy_from_slice(record);
-        {
-            let mut bus = self.0.lock().await;
-            let _ = with_timeout(
-                crate::RTC_DEADLINE,
-                bus.write(crate::WWVB_EEPROM_ADDR, &bytes),
-            )
-            .await;
-        }
-        // Wait out the EEPROM's internal programming cycle with the RTC bus free.
-        Timer::after_millis(10).await;
-    }
-}
-
 #[embassy_executor::task]
 pub async fn storage_task(bus: &'static crate::SharedRtcBus) {
-    let mut eeprom = Eeprom(bus);
+    use crate::eeprom::{Eeprom, TRANSACTION};
+    let mut eeprom = Eeprom(bus, SLOT_ADDRESSES);
     let mut needs_restore = true;
     loop {
         if needs_restore {
+            let _lock = TRANSACTION.lock().await;
             if let Ok(saved) = wwvb_storage::try_restore(&mut eeprom).await {
                 if let Some(schedule) = saved {
                     configure(schedule);
@@ -95,7 +62,10 @@ pub async fn storage_task(bus: &'static crate::SharedRtcBus) {
         } else {
             SAVE_REQUEST.wait().await
         };
-        let verified = wwvb_storage::save(&mut eeprom, request).await;
+        let verified = {
+            let _lock = TRANSACTION.lock().await;
+            wwvb_storage::save(&mut eeprom, request).await
+        };
         if verified {
             configure(request);
             needs_restore = false;

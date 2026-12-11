@@ -59,6 +59,7 @@ fn main() {
             .file(servo)
             .file(phase)
             .file("../../ubx.c")
+            .file("../../esp32_p4_ntp/main/p4_regression.c")
             .file("../../rtc_holdover.c")
             .file("../../ntp_uncertainty.c")
             .file("../../rtc_32k.c")
@@ -81,6 +82,8 @@ fn main() {
         println!("cargo:rerun-if-changed=../../rtc_32k.h");
         println!("cargo:rerun-if-changed=../../main.c");
         println!("cargo:rerun-if-changed=../../ubx.c");
+        println!("cargo:rerun-if-changed=../../esp32_p4_ntp/main/p4_regression.c");
+        println!("cargo:rerun-if-changed=../../esp32_p4_ntp/main/p4_regression.h");
         println!("cargo:rerun-if-changed=../../ubx.h");
         println!("cargo:rerun-if-changed=../../gps_validation.h");
         println!("cargo:rerun-if-changed=../tools/export_servo_reference.py");

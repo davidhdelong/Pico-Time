@@ -4,7 +4,9 @@ pub const ALPHA_SHIFT: u32 = 3;
 pub const BETA_SHIFT: u32 = 6;
 pub const MIN_PERIOD: u64 = 995_000_000;
 pub const MAX_PERIOD: u64 = 1_005_000_000;
-const HISTORY: usize = 5;
+pub const MAX_MEDIAN_WINDOW: usize = 32;
+const DEFAULT_MEDIAN_WINDOW: usize = 5;
+const DEFAULT_OUTLIER_FLOOR_NS: u64 = 50_000;
 const JITTER: usize = 60;
 
 #[derive(Clone, Copy, Debug)]
@@ -23,7 +25,7 @@ impl Accuracy {
     }
 }
 
-fn median(mut values: [u64; HISTORY], count: usize) -> u64 {
+fn median(mut values: [u64; MAX_MEDIAN_WINDOW], count: usize) -> u64 {
     values[..count].sort_unstable();
     if count == 0 {
         0
@@ -39,9 +41,11 @@ pub struct Servo {
     pub rate_ns_per_sec: i64,
     pub innovation_ns: i64,
     pub rejected: u32,
-    history: [u64; HISTORY],
+    history: [u64; MAX_MEDIAN_WINDOW],
     history_count: usize,
     history_index: usize,
+    median_window: usize,
+    outlier_floor_ns: u64,
     pub jitter_count: u32,
     jitter_index: usize,
     jitter: [i64; JITTER],
@@ -68,9 +72,11 @@ impl Servo {
             rate_ns_per_sec: 0,
             innovation_ns: 0,
             rejected: 0,
-            history: [0; HISTORY],
+            history: [0; MAX_MEDIAN_WINDOW],
             history_count: 0,
             history_index: 0,
+            median_window: DEFAULT_MEDIAN_WINDOW,
+            outlier_floor_ns: DEFAULT_OUTLIER_FLOOR_NS,
             jitter_count: 0,
             jitter_index: 0,
             jitter: [0; JITTER],
@@ -90,8 +96,10 @@ impl Servo {
     pub fn recover(&mut self) {
         let (valid, period, rate) = (self.valid, self.period_ns, self.rate_ns_per_sec);
         let (alpha_shift, beta_shift) = self.gains();
+        let (window, floor) = (self.median_window, self.outlier_floor_ns);
         *self = Self::new();
         self.set_gains(alpha_shift, beta_shift);
+        self.set_interval_filter(window, floor);
         self.valid = valid;
         self.period_ns = period;
         self.rate_ns_per_sec = rate;
@@ -106,6 +114,14 @@ impl Servo {
     pub fn gains(&self) -> (u32, u32) {
         (self.alpha_shift, self.beta_shift)
     }
+    pub fn set_interval_filter(&mut self, median_window: usize, outlier_floor_ns: u64) {
+        assert!((1..=MAX_MEDIAN_WINDOW).contains(&median_window));
+        self.median_window = median_window;
+        self.outlier_floor_ns = outlier_floor_ns;
+        self.history_count = 0;
+        self.history_index = 0;
+        self.suspect_count = 0;
+    }
     pub(crate) fn discard_rate_candidate(&mut self) {
         self.suspect_count = 0;
     }
@@ -117,8 +133,8 @@ impl Servo {
             return 0;
         }
         let center = self.median_ns();
-        let mut deviations = [0; HISTORY];
-        for (d, sample) in deviations.iter_mut().zip(self.history) {
+        let mut deviations = [0; MAX_MEDIAN_WINDOW];
+        for (d, sample) in deviations.iter_mut().zip(&self.history[..self.history_count]) {
             *d = sample.abs_diff(center);
         }
         median(deviations, self.history_count)
@@ -127,7 +143,7 @@ impl Servo {
         if self.history_count < 3 {
             u64::MAX
         } else {
-            self.mad_ns().saturating_mul(6).max(50_000)
+            self.mad_ns().saturating_mul(6).max(self.outlier_floor_ns)
         }
     }
     pub fn jitter_rms_ns(&self) -> u64 {
@@ -179,6 +195,40 @@ impl Servo {
         self.update_inner(measured, true)
     }
     fn update_inner(&mut self, measured: u64, fractional: bool) -> bool {
+        if !self.record_interval(measured, fractional) {
+            return false;
+        }
+        if !self.valid {
+            self.period_ns = measured;
+            self.rate_ns_per_sec = 0;
+            self.innovation_ns = 0;
+            self.valid = true;
+            return true;
+        }
+        let prediction = self.period_ns as i64 + self.rate_ns_per_sec;
+        let (alpha, beta) = if fractional {
+            // Preserve small persistent corrections without changing the gains.
+            let alpha = self.innovation_ns + self.alpha_remainder;
+            let beta = self.innovation_ns + self.beta_remainder;
+            self.alpha_remainder = alpha % (1 << self.alpha_shift);
+            self.beta_remainder = beta % (1 << self.beta_shift);
+            (
+                alpha / (1 << self.alpha_shift),
+                beta / (1 << self.beta_shift),
+            )
+        } else {
+            (
+                self.innovation_ns >> self.alpha_shift,
+                self.innovation_ns >> self.beta_shift,
+            )
+        };
+        self.period_ns = (prediction + alpha) as u64;
+        self.rate_ns_per_sec = (self.rate_ns_per_sec + beta).clamp(-200_000, 200_000);
+        self.period_ns = self.period_ns.clamp(MIN_PERIOD, MAX_PERIOD);
+        true
+    }
+
+    fn record_interval(&mut self, measured: u64, recover_rate: bool) -> bool {
         if !(MIN_PERIOD..=MAX_PERIOD).contains(&measured) {
             self.suspect_count = 0;
             return false;
@@ -202,7 +252,7 @@ impl Servo {
         let prediction = self.period_ns as i64 + self.rate_ns_per_sec;
         self.innovation_ns = measured as i64 - prediction;
         if self.history_count >= 3 && measured.abs_diff(center) > self.threshold_ns() {
-            if !fractional {
+            if !recover_rate {
                 self.rejected = self.rejected.saturating_add(1);
                 return false;
             }
@@ -225,34 +275,8 @@ impl Servo {
         }
         self.suspect_count = 0;
         self.history[self.history_index] = measured;
-        self.history_index = (self.history_index + 1) % HISTORY;
-        self.history_count = (self.history_count + 1).min(HISTORY);
-        if !self.valid {
-            self.period_ns = measured;
-            self.rate_ns_per_sec = 0;
-            self.innovation_ns = 0;
-            self.valid = true;
-            return true;
-        }
-        let (alpha, beta) = if fractional {
-            // Preserve small persistent corrections without changing the gains.
-            let alpha = self.innovation_ns + self.alpha_remainder;
-            let beta = self.innovation_ns + self.beta_remainder;
-            self.alpha_remainder = alpha % (1 << self.alpha_shift);
-            self.beta_remainder = beta % (1 << self.beta_shift);
-            (
-                alpha / (1 << self.alpha_shift),
-                beta / (1 << self.beta_shift),
-            )
-        } else {
-            (
-                self.innovation_ns >> self.alpha_shift,
-                self.innovation_ns >> self.beta_shift,
-            )
-        };
-        self.period_ns = (prediction + alpha) as u64;
-        self.rate_ns_per_sec = (self.rate_ns_per_sec + beta).clamp(-200_000, 200_000);
-        self.period_ns = self.period_ns.clamp(MIN_PERIOD, MAX_PERIOD);
+        self.history_index = (self.history_index + 1) % self.median_window;
+        self.history_count = (self.history_count + 1).min(self.median_window);
         true
     }
 }

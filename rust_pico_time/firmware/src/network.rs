@@ -14,7 +14,7 @@ use core::fmt::Write as _;
 use embassy_executor::Spawner;
 use embassy_futures::select::{select3, Either3};
 use embassy_net::{
-    tcp::{State as TcpState, TcpSocket},
+    tcp::TcpSocket,
     udp::{PacketMetadata, UdpSocket},
     Stack, StackResources,
 };
@@ -273,7 +273,7 @@ async fn http_task(stack: Stack<'static>) {
     let mut rx = [0; 1024];
     // An entire compressed dashboard fits in one send queue, leaving TCP free
     // to send multiple segments while acknowledgements come back.
-    let mut tx = [0; 6144];
+    let mut tx = [0; 7168];
     loop {
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
         socket.set_timeout(Some(Duration::from_secs(5)));
@@ -320,6 +320,11 @@ async fn http_task(stack: Stack<'static>) {
                 &mut json,
             )
             .and_then(|()| {
+                let (trigger_enabled, trigger_ready) = crate::trigger_control::state();
+                json.pop();
+                let (gnss_mask, gnss_status) = crate::gnss_config::state();
+                write!(json, ",\"pps_trigger_enabled\":{trigger_enabled},\"pps_trigger_ready\":{trigger_ready},\"gnss_configurable\":{},\"gnss_supported_mask\":{},\"gnss_saved_mask\":{gnss_mask},\"gnss_config_status\":\"{gnss_status}\"}}",
+                    crate::GPS_CONFIGURE_MODULE, crate::gnss_config::SUPPORTED)?;
                 #[cfg(feature = "wwvb")]
                 {
                     json.pop();
@@ -352,6 +357,29 @@ async fn http_task(stack: Stack<'static>) {
                 "text/html; charset=utf-8",
                 include_bytes!(concat!(env!("OUT_DIR"), "/dashboard.html")).as_slice(),
             )
+        } else if let Route::Constellations(mask) = route {
+            use crate::gnss_config::Applied;
+            let (status, message): (&str, &[u8]) = if !crate::GPS_CONFIGURE_MODULE {
+                ("404 Not Found", b"GNSS configuration disabled in this build\n")
+            } else if !pico_time_core::constellation::valid(mask, cfg!(feature = "ubx")) {
+                ("400 Bad Request", b"Unsupported GNSS selection\n")
+            } else {
+                match crate::gnss_config::save(mask).await {
+                    Ok(Applied::Confirmed) => ("200 OK", b"Saved to EEPROM and confirmed by receiver\n"),
+                    Ok(Applied::Sent) => ("200 OK", b"Saved to EEPROM and command sent to receiver\n"),
+                    Ok(_) => ("502 Bad Gateway", b"Saved to EEPROM. Receiver change could not be confirmed.\n"),
+                    Err(()) => ("503 Service Unavailable", b"EEPROM save could not be verified. Receiver setting unchanged.\n"),
+                }
+            };
+            (status, "text/plain", message)
+        } else if let Route::PpsTrigger(enabled) = route {
+            if crate::PPS_TRIGGER_GPIO < 0 {
+                ("404 Not Found", "text/plain", b"PPS trigger unavailable\n".as_slice())
+            } else if crate::trigger_control::save(enabled).await {
+                ("200 OK", "text/plain", b"PPS trigger setting saved and verified\n".as_slice())
+            } else {
+                ("503 Service Unavailable", "text/plain", b"EEPROM save could not be verified\n".as_slice())
+            }
         } else if let Route::Wwvb(_schedule) = route {
             #[cfg(feature = "wwvb")]
             {
@@ -377,7 +405,7 @@ async fn http_task(stack: Stack<'static>) {
             (
                 "400 Bad Request",
                 "text/plain",
-                b"Request too large\n".as_slice(),
+                b"Invalid request\n".as_slice(),
             )
         } else {
             ("404 Not Found", "text/plain", b"Not found\n".as_slice())
@@ -396,19 +424,20 @@ async fn http_task(stack: Stack<'static>) {
         let result = with_timeout(Duration::from_secs(4), async {
             socket.write_all(header.as_bytes()).await?;
             socket.write_all(body).await?;
+            // Queue FIN with the response. Embassy keeps queued bytes and
+            // waits for both the data and FIN under this same deadline.
+            socket.close();
             socket.flush().await
         })
         .await;
         match result {
-            Ok(Ok(())) if socket.state() != TcpState::Closed => {
-                socket.close();
-                let _ = with_timeout(Duration::from_secs(1), socket.flush()).await;
+            Ok(Ok(())) => {}
+            Err(_) => {
+                update(|s| s.http_failures.response_timeout += 1);
+                abort_http(&mut socket).await;
             }
-            result => {
-                update(|s| match result {
-                    Err(_) => s.http_failures.response_timeout += 1,
-                    _ => s.http_failures.response_io += 1,
-                });
+            Ok(Err(_)) => {
+                update(|s| s.http_failures.response_io += 1);
                 abort_http(&mut socket).await;
             }
         }
@@ -491,7 +520,12 @@ async fn boot(hw: Hardware, spawner: Spawner) {
         };
         options.auth = auth;
         update(|s| s.wifi_join_attempts += 1);
-        let joined = with_timeout(Duration::from_millis(WIFI_CONNECT_TIMEOUT_MS), control.join(WIFI_SSID, options)).await;
+        let joined = with_timeout(Duration::from_millis(WIFI_CONNECT_TIMEOUT_MS), async {
+            control.join(WIFI_SSID, options).await?;
+            stack.wait_link_up().await;
+            Ok::<(), cyw43::JoinError>(())
+        })
+        .await;
         if !matches!(joined, Ok(Ok(()))) {
             update(|s| {
                 s.wifi_join_failures += 1;
@@ -510,7 +544,6 @@ async fn boot(hw: Hardware, spawner: Spawner) {
         update(|s| {
             s.wifi_joins += 1;
         });
-        stack.wait_link_up().await;
         loop {
             drive_led(&mut control, &mut last_led).await;
             let now = now_ns();

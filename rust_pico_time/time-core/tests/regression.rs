@@ -48,10 +48,11 @@ fn nmea_validation() {
     assert_eq!(f.epoch, epoch(2026, 11, 20, 12, 34, 56).unwrap());
     assert_eq!(f.lat_e7, 300_927_000);
     assert_eq!(f.lon_e7, -937_199_000);
-    assert!(
-        gnss::rmc(line("GPRMC,123456,V,3005.562,N,09343.194,W,0,0,201126,,,A").as_bytes())
-            .is_none()
-    );
+    let void = line("GPRMC,123456,V,3005.562,N,09343.194,W,0,0,201126,,,A");
+    assert!(matches!(gnss::rmc_status(void.as_bytes()), Some(gnss::Rmc::Void)));
+    assert!(gnss::rmc(void.as_bytes()).is_none());
+    let bad_date = line("GPRMC,123456,V,3005.562,N,09343.194,W,0,0,320126,,,A");
+    assert!(gnss::rmc_status(bad_date.as_bytes()).is_none());
     for coord in ["NaN", "inf", "3005.5z", "9060.0", "-3005.0"] {
         let f = gnss::rmc(
             line(&format!(
@@ -66,6 +67,7 @@ fn nmea_validation() {
     let mut corrupt = good.into_bytes();
     corrupt[10] ^= 1;
     assert!(gnss::rmc(&corrupt).is_none());
+    assert!(gnss::rmc_status(&corrupt).is_none());
     assert!(
         gnss::rmc(line("GPRMC,123456.20,A,3005.562,N,09343.194,W,0,0,201126,,,A").as_bytes())
             .is_some()
@@ -140,7 +142,7 @@ fn lock_loss_holdover_and_expiry() {
     assert!(c.rtc_samples >= 60);
     let at = c.utc_ns(120_500_000_000).unwrap();
     assert_eq!(at, 1_790_000_120 * NS + 500_000_000);
-    for n in 121..=130 {
+    for n in 121..=129 {
         c.rtc_edge(n * NS as u64 + 300_000_000);
     }
     assert_eq!(c.stratum(130_500_000_000), 2);
@@ -351,4 +353,37 @@ fn timezone_world_movement_dst_and_range() {
     assert!(timezone::offset(k, 2556143999).is_some());
     assert_eq!(timezone::offset(k, 1577836799), None);
     assert_eq!(timezone::offset(k, 2556144000), None);
+}
+
+#[test]
+fn unpaired_valid_utc_cannot_keep_pps_locked_and_new_message_phase_reacquires() {
+    use pico_time_core::timing::Quality;
+
+    let mut c = locked(120);
+    for n in 121..=129 {
+        let t = n * 1_000_000_000;
+        c.pulse(t);
+        // Receiver continues to emit valid calendar data, but its UART phase
+        // moved outside the learned window. It cannot renew PPS association.
+        assert!(!c.fix(1_790_000_000 + n as i64, t + 180_000_000, t + 185_000_000));
+        c.rtc_edge(t + 300_000_000);
+    }
+    c.pulse(130_000_000_000);
+    c.rtc_edge(130_300_000_000);
+    let t = 131_000_000_000;
+    c.pulse(t);
+    c.rtc_edge(t + 300_000_000);
+    assert!(c.gps_message_fresh(t + 400_000_000));
+    assert!(c.pps_present(t + 400_000_000));
+    assert!(!c.gps_locked(t + 400_000_000));
+    assert_eq!(c.source_quality(t + 1_000_000_000), Quality::RtcSqw);
+    for n in 132..=142 {
+        let t = n * 1_000_000_000;
+        c.pulse(t);
+        assert!(c.fix(1_790_000_000 + n as i64, t + 180_000_000, t + 185_000_000));
+        c.rtc_edge(t + 300_000_000);
+    }
+    assert!(c.gps_locked(142_500_000_000));
+    assert_eq!(c.message_phase.average_us, 180_000);
+    assert_eq!(c.stratum(142_500_000_000), 1);
 }

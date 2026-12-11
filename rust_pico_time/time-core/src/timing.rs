@@ -287,7 +287,14 @@ pub struct Recovery {
     pub locked: bool,
 }
 impl Recovery {
+    pub const DEFAULT_GOOD_PULSES: u32 = 4;
+
     pub fn observe(&mut self, edge: u64, accepted: bool) -> bool {
+        self.observe_with_required(edge, accepted, Self::DEFAULT_GOOD_PULSES)
+    }
+
+    pub fn observe_with_required(&mut self, edge: u64, accepted: bool, required: u32) -> bool {
+        let required = required.max(1);
         let contiguous = self.last_edge_ns > 0
             && edge > self.last_edge_ns
             && (995_000_000..=1_005_000_000).contains(&(edge - self.last_edge_ns));
@@ -296,11 +303,11 @@ impl Recovery {
             self.locked = false;
         } else {
             self.good_pulses = if contiguous {
-                (self.good_pulses + 1).min(4)
+                self.good_pulses.saturating_add(1).min(required)
             } else {
                 1
             };
-            self.locked = self.good_pulses >= 4;
+            self.locked = self.good_pulses >= required;
         }
         self.last_edge_ns = edge;
         self.locked

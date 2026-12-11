@@ -25,6 +25,12 @@ fn main() {
         "PICO_WWVB_GPIO",
         "PICO_WWVB_EEPROM_ADDR",
         "PICO_GPS_PPS_PIN",
+        "PICO_GPS_NMEA_TIME_OFFSET_SEC",
+        "PICO_PPS_TRIGGER_GPIO",
+        "PICO_PPS_PRESENT_TIMEOUT_US",
+        "PICO_GPS_HOLDOVER_TIMEOUT_MS",
+        "PICO_RTC_SQW_PRESENT_TIMEOUT_US",
+        "PICO_GNSS_RECOVERY_GOOD_PULSES",
         "PICO_RTC_SQW_PIN",
         "PICO_RTC_32KHZ_GPIO",
         "PICO_TM1637_CLK_PIN",
@@ -52,6 +58,19 @@ fn main() {
         "PICO_RTC_I2C_BAUD",
         "PICO_PPS_AB_ALPHA_SHIFT",
         "PICO_PPS_AB_BETA_SHIFT",
+        "PICO_PPS_MEDIAN_WINDOW",
+        "PICO_PPS_OUTLIER_FLOOR_NS",
+        "PICO_RMC_PPS_MAX_OFFSET_US",
+        "PICO_RMC_PPS_MIN_OFFSET_US",
+        "PICO_RMC_PPS_MARGIN_US",
+        "PICO_RMC_PPS_STD_MULT",
+        "PICO_RMC_PPS_EMA_SHIFT",
+        "PICO_RMC_PPS_MIN_CONSISTENT",
+        "PICO_RMC_PPS_BOOTSTRAP_SAMPLES",
+        "PICO_RMC_PPS_BOOTSTRAP_MAX_OFFSET_US",
+        "PICO_ACCURACY_RMC_MAX_WINDOW_US",
+        "PICO_ACCURACY_RMC_RMS_MULT",
+        "PICO_ACCURACY_RMC_RMS_MARGIN_US",
         "PICO_RTC_HOLDOVER_MAX_DURATION_S",
         "PICO_RTC_HOLDOVER_MAX_ERROR_NS",
         "PICO_RTC_HOLDOVER_MARGIN_NS",
@@ -97,6 +116,7 @@ fn main() {
     if env::var_os("CARGO_FEATURE_WWVB").is_some() {
         dashboard_command.args(["--wwvb", "--holdover-ui"]);
     }
+    dashboard_command.arg("--trigger-ui");
     let dashboard = dashboard_command.status().expect("export C dashboard");
     assert!(dashboard.success(), "dashboard extraction failed");
     println!("cargo:rustc-link-search={}", out.display());

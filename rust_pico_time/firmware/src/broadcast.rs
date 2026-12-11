@@ -60,7 +60,7 @@ impl<'a> Base<'a> {
                 Quality::CoarseGps => "ACQUIRE",
                 Quality::None => "UNLOCKED",
             },
-            pps: timing::edge_fresh(now, s.clock.last_pps, 1_500_000_000),
+            pps: s.clock.pps_present(now),
             pps_time: s.clock.raw_pps_locked(now),
             pll: s.clock.servo.valid,
             pll_us: ((s.clock.servo.period_ns + 500) / 1000) as u32,
@@ -114,7 +114,7 @@ fn full<const N: usize>(
     write!(out,"{{\"host\":\"{}\",\"unix\":{},\"synced\":{},\"src\":\"{}\",\"clock_state\":\"{}\",\"fix\":{fix},\"fixq\":{fixq},\"sats\":{sats},\"hdop\":{hdop:.2},\"pdop\":{pdop:.2},\"vdop\":{:.2},\"lat\":{lat:.6},\"lon\":{lon:.6},\"alt_m\":{alt:.2},\"lat_ok\":{lat_ok},\"lon_ok\":{lat_ok},\"nonce\":{},\"uptime_s\":{},\"wifi_link\":{},\"wifi_rssi\":{},\"ip\":\"{}\",\"gps_line_drops\":{},\"sntp_quality\":\"{}\",\"sntp_stratum\":{},\"sntp_refid\":\"{}\",\"rmc_age_ms\":{},\"rmc_pps_offset_us\":{},\"rmc_pps_window_us\":{}",
         b.host,b.unix,b.synced,b.src,b.clock_state,nav.vdop,b.nonce,(now/1_000_000_000) as u32,net.link,s.wifi_rssi,net.ip,s.gps_line_drops,b.quality.name(),b.quality.stratum(),b.refid(),b.rmc_age_ms,s.clock.message_phase.average_us,s.clock.message_phase.window_us)?;
     let rtc_age = age(now, s.clock.rtc_mono);
-    let rtc_sqw = timing::edge_fresh(now, s.clock.rtc_mono, 2_500_000_000);
+    let rtc_sqw = timing::edge_fresh(now, s.clock.rtc_mono, s.clock.reference_policy.sqw_timeout_ns);
     let rtc_time = s.clock.rtc_qualified(now);
     // An RTC-derived served clock cannot independently validate itself.
     let reference = if s.clock.source_quality(now).is_rtc() {

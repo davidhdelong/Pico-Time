@@ -47,6 +47,8 @@ pub enum Route {
     BadRequest = 4,
     Wwvb(Schedule) = 5,
     DashboardGzip = 6,
+    PpsTrigger(bool) = 7,
+    Constellations(u8) = 8,
 }
 
 impl Route {
@@ -57,6 +59,8 @@ impl Route {
             Self::NotFound => 3,
             Self::BadRequest => 4,
             Self::Wwvb(_) => 5,
+            Self::PpsTrigger(_) => 7,
+            Self::Constellations(_) => 8,
         }
     }
 }
@@ -119,6 +123,14 @@ impl Decoder {
                         Route::Health
                     } else if line.starts_with(b"GET / ") || line.starts_with(b"GET /index.html ") {
                         Route::Dashboard
+                    } else if let Some(path) = line.strip_prefix(b"PUT /api/pps-trigger/") {
+                        match path {
+                            b"0 HTTP/1.0\r\n" | b"0 HTTP/1.1\r\n" => Route::PpsTrigger(false),
+                            b"1 HTTP/1.0\r\n" | b"1 HTTP/1.1\r\n" => Route::PpsTrigger(true),
+                            _ => Route::BadRequest,
+                        }
+                    } else if let Some(path) = line.strip_prefix(b"PUT /api/gnss/") {
+                        constellation_mask(path).map_or(Route::BadRequest, Route::Constellations)
                     } else if self.wwvb_enabled && line.starts_with(b"PUT /api/wwvb/") {
                         Schedule::parse_request(line).map_or(Route::BadRequest, Route::Wwvb)
                     } else {
@@ -208,4 +220,21 @@ fn positive_gzip_quality(parameter: &[u8]) -> bool {
         }
         _ => false,
     }
+}
+
+
+fn constellation_mask(path: &[u8]) -> Option<u8> {
+    let space = path.iter().position(|&byte| byte == b' ')?;
+    let (digits, version) = (&path[..space], &path[space + 1..]);
+    if digits.is_empty() || digits.len() > 3
+        || !matches!(version, b"HTTP/1.0\r\n" | b"HTTP/1.1\r\n")
+    {
+        return None;
+    }
+    digits.iter().try_fold(0u8, |mask, digit| {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        mask.checked_mul(10)?.checked_add(digit - b'0')
+    })
 }

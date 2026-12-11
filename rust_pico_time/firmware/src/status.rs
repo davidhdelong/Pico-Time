@@ -5,11 +5,11 @@ use pico_time_core::{
 
 #[derive(Clone, Copy)]
 pub(crate) struct State {
+    pub(crate) learning: pico_time_core::frequency_learning::Status,
     pub(crate) clock: Clock,
     pub(crate) snapshot_published_ns: u64,
     pub(crate) signal: rtc::Signal32k,
     pub(crate) trim32k: pico_time_core::trim32k::TrimStatus,
-    pub(crate) learning: pico_time_core::frequency_learning::Status,
     pub(crate) position: Option<timezone_policy::Position>,
     pub(crate) timezone: timezone_policy::View,
     pub(crate) display_local: bool,
@@ -53,6 +53,7 @@ pub(crate) struct State {
     pub(crate) led_updates: u64,
     pub(crate) led_on: bool,
     pub(crate) led_pps_latency_us: u64,
+    pub(crate) pps_trigger_gpio: i8,
     pub(crate) wifi_join_attempts: u64,
     pub(crate) wifi_join_failures: u64,
     pub(crate) wifi_join_timeouts: u64,
@@ -104,11 +105,11 @@ impl State {
     }
     pub(crate) const fn new() -> Self {
         Self {
+            learning: pico_time_core::frequency_learning::Status::EMPTY,
             clock: Clock::new(),
             snapshot_published_ns: 0,
             signal: rtc::Signal32k::new(),
             trim32k: pico_time_core::trim32k::TrimStatus::EMPTY,
-            learning: pico_time_core::frequency_learning::Status::EMPTY,
             position: None,
             timezone: timezone_policy::Policy::new(timezone_policy::Config::DEFAULT).view(),
             display_local: true,
@@ -152,6 +153,7 @@ impl State {
             led_updates: 0,
             led_on: false,
             led_pps_latency_us: 0,
+            pps_trigger_gpio: -1,
             wifi_join_attempts: 0,
             wifi_join_failures: 0,
             wifi_join_timeouts: 0,
@@ -235,16 +237,15 @@ pub(crate) fn health(
         .map(|(o, _)| utc + o as i64)
         .unwrap_or(utc);
     let (y, m, d, h, min, sec) = pico_time_core::civil(local);
-    let pps = s.clock.last_pps != 0 && t.saturating_sub(s.clock.last_pps) < 1_500_000_000;
-    let gps = s.clock.last_utc_message_ns != 0
-        && t.saturating_sub(s.clock.last_utc_message_ns) <= 10_000_000_000;
+    let pps = s.clock.pps_present(t);
+    let gps = s.clock.gps_message_fresh(t);
     write!(out,"{{\"firmware\":\"{version}-rust-test\",\"receiver\":\"{receiver}\",\"experimental\":true,\"uptime_seconds\":{},\"clock_state\":\"{status}\",\"gps_fix\":{gps},\"pps_present\":{pps},\"stratum\":{},\"utc_epoch\":{utc},\"uncertainty_ns\":{},\"phase_ns\":{},\"frequency_ppb\":{:.3},\"pps_count\":{},\"accepted_fixes\":{},\"rejected_fixes\":{},\"rtc_present\":{},\"rtc_osf\":{},\"rtc_aging\":{},\"rtc_temperature_c\":{:.2},\"rtc_qualified\":{},\"rtc_samples\":{},\"rtc_jitter_ns\":{},\"rtc_32k_present\":{},\"rtc_32k_qualified\":{},\"rtc_32k_reports\":{},\"rtc_32k_hz\":{:.6},\"ntp_requests\":{},\"ntp_responses\":{},\"ntp_errors\":{},\"ntp_rate_limited\":{},\"http_errors\":{},\"wifi_joins\":{},\"timezone_db\":\"{}\",\"timezone_boundaries\":\"{}\",\"timezone\":\"{}\",\"local_time\":\"{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{sec:02}\"}}",t/1_000_000_000,s.clock.stratum(t),s.clock.uncertainty_ns(t),s.clock.phase_ns,s.clock.frequency_ppb,s.clock.pulses,s.clock.fixes,s.clock.rejected,s.rtc_present,s.rtc_osf,s.rtc_aging,s.rtc_temperature,s.clock.rtc_qualified(t),s.clock.rtc_samples,s.clock.rtc_jitter_ns,s.signal.present(t),s.signal.qualified(t),s.signal.reports,s.signal.frequency_hz,s.ntp_requests,s.ntp_responses,s.ntp_errors,s.ntp_limited,s.http_failures.total(),s.wifi_joins,timezone::TZDB_VERSION,timezone::TZ_BOUNDARY_VERSION,timezone::name(zone))?;
     // Keep the new diagnostics separate from the legacy test payload until
     // the full C health schema is ported. No timekeeping calls into timezone code.
     let indicator = Indicators::snapshot(&s.clock, t);
     out.pop();
     write!(out,",\"wifi_auth\":\"{}\",\"wifi_hostname\":\"{}\",\"wifi_join_attempts\":{},\"wifi_join_failures\":{},\"wifi_join_timeouts\":{}",s.wifi_auth,hostname,s.wifi_join_attempts,s.wifi_join_failures,s.wifi_join_timeouts)?;
-    write!(out,",\"led_mode\":\"{}\",\"indicator_phase\":{},\"indicator_pps_epoch\":{},\"led_command_on\":{},\"led_updates\":{},\"led_pps_latency_us\":{},\"tm1637_errors\":{},\"display_updates\":{},\"display_pps_latency_us\":{},\"rust_version\":\"{}\"}}",indicator.mode.name(),indicator.on,s.clock.pps_epoch().unwrap_or(0),s.led_on,s.led_updates,s.led_pps_latency_us,s.display_errors,s.display_updates,s.display_pps_latency_us,rustc)?;
+    write!(out,",\"led_mode\":\"{}\",\"indicator_phase\":{},\"indicator_pps_epoch\":{},\"led_command_on\":{},\"led_updates\":{},\"led_pps_latency_us\":{},\"pps_trigger_gpio\":{},\"tm1637_errors\":{},\"display_updates\":{},\"display_pps_latency_us\":{},\"rust_version\":\"{}\"}}",indicator.mode.name(),indicator.on,s.clock.pps_epoch().unwrap_or(0),s.led_on,s.led_updates,s.led_pps_latency_us,s.pps_trigger_gpio,s.display_errors,s.display_updates,s.display_pps_latency_us,rustc)?;
     out.pop();
     let quality = s.clock.source_quality(t);
     let (frequency_valid, fast_ppm, frequency_uncertainty) = s.clock.rtc_frequency_report();
@@ -313,6 +314,24 @@ pub(crate) fn health(
         )?;
     } else {
         out.write_str("null,\"rtc_trim_32k_uncertainty_ppm\":null")?;
+    }
+    if s.clock.regression_monitor {
+        let fit = &s.clock.regression;
+        let qualified = quality == timing::Quality::Pps;
+        let ready = qualified && fit.ready;
+        let frequency_source = if !qualified {
+            "NO_GNSS_PPS"
+        } else if learning.active {
+            "LEARNING_ASSIST"
+        } else {
+            "ALPHA_BETA"
+        };
+        write!(out, ",\"frequency_source\":\"{}\",\"regression_ready\":{},\"regression_fit_samples\":{},\"regression_prunes\":{},\"regression_rate_sigma_ppb\":", frequency_source, ready, fit.count, fit.prunes)?;
+        if ready {
+            write!(out, "{:.3},\"regression_residual_sigma_ns\":{:.3}", fit.rate_sigma_ppb, fit.residual_sigma_ns)?;
+        } else {
+            out.write_str("null,\"regression_residual_sigma_ns\":null")?;
+        }
     }
     let servo = &s.clock.servo;
     let (alpha_shift, beta_shift) = servo.gains();
@@ -439,7 +458,7 @@ pub(crate) fn health(
     write!(out,",\"timezone_name\":\"{}\",\"timezone_offset_text\":\"{}{:02}:{:02}\",\"timezone_data_version\":\"{}\",\"timezone_boundary_version\":\"{}\",\"timezone_data_start_year\":2020,\"timezone_data_end_year\":2050",
         timezone::name(zone),if offset<0{"-"}else{"+"},magnitude/3600,(magnitude%3600)/60,timezone::TZDB_VERSION,timezone::TZ_BOUNDARY_VERSION)?;
     let rtc_status = s.rtc_present && !s.rtc_osf;
-    let sqw = timing::edge_fresh(t, s.rtc_sqw_observed_ns, 2_500_000_000);
+    let sqw = timing::edge_fresh(t, s.rtc_sqw_observed_ns, s.clock.reference_policy.sqw_timeout_ns);
     let rtc_time = s.clock.rtc_qualified(t);
     let selected_quality = s.clock.source_quality(t);
     let rtc_state = if !s.rtc_present {

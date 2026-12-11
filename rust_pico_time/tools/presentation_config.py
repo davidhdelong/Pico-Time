@@ -25,6 +25,7 @@ SIGNAL_PINS = {
     'PICO_RTC_32KHZ_GPIO': '22',
     'PICO_TM1637_CLK_PIN': '14',
     'PICO_TM1637_DIO_PIN': '15',
+    'PICO_PPS_TRIGGER_GPIO': '-1',
 }
 KEYS += tuple(SIGNAL_PINS) + tuple(hardware_config.DEFAULTS)
 DEFAULTS.update(SIGNAL_PINS)
@@ -74,13 +75,16 @@ def settings(env, source):
     rssi_enabled = number('PICO_WIFI_RSSI_ENABLE', 1, 1)
     debug_enabled = number('PICO_DEBUG_LOG', 0, 1)
     active_pins = {
-        key: (-1 if key == 'PICO_RTC_32KHZ_GPIO' and env[key] == '-1' else number(key, default, 28))
+        key: (-1 if key in ('PICO_RTC_32KHZ_GPIO', 'PICO_PPS_TRIGGER_GPIO') and env[key] == '-1'
+              else number(key, default, 28))
         for key, default in SIGNAL_PINS.items()
     }
-    pps, sqw, rtc32, clk, dio = active_pins.values()
+    pps, sqw, rtc32, clk, dio, trigger = active_pins.values()
     display_enabled = number('PICO_TM1637_ENABLE', 1, 1)
     if rtc32 < 0:
         del active_pins['PICO_RTC_32KHZ_GPIO']
+    if trigger < 0:
+        del active_pins['PICO_PPS_TRIGGER_GPIO']
     if not display_enabled:
         del active_pins['PICO_TM1637_CLK_PIN']
         del active_pins['PICO_TM1637_DIO_PIN']
@@ -113,6 +117,8 @@ def settings(env, source):
                     'embassy_rp::Peri<embassy_rp::gpio::AnyPin>)>')
     rtc32_pin = (f'Some($p.PIN_{rtc32})' if rtc32 >= 0 else
                  'None::<embassy_rp::Peri<embassy_rp::peripherals::PIN_22>>')
+    trigger_pin = (f'Some($p.PIN_{trigger})' if trigger >= 0 else
+                   'None::<embassy_rp::Peri<embassy_rp::peripherals::PIN_18>>')
     variant = {'AUTO': 'Auto', 'MANUAL': f'Manual({zones[manual]})', 'UTC': 'Utc'}[mode]
     return (
         'const TIMEZONE_CONFIG: pico_time_core::timezone_policy::Config = '
@@ -128,10 +134,13 @@ def settings(env, source):
         f'const WIFI_RSSI_ENABLE: bool = {str(bool(rssi_enabled)).lower()};\n'
         f'const DEBUG_LOG: bool = {str(bool(debug_enabled)).lower()};\n'
         f'const RTC_SQW_GPIO: usize = {sqw};\n'
+        f'const GPS_PPS_GPIO: u8 = {pps};\n'
+        f'const PPS_TRIGGER_GPIO: i8 = {trigger};\n'
         f'const RTC_32K_ENABLE: bool = {str(rtc32 >= 0).lower()};\n'
         f'macro_rules! signal_pins {{ ($p:ident) => {{ ($p.PIN_{pps}, $p.PIN_{sqw}, {rtc32_pin}) }}; }}\n'
         f'macro_rules! display_pins {{ ($p:ident) => {{ {display_pins} }}; }}\n'
-        f'#[cfg(feature = "wwvb")]\nconst WWVB_EEPROM_ADDR: u8 = {eeprom_addr};\n'
+        f'macro_rules! trigger_pin {{ ($p:ident) => {{ {trigger_pin} }}; }}\n'
+        f'const WWVB_EEPROM_ADDR: u8 = {eeprom_addr};\n'
         '#[cfg(feature = "wwvb")]\n'
         'macro_rules! wwvb_pins { ($p:ident) => { '
         f'($p.PWM_SLICE{wwvb_gpio // 2 % 8}, $p.PIN_{wwvb_gpio}, $p.PIN_{wwvb_gpio + 1})'

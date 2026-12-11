@@ -89,10 +89,23 @@ fn fields(line: &[u8]) -> Option<[&[u8]; 20]> {
 }
 
 pub fn rmc(line: &[u8]) -> Option<Fix> {
+    match rmc_status(line)? {
+        Rmc::Valid(fix) => Some(fix),
+        Rmc::Void => None,
+    }
+}
+
+pub enum Rmc {
+    Valid(Fix),
+    Void,
+}
+
+/// Separate a receiver's explicit invalid-time report from damaged UART data
+/// and unrelated sentences. Only a complete RMC can update fix diagnostics.
+pub fn rmc_status(line: &[u8]) -> Option<Rmc> {
     let fields = fields(line)?;
     if fields[0].len() != 5
         || &fields[0][2..] != b"RMC"
-        || fields[2] != b"A"
         || fields[1].len() < 6
         || fields[9].len() != 6
     {
@@ -114,16 +127,19 @@ pub fn rmc(line: &[u8]) -> Option<Fix> {
         number(&t[2..4])? as u8,
         number(&t[4..6])? as u8,
     )?;
+    if fields[2] != b"A" {
+        return Some(Rmc::Void);
+    }
     let lat = coordinate(fields[3], fields[4], true);
     let lon = coordinate(fields[5], fields[6], false);
-    Some(Fix {
+    Some(Rmc::Valid(Fix {
         epoch: utc,
         position_valid: lat.is_some() && lon.is_some(),
         lat_e7: lat.unwrap_or(0),
         lon_e7: lon.unwrap_or(0),
         satellites: 0,
         accuracy_ns: 100_000,
-    })
+    }))
 }
 
 /// Bounded streaming UBX parser. Unknown frames are checksummed then ignored.

@@ -155,3 +155,56 @@ fn startup_read_error_is_distinct_from_empty_and_can_be_retried() {
         Some(OVERNIGHT)
     );
 }
+
+#[test]
+fn trigger_default_disable_reboot_and_unchanged_save() {
+    let mut chip = Memory::blank();
+    assert!(run(wwvb_storage::restore_trigger(&mut chip)).unwrap());
+    assert!(chip.writes.is_empty());
+
+    chip.reads.clear();
+    assert!(run(wwvb_storage::save_trigger(&mut chip, false)));
+    assert_eq!(chip.writes, [0]);
+    assert_eq!(chip.reads, [0, 1, 0]);
+    assert!(!run(wwvb_storage::restore_trigger(&mut chip)).unwrap());
+    assert!(run(wwvb_storage::save_trigger(&mut chip, false)));
+    assert_eq!(chip.writes, [0]);
+    assert_eq!(run(wwvb_storage::restore(&mut chip)), None);
+}
+
+#[test]
+fn trigger_write_failure_preserves_disable_and_corruption_fails_closed() {
+    let mut chip = Memory::blank();
+    assert!(run(wwvb_storage::save_trigger(&mut chip, false)));
+    chip.torn_write = true;
+    assert!(!run(wwvb_storage::save_trigger(&mut chip, true)));
+    assert!(!run(wwvb_storage::restore_trigger(&mut chip)).unwrap());
+
+    chip.read_failure = Some(1);
+    assert!(run(wwvb_storage::restore_trigger(&mut chip)).is_err());
+    assert!(!run(wwvb_storage::save_trigger(&mut chip, true)));
+    chip.read_failure = None;
+    chip.slots[0][16] ^= 1;
+    assert!(run(wwvb_storage::restore_trigger(&mut chip)).is_err());
+    chip.torn_write = false;
+    assert!(run(wwvb_storage::save_trigger(&mut chip, true)));
+    assert!(run(wwvb_storage::restore_trigger(&mut chip)).unwrap());
+}
+
+#[test]
+fn constellation_selection_reboots_and_verified_saves_preserve_the_previous_slot() {
+    let mut chip = Memory::blank();
+    assert_eq!(run(wwvb_storage::restore_constellations(&mut chip)).unwrap(), None);
+    assert!(!run(wwvb_storage::save_constellations(&mut chip, 0)));
+    assert!(run(wwvb_storage::save_constellations(&mut chip, 1)));
+    assert_eq!(run(wwvb_storage::restore_constellations(&mut chip)).unwrap(), Some(1));
+    assert_eq!(run(wwvb_storage::restore(&mut chip)), None);
+    assert!(run(wwvb_storage::save_constellations(&mut chip, 1)));
+    assert_eq!(chip.writes, [0]);
+    chip.torn_write = true;
+    assert!(!run(wwvb_storage::save_constellations(&mut chip, 43)));
+    assert_eq!(run(wwvb_storage::restore_constellations(&mut chip)).unwrap(), Some(1));
+    chip.torn_write = false;
+    assert!(run(wwvb_storage::save_constellations(&mut chip, 43)));
+    assert_eq!(run(wwvb_storage::restore_constellations(&mut chip)).unwrap(), Some(43));
+}

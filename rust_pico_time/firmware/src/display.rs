@@ -71,7 +71,8 @@ pub async fn task(mut clk: Output<'static>, mut data: Flex<'static>) {
     let mut previous_frame = None;
     let mut last_edge = 0;
     loop {
-        let (indicator, zone) = super::state(|s| {
+        let (indicator, zone) = super::SHARED.lock(|s| {
+            let s = s.borrow();
             (
                 Indicators::snapshot(&s.clock, super::now_ns()),
                 s.timezone.zone,
