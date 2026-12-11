@@ -100,7 +100,8 @@ ntp_uncertainty_t ntp_pps_uncertainty(uint64_t age_ns, uint64_t capture_ns,
      * the existing +/-5 ms interval acceptance envelope until 60 samples.
      * Never substitute the oscillator frequency OFFSET for uncertainty. */
     u.frequency_uncertainty_ppm = (double)u.phase_ns / 1000.0;
-    double allowance_ppm = samples >= 60 ? 15.0 : 5000.0;
+    u.frequency_warming_up = samples < 60;
+    double allowance_ppm = u.frequency_warming_up ? 5000.0 : 15.0;
     if (u.frequency_uncertainty_ppm < allowance_ppm) u.frequency_uncertainty_ppm = allowance_ppm;
     double growth_ns = ceil((double)age_ns * u.frequency_uncertainty_ppm / 1e6);
     u.growth_ns = !isfinite(growth_ns) || growth_ns >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)growth_ns;

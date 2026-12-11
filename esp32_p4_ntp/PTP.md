@@ -62,6 +62,19 @@ An active provider advertises class 248 and unknown offset-scaled variance. Live
 
 The uncertainty estimate adds the GNSS or RTC allowance, the cross-timestamp allowance, a 10 µs allowance for uncharacterized PHY timing, and the SDK-reported timestamp increment. Holdover uses the existing calibrated RTC-assisted clock. PTP stops when the configured age or uncertainty limit expires. A reboot during a GNSS outage does not make calendar time eligible to serve as a grandmaster.
 
+While the shared PPS uncertainty model is warming up, the PTP port reports
+acquisition and withholds grandmaster transmission. The model switches to its
+normal frequency allowance after 60 accepted PPS intervals. This prevents
+repeated startup role transitions as the uncertainty grows between pulses.
+Valid UTC, a usable Ethernet clock map, and the configured error limit still
+govern grandmaster qualification. NTP follows its existing qualification rules.
+
+The 100 µs engineering allowance in the locked PPS model budgets
+uncharacterized GNSS and clock-model errors. Internal PPS residuals and the
+Ethernet clock correlation bound are tracked separately. An independent UTC
+reference and measurement of the PPS-to-wire path are needed to validate or
+reduce this allowance on the P4.
+
 ## UTC, TAI and leap seconds
 
 UBX builds poll NAV-TIMELS after PTP is enabled. The firmware derives TAI minus UTC by adding the fixed GPS-to-TAI offset of 19 seconds to the validated GPS-minus-UTC value. It checks the announced event week/date against the trusted UTC epoch and the reported time to the event. Receiver default and unknown sources are insufficient for qualification. NVS stores validated metadata when the offset or scheduled event changes, or when refreshing the record after seven days. Routine measurements are held in RAM.

@@ -90,7 +90,7 @@ const p4_ptp_peer_t *p4_ptp_elect(p4_ptp_election_t *e, const p4_ptp_dataset_t *
 /* Minimum locally qualified reference. Network roles are decided separately. */
 typedef enum {INITIALIZING, ACQUIRING, GNSS_LOCKED, HOLDOVER, REACQUIRING, DEGRADED, FAULT} p4_ptp_state_t;
 p4_ptp_state_t p4_ptp_select(bool valid, bool locked, bool rtc, bool had_lock,
-    bool map_valid, bool date_conflict, int offset, uint64_t bound_ns,
+    bool map_valid, bool date_conflict, bool frequency_warming_up, int offset, uint64_t bound_ns,
     uint32_t error_limit_ns, uint64_t holdover_age_ns, uint32_t holdover_s);
 uint8_t p4_ptp_accuracy(p4_ptp_state_t state, uint64_t uncertainty_ns);
 

@@ -315,10 +315,14 @@ const p4_ptp_peer_t *p4_ptp_elect(p4_ptp_election_t *e, const p4_ptp_dataset_t *
 }
 
 p4_ptp_state_t p4_ptp_select(bool valid, bool locked, bool rtc, bool had_lock,
-    bool map_valid, bool date_conflict, int offset, uint64_t bound,
+    bool map_valid, bool date_conflict, bool frequency_warming_up, int offset, uint64_t bound,
     uint32_t error_limit, uint64_t holdover_age, uint32_t holdover_s) {
     if (!valid || !map_valid) return had_lock ? REACQUIRING : ACQUIRING;
-    if (date_conflict || !offset || bound > error_limit) return DEGRADED;
+    if (date_conflict || !offset) return DEGRADED;
+    /* The startup bound crosses the limit between consecutive PPS edges.
+     * Wait for the normal uncertainty model before qualifying GNSS for PTP. */
+    if (locked && frequency_warming_up) return had_lock ? REACQUIRING : ACQUIRING;
+    if (bound > error_limit) return DEGRADED;
     if (locked) return GNSS_LOCKED;
     if (had_lock && rtc && holdover_age < (uint64_t)holdover_s * P4_PTP_NS) return HOLDOVER;
     if (had_lock && rtc) return DEGRADED;

@@ -357,7 +357,8 @@ static void clock_quality(public_t *p, const p4_ptp_config_t *c, const p4_ptp_le
     uint64_t age = p->ref.last_pps_ns ? p->holdover_ns : UINT64_MAX;
     p->state = p4_ptp_select(p->ref.view.sample.time.valid, p->ref.view.sample.locked,
         p->ref.view.sample.time.quality == SNTP_QUALITY_RTC_SQW, had_lock, p->map_valid,
-        p->ref.calendar_conflict, p->offset, p->uncertainty, c->max_error_ns, age, c->holdover_s);
+        p->ref.calendar_conflict, p->ref.view.sample.uncertainty.frequency_warming_up,
+        p->offset, p->uncertainty, c->max_error_ns, age, c->holdover_s);
     p->accuracy = p4_ptp_accuracy(p->state, p->uncertainty);
     if (p->state == GNSS_LOCKED || p->state == HOLDOVER) {
         /* timeTraceable/frequencyTraceable are claimed only with live GNSS

@@ -11,6 +11,8 @@ typedef struct {
     uint64_t placement_window_ns;
     int64_t placement_offset_ns;
     bool placement_valid;
+    /* The PPS estimate still uses the startup frequency allowance. */
+    bool frequency_warming_up;
 } ntp_uncertainty_t;
 /* Reporting-only brackets of a physical low->high transition. Two slots let
  * a rejected/new PPS coexist with the previous trusted PPS during coast. */

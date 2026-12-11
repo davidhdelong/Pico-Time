@@ -215,15 +215,30 @@ static void management(void) {
 }
 
 static void states(void) {
-    assert(p4_ptp_select(false,false,false,false,false,false,0,0,1000,0,300)==ACQUIRING);
-    assert(p4_ptp_select(true,true,false,true,false,false,37,50,1000,0,300)==REACQUIRING);
-    assert(p4_ptp_select(true,true,false,true,true,true,37,50,1000,0,300)==DEGRADED);
-    assert(p4_ptp_select(true,true,false,true,true,false,0,50,1000,0,300)==DEGRADED);
-    assert(p4_ptp_select(true,true,false,true,true,false,37,50,1000,0,300)==GNSS_LOCKED);
-    assert(p4_ptp_select(true,false,true,true,true,false,37,50,1000,1000,300)==HOLDOVER);
-    assert(p4_ptp_select(true,false,true,true,true,false,37,1001,1000,1000,300)==DEGRADED);
-    assert(p4_ptp_select(true,false,true,true,true,false,37,50,1000,300*P4_PTP_NS,300)==DEGRADED);
-    assert(p4_ptp_select(true,false,true,false,true,false,37,50,1000,1000,300)==ACQUIRING);
+    assert(p4_ptp_select(false,false,false,false,false,false,false,0,0,1000,0,300)==ACQUIRING);
+    assert(p4_ptp_select(true,true,false,true,false,false,false,37,50,1000,0,300)==REACQUIRING);
+    assert(p4_ptp_select(true,true,false,true,true,true,false,37,50,1000,0,300)==DEGRADED);
+    assert(p4_ptp_select(true,true,false,true,true,false,false,0,50,1000,0,300)==DEGRADED);
+    assert(p4_ptp_select(true,true,false,true,true,false,false,37,50,1000,0,300)==GNSS_LOCKED);
+    assert(p4_ptp_select(true,true,false,true,true,false,false,37,1001,1000,0,300)==DEGRADED);
+    assert(p4_ptp_select(true,false,true,true,true,false,false,37,50,1000,1000,300)==HOLDOVER);
+    assert(p4_ptp_select(true,false,true,true,true,false,false,37,1001,1000,1000,300)==DEGRADED);
+    assert(p4_ptp_select(true,false,true,true,true,false,false,37,50,1000,300*P4_PTP_NS,300)==DEGRADED);
+    assert(p4_ptp_select(true,false,true,false,true,false,false,37,50,1000,1000,300)==ACQUIRING);
+    /* Exercise the real uncertainty model at both ends of a PPS interval. */
+    const uint32_t limit_ns = 1000000;
+    const ntp_uncertainty_t early = ntp_pps_uncertainty(0, 1200, 32, 0, 40, 59, 0);
+    const ntp_uncertainty_t late = ntp_pps_uncertainty(900000000, 1200, 32, 0, 40, 59, 0);
+    const ntp_uncertainty_t ready = ntp_pps_uncertainty(900000000, 1200, 32, 0, 40, 60, 0);
+    assert(early.total_ns < limit_ns && late.total_ns > limit_ns && ready.total_ns < limit_ns);
+    assert(p4_ptp_select(true,true,false,false,true,false,early.frequency_warming_up,37,
+        early.total_ns,limit_ns,0,300)==ACQUIRING);
+    assert(p4_ptp_select(true,true,false,false,true,false,late.frequency_warming_up,37,
+        late.total_ns,limit_ns,0,300)==ACQUIRING);
+    assert(p4_ptp_select(true,true,false,true,true,false,early.frequency_warming_up,37,
+        early.total_ns,limit_ns,0,300)==REACQUIRING);
+    assert(p4_ptp_select(true,true,false,false,true,false,ready.frequency_warming_up,37,
+        ready.total_ns,limit_ns,0,300)==GNSS_LOCKED);
     assert(p4_ptp_accuracy(GNSS_LOCKED,500)==0x29 && p4_ptp_accuracy(HOLDOVER,500)==0xfe);
 }
 
