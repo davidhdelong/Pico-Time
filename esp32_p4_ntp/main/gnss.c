@@ -84,24 +84,37 @@ size_t p4_gnss_ubx_uart_config(char *out, size_t capacity) {
     n=snprintf(out,capacity,"$%s*%02X\r\n",body,ck);
     return n>0 && (size_t)n<capacity ? (size_t)n : 0;
 }
-size_t p4_gnss_ubx_config(uint8_t *out, size_t capacity) {
-    /* UBX-CFG-VALSET, RAM layer only. F10 configuration keys are also listed
-     * in SparkFun's manufacturer library u-blox_config_keys.h. */
-    static const struct {uint32_t key, value; unsigned size;} settings[] = {
+static const struct {uint32_t key, value; unsigned size;} settings[] = {
         {0x10740001,1,1}, /* UART1 UBX output */
         {0x20910007,1,1}, /* NAV-PVT every navigation epoch */
-        {0x20910039,1,1}, /* NAV-DOP UART1 */
+        {0x20910039,5,1}, /* NAV-DOP UART1 */
         {0x20910016,1,1}, /* NAV-SAT UART1 */
         {0x2091017e,1,1}, /* TIM-TP UART1; validity-gated pulse correction */
         {0x30210001,1000,2}, {0x30210002,1,2}, /* 1 Hz navigation */
+        {0x20110021,2,1}, /* Stationary */
+        {0x2011001c,3,1}, /* UTC(USNO) */
+        {0x20910066,1,1}, /* NAV-CLOCK */
+        {0x2091005c,1,1}, /* NAV-TIMEUTC */
+        {0x20910048,1,1}, /* NAV-TIMEGPS */
         {0x20050023,0,1}, {0x20050030,1,1}, /* period and length units */
         {0x40050002,1000000,4}, {0x40050003,1000000,4},
-        {0x40050004,100000,4}, {0x40050005,100000,4},
+        {0x40050004,0,4}, {0x40050005,100000,4},
         {0x10050007,1,1}, {0x10050008,1,1}, {0x10050009,1,1},
         {0x1005000a,1,1}, {0x1005000b,1,1}, {0x2005000c,0,1} /* UTC */
     };
+
+#define SETTING_COUNT (sizeof(settings)/sizeof(settings[0]))
+
+/* GPS stays enabled for the configured USNO UTC reference. */
+static const uint32_t constellation_keys[] = {
+    0x1031001f, 0x10310021, 0x10310022, 0x10310024, 0x10310020, 0x10310026,
+};
+#define CONSTELLATION_COUNT (sizeof(constellation_keys)/sizeof(constellation_keys[0]))
+
+size_t p4_gnss_ubx_profile(uint8_t *out, size_t capacity, unsigned mask) {
     size_t payload = 4;
     for (unsigned i = 0; i < sizeof(settings)/sizeof(settings[0]); ++i) payload += 4 + settings[i].size;
+    if (mask) payload += CONSTELLATION_COUNT * 5;
     if (!out || capacity < payload + 8) return 0;
     out[0]=0xb5;out[1]=0x62;out[2]=0x06;out[3]=0x8a;
     out[4]=(uint8_t)payload;out[5]=(uint8_t)(payload>>8);
@@ -111,9 +124,66 @@ size_t p4_gnss_ubx_config(uint8_t *out, size_t capacity) {
         for (unsigned j=0;j<4;++j) out[pos++]=(uint8_t)(settings[i].key>>(j*8));
         for (unsigned j=0;j<settings[i].size;++j) out[pos++]=(uint8_t)(settings[i].value>>(j*8));
     }
+    if (mask) for (size_t i = 0; i < CONSTELLATION_COUNT; ++i) {
+        for (unsigned j = 0; j < 4; ++j) out[pos++] = (uint8_t)(constellation_keys[i] >> (8*j));
+        out[pos++] = (mask >> i) & 1u;
+    }
     uint8_t a=0,b=0;for (size_t i=2;i<pos;++i) {a+=out[i];b+=a;}
     out[pos++]=a;out[pos++]=b;return pos;
 }
+size_t p4_gnss_ubx_config(uint8_t *out, size_t capacity) {
+    return p4_gnss_ubx_profile(out, capacity, 0);
+}
+
+size_t p4_gnss_ubx_config_poll(uint8_t *out, size_t capacity, unsigned mask) {
+    const size_t payload = 4 + 4 * (SETTING_COUNT + (mask ? CONSTELLATION_COUNT : 0));
+    if (!out || capacity < payload + 8) return 0;
+    const uint8_t header[] = {0xb5, 0x62, 6, 0x8b, (uint8_t)payload, 0, 0, 0, 0, 0};
+    memcpy(out, header, sizeof(header));
+    size_t pos = sizeof(header);
+    for (size_t i = 0; i < SETTING_COUNT; ++i)
+        for (unsigned byte = 0; byte < 4; ++byte)
+            out[pos++] = (uint8_t)(settings[i].key >> (8 * byte));
+    if (mask) for (size_t i = 0; i < CONSTELLATION_COUNT; ++i)
+        for (unsigned j = 0; j < 4; ++j) out[pos++] = (uint8_t)(constellation_keys[i] >> (8*j));
+    uint8_t a = 0, b = 0;
+    for (size_t i = 2; i < pos; ++i) { a += out[i]; b += a; }
+    out[pos++] = a;
+    out[pos++] = b;
+    return pos;
+}
+
+bool p4_gnss_profile_readback(const ubx_frame_t *frame, bool require_values, unsigned mask) {
+    if (frame->cls != 6 || frame->id != 0x8b || frame->len < 4 ||
+        frame->payload[0] != 1 || frame->payload[1] || frame->payload[2] || frame->payload[3])
+        return false;
+    bool seen[SETTING_COUNT + CONSTELLATION_COUNT] = {0};
+    size_t count = SETTING_COUNT + (mask ? CONSTELLATION_COUNT : 0);
+    size_t pos = 4;
+    for (size_t n = 0; n < count; ++n) {
+        if (frame->len - pos < 4) return false;
+        uint32_t key = 0, value = 0;
+        for (unsigned byte = 0; byte < 4; ++byte)
+            key |= (uint32_t)frame->payload[pos++] << (8 * byte);
+        size_t i = 0;
+        while (i < SETTING_COUNT && settings[i].key != key) ++i;
+        while (i < count && i >= SETTING_COUNT && constellation_keys[i - SETTING_COUNT] != key) ++i;
+        if (i == count || seen[i]) return false;
+        size_t width = i < SETTING_COUNT ? settings[i].size : 1;
+        uint32_t expected = i < SETTING_COUNT ? settings[i].value : (mask >> (i - SETTING_COUNT)) & 1u;
+        if (frame->len - pos < width) return false;
+        seen[i] = true;
+        for (unsigned byte = 0; byte < width; ++byte)
+            value |= (uint32_t)frame->payload[pos++] << (8 * byte);
+        if (require_values && value != expected) return false;
+    }
+    return pos == frame->len;
+}
+
+bool p4_gnss_config_readback(const ubx_frame_t *frame, bool require_values) {
+    return p4_gnss_profile_readback(frame, require_values, 0);
+}
+
 bool p4_gnss_config_ack(const ubx_frame_t *f, bool *accepted) {
     if (f->cls != 5 || (f->id != 0 && f->id != 1) || f->len != 2 ||
         f->payload[0] != 6 || f->payload[1] != 0x8a) return false;

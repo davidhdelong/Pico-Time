@@ -31,6 +31,8 @@ typedef struct { int type; unsigned size; bool timeout_flag; } uart_event_t;
 static int uart_queue = 1, uart_stamps = 2;
 static unsigned uart_fifo_overflows, uart_buffer_overflows, uart_frame_errors, uart_parity_errors;
 static unsigned uart_stamp_faults;
+enum { BRIDGE_NORMAL, BRIDGE_ACTIVE };
+static unsigned gnss_bridge;
 static bool uart_stamp_lost, has_stamp, has_event, full, short_read, rx_enabled = true;
 static uint64_t fake_now, queued_stamp;
 static uart_event_t queued_event;

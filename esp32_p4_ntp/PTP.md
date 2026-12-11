@@ -160,3 +160,62 @@ appliance's counters. Client conformance and physical time transfer accuracy
 remain to be measured.
 
 Build with ESP-IDF tag v6.1.1 (commit 051e4c4eb20346e043cdd47bc388fde75ff8af63) and esp32_p4_ntp/tools/build.sh for the appropriate receiver and silicon family. The SDK version is included in the artifact directory name. UDP PTP, signaling and management writes, multiport/transparent-clock behavior, secondary GNSS, and precision hardware PPS output are deferred. Hardware timestamp behavior, interoperability, holdover performance and physical accuracy need independent validation. No external clients, switches, or other devices were configured for this implementation.
+
+## NEO-F10N startup configuration
+
+The P4 opens the existing UBX UART and polls MON-VER and the RAM configuration.
+The serial log reports the software and hardware versions and the MOD, FWVER
+and PROTVER extensions supplied by the receiver. A matching RAM configuration
+qualifies immediately. Otherwise the P4 writes the documented SPG settings to
+RAM, waits for VALSET acknowledgment, and verifies each key and value with
+VALGET before qualifying GNSS UTC. Unknown keys, missing replies and mismatches
+leave the receiver unqualified and the task retries. Receiver flash and backup
+storage require no writes.
+
+The profile uses 1 Hz navigation, a UTC-aligned 1 Hz rising-edge pulse with a
+100 ms locked pulse width and zero unlocked pulse width, the stationary
+navigation model, and USNO UTC. NAV-PVT and TIM-TP remain enabled at 1 Hz.
+NAV-DOP runs every five epochs, NAV-SAT keeps its existing rate, and NAV-CLOCK,
+NAV-TIMEUTC, and NAV-TIMEGPS are requested at 1 Hz. The extra messages are
+available on UBX UART and are groundwork for decoded telemetry. Validated
+NAV-PVT remains the epoch authority and the existing TIMELS handling controls
+leap metadata. Electrical verification of unlocked pulse suppression and
+comparison against an independent UTC reference are pending.
+
+## USB receiver maintenance bridge
+
+The UBX build exposes a local maintenance bridge on the existing 115200 baud
+USB serial console. Run `python3 esp32_p4_ntp/tools/gnss_bridge.py /dev/ttyACM0`
+with pySerial installed. The command prints a Linux pseudo-terminal path that
+starts at 38400 baud. The host bridge forwards receiver bytes and translates
+standard terminal baud settings into GNSS UART changes, including 9600 baud
+for ROM safeboot. The console's speed stays at 115200 baud. The bridge is
+paced by the console and does not provide modem-control signals.
+
+Entering maintenance retires the GNSS timing anchor, suppresses new PPS
+captures, and transfers UART ownership from normal receiver polling to the
+bridge. Time service follows its existing loss-of-GNSS policy. After the
+receiver utility has exited, Ctrl-C releases the bridge and restores the
+normal receiver baud, parser, and configuration verification. If the relay
+fails, the P4 stays in maintenance for recovery. Reconnect to the console
+and send `quit` once the receiver is ready for normal operation.
+
+Verify MON-VER and back up the receiver before any flash write. Validate the
+updater against the pseudo-terminal with the receiver still in normal mode.
+A receiver update and recovery test with the official utility remain hardware
+validation steps.
+
+## Constellation selection
+
+The GNSS settings page lets UBX installations select Galileo, BeiDou, QZSS,
+SBAS/WAAS, and NavIC. GPS stays enabled because the appliance asks the receiver
+for USNO UTC. The receiver retains its existing signal plan and per-band
+configuration. NavIC with plan 4 requires Selective L5 to be disabled on the
+receiver. The page uses the existing local update key for writes.
+
+On the P4, the AT24C32 at address 0x57 uses two dedicated records at offsets
+0x0e00 and 0x0e20. A save writes the alternate record and verifies it by
+reading it back. The selected mask is applied to receiver RAM through the
+GNSS task and verified by VALGET. The receiver configuration must qualify
+again after a change. A unit without a saved selection uses its receiver's
+existing constellation settings. A unit without an EEPROM rejects saves.

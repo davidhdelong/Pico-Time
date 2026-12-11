@@ -35,6 +35,24 @@ int main(void) {
     assert(c.association_latency_ns==50000000);
     p4_clock_fault(&c);assert(c.association_samples==0 && !c.epoch_known);
 
+    p4_clock_init(&c,1200);
+    train(&c,1,120,48000000);
+    const uint32_t accepted = c.samples;
+    for (unsigned i=121;i<=125;++i) {
+        uint64_t edge=(uint64_t)i*1000000000ULL+(i==121?60000:0);
+        assert(p4_clock_pps(&c,edge)==(i!=121));
+        if (i==121) assert(c.trusted_raw_ns==120000000000ULL);
+        assert(c.recovery.locked && c.samples>=accepted);
+        bool accepted_label=p4_clock_utc(&c,1795000000+i,edge+85000000);
+        assert(accepted_label==(i!=121));
+        assert(c.frequency_period_ns==1000000000u);
+        if (i<=122) assert(c.samples==accepted);
+    }
+    assert(c.association_latency_ns==85000000 && c.rejected==1);
+    /* A persistent displacement fails the two-period continuity check. */
+    assert(!p4_clock_pps(&c,126000060000ULL));
+    assert(!p4_clock_pps(&c,127000060000ULL));
+    assert(!c.recovery.locked && c.samples==0);
     p4_gnss_diagnostics_t d={0};ubx_frame_t f={.cls=1,.id=0x35,.len=32};
     f.payload[5]=2;f.payload[8]=0;f.payload[16]=8;f.payload[20]=2;f.payload[28]=8;
     assert(p4_gnss_diagnostics_ubx(&d,&f,1000000000));

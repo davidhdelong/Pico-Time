@@ -70,6 +70,15 @@ static uint32_t uart_fifo_overflows,uart_buffer_overflows,uart_frame_errors,uart
 static portMUX_TYPE trace_mux=portMUX_INITIALIZER_UNLOCKED;
 static uint8_t uart_trace[2048];static uint32_t uart_trace_count;
 static uint32_t receiver_probe_requested,pps_probe_active;
+enum { BRIDGE_NORMAL, BRIDGE_ENTER, BRIDGE_ACTIVE, BRIDGE_EXIT };
+static unsigned gnss_bridge;
+#if P4_GNSS_UBX
+static unsigned constellation_mask, verified_constellation_mask;
+static i2c_master_dev_handle_t gnss_eeprom;
+static SemaphoreHandle_t gnss_settings_mutex;
+static uint32_t gnss_settings_sequence;
+static unsigned gnss_settings_slot;
+#endif
 static uint32_t gnss_ubx_frames,gnss_nmea_frames;
 static uint32_t uart_rx_bytes, gnss_frames, gnss_utc_messages, config_attempts, config_acks, config_nacks, pps_edges;
 /* Embedded as read-only flash data by ESP-IDF; no runtime assets/CDN. */
@@ -84,7 +93,8 @@ static uint64_t IRAM_ATTR now_ns(void) {
 static void IRAM_ATTR on_pps(void *arg) {
     (void)arg;
     __atomic_add_fetch(&pps_edges,1,__ATOMIC_RELAXED);
-    if (__atomic_load_n(&pps_probe_active,__ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&pps_probe_active,__ATOMIC_RELAXED) ||
+        __atomic_load_n(&gnss_bridge,__ATOMIC_RELAXED) != BRIDGE_NORMAL) return;
     uint64_t ticks = 0;
     if (gptimer_get_captured_count(edge_timer, &ticks) != ESP_OK ||
         xQueueSendFromISR(pps_queue, &ticks, NULL) != pdTRUE)
@@ -147,9 +157,14 @@ static void timing_task(void *arg) {
         p4_ota_heartbeat(P4_UPDATE_PPS_LIVE);
         uint64_t ticks;
         if (xQueueReceive(pps_queue, &ticks, pdMS_TO_TICKS(100)) != pdTRUE) continue;
-        uint64_t now = now_ns(), ns = ticks * P4_TICK_NS;
-        uint32_t drops = (unsigned)__atomic_load_n(&queue_drops, __ATOMIC_RELAXED);
+        uint64_t ns = ticks * P4_TICK_NS;
         xSemaphoreTake(state_mutex, portMAX_DELAY);
+        if (__atomic_load_n(&gnss_bridge, __ATOMIC_ACQUIRE) != BRIDGE_NORMAL) {
+            xSemaphoreGive(state_mutex);
+            continue;
+        }
+        uint64_t now = now_ns();
+        uint32_t drops = (unsigned)__atomic_load_n(&queue_drops, __ATOMIC_RELAXED);
         if (drops != previous_drops || now < ns || now - ns > 200000000ULL) {
             p4_clock_fault(&clock_state); previous_drops = drops;
             /* Retire the whole untrusted stream, not just its last entry. */
@@ -297,6 +312,74 @@ static void rtc_bus_task(void *arg) {
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
+#if P4_GNSS_UBX
+/* Dedicated AT24C32 slots. Each record fits within one 32-byte page. */
+static const uint16_t gnss_slot_address[] = {0x0e00, 0x0e20};
+
+static bool constellation_mask_valid(unsigned mask) {
+    return mask <= 63 && (mask == 0 || (mask & 1));
+}
+
+static bool gnss_eeprom_read(unsigned slot, uint8_t data[12]) {
+    uint16_t address = gnss_slot_address[slot];
+    uint8_t pointer[] = {address >> 8, address};
+    return i2c_master_transmit_receive(gnss_eeprom, pointer, sizeof(pointer), data, 12, 30) == ESP_OK;
+}
+
+static void start_gnss_settings(void) {
+    gnss_settings_mutex = xSemaphoreCreateMutex();
+    assert(gnss_settings_mutex);
+    if (i2c_master_probe(rtc_bus, 0x57, 20) != ESP_OK) return;
+    const i2c_device_config_t config = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x57, .scl_speed_hz = 100000,
+    };
+    if (i2c_master_bus_add_device(rtc_bus, &config, &gnss_eeprom) != ESP_OK) return;
+    for (unsigned slot = 0; slot < 2; ++slot) {
+        uint8_t data[12];
+        if (!gnss_eeprom_read(slot, data) || memcmp(data, "PGN1", 4)) continue;
+        unsigned mask = data[4];
+        uint32_t sequence = data[6] | (uint32_t)data[7] << 8 |
+                            (uint32_t)data[8] << 16 | (uint32_t)data[9] << 24;
+        uint16_t check = (uint16_t)(sequence ^ (sequence >> 16) ^ mask ^ 0x9d8b);
+        if ((unsigned)data[4] + data[5] != 255 || !constellation_mask_valid(mask) ||
+            check != (data[10] | (uint16_t)data[11] << 8)) continue;
+        if (!gnss_settings_sequence || (int32_t)(sequence - gnss_settings_sequence) > 0) {
+            gnss_settings_sequence = sequence;
+            gnss_settings_slot = slot;
+            constellation_mask = mask;
+        }
+    }
+}
+
+static bool save_gnss_mask(unsigned mask) {
+    if (!gnss_eeprom || !constellation_mask_valid(mask)) return false;
+    xSemaphoreTake(gnss_settings_mutex, portMAX_DELAY);
+    bool written = true;
+    if (mask != __atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE) || !gnss_settings_sequence) {
+        unsigned slot = gnss_settings_slot ^ 1;
+        uint32_t sequence = gnss_settings_sequence + 1;
+        if (!sequence) sequence = 1;
+        uint16_t check = (uint16_t)(sequence ^ (sequence >> 16) ^ mask ^ 0x9d8b);
+        uint16_t address = gnss_slot_address[slot];
+        uint8_t record[] = {address >> 8, address, 'P','G','N','1', mask, (uint8_t)~mask,
+                            sequence, sequence >> 8, sequence >> 16, sequence >> 24, check, check >> 8};
+        uint8_t readback[12];
+        written = i2c_master_transmit(gnss_eeprom, record, sizeof(record), 30) == ESP_OK;
+        if (written) {
+            vTaskDelay(pdMS_TO_TICKS(12) + 1);
+            written = gnss_eeprom_read(slot, readback) && !memcmp(record + 2, readback, sizeof(readback));
+        }
+        if (written) {
+            gnss_settings_sequence = sequence;
+            gnss_settings_slot = slot;
+            __atomic_store_n(&constellation_mask, mask, __ATOMIC_RELEASE);
+        }
+    }
+    xSemaphoreGive(gnss_settings_mutex);
+    return written;
+}
+#endif
+
 static void start_rtc(void) {
     i2c_master_bus_config_t cfg={.i2c_port=I2C_NUM_0,.sda_io_num=P4_RTC_SDA,.scl_io_num=P4_RTC_SCL,
         .clk_source=I2C_CLK_SRC_DEFAULT,.glitch_ignore_cnt=7,.flags.enable_internal_pullup=true};
@@ -405,15 +488,22 @@ static void send_nmea(const char *body) {
 }
 #endif
 #if P4_GNSS_UBX
+static void poll_ubx_config(unsigned mask) {
+    uint8_t frame[160];
+    size_t n = p4_gnss_ubx_config_poll(frame, sizeof(frame), mask);
+    assert(n);
+    uart_write_bytes(UART_NUM_1, frame, n);
+}
+
 static void configure_ubx(void) {
-    uint8_t frame[160];size_t n=p4_gnss_ubx_config(frame,sizeof(frame));assert(n);
     char port[96];size_t port_n=p4_gnss_ubx_uart_config(port,sizeof(port));assert(port_n);
     __atomic_add_fetch(&config_attempts,1,__ATOMIC_RELAXED);
     uart_write_bytes(UART_NUM_1,port,port_n);
     ESP_ERROR_CHECK(uart_wait_tx_done(UART_NUM_1,pdMS_TO_TICKS(200)));
     vTaskDelay(pdMS_TO_TICKS(100));
-    uart_write_bytes(UART_NUM_1,frame,n);
-    ESP_ERROR_CHECK(uart_wait_tx_done(UART_NUM_1,pdMS_TO_TICKS(200)));
+    static const uint8_t version[] = {0xb5,0x62,0x0a,0x04,0,0,0x0e,0x34};
+    uart_write_bytes(UART_NUM_1, version, sizeof(version));
+    poll_ubx_config(__atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE));
 }
 #endif
 /* Read-only identity poll plus the NAV-PVT enable command used by the Pico.
@@ -430,7 +520,8 @@ static void probe_receiver(void) {
 /* The IDF driver calls this in the RX ISR, before it puts the matching
  * UART_DATA event on uart_queue. That event supplies the batch length. */
 static void IRAM_ATTR stamp_uart_rx(uart_port_t port, uart_select_notif_t event, BaseType_t *wake) {
-    if (port != UART_NUM_1 || event != UART_SELECT_READ_NOTIF) return;
+    if (port != UART_NUM_1 || event != UART_SELECT_READ_NOTIF ||
+        __atomic_load_n(&gnss_bridge,__ATOMIC_RELAXED) != BRIDGE_NORMAL) return;
     uint64_t at = now_ns();
     if (uxQueueMessagesWaitingFromISR(uart_queue) >= UART_BATCH_DEPTH ||
         xQueueSendFromISR(uart_stamps, &at, wake) != pdTRUE)
@@ -495,14 +586,63 @@ static void gnss_task(void *arg) {
     char line[192]; size_t used = 0; uint64_t first_ns = 0;
     uart_batch_t batch = {0};
 #if P4_GNSS_UBX
-    uint64_t last_config=now_ns(), last_leap_poll=0;
+    uint64_t last_config=now_ns(), last_leap_poll=0, verify_after=0;
+    enum { CONFIG_PROBE, CONFIG_ACK, CONFIG_VERIFY, CONFIG_READY } config_phase = CONFIG_PROBE;
+    unsigned mask = __atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE);
 #endif
     for (;;) {
         p4_ota_heartbeat(P4_UPDATE_GNSS_LIVE);
+#if P4_GNSS_UBX
+        unsigned bridge = __atomic_load_n(&gnss_bridge, __ATOMIC_ACQUIRE);
+        if (bridge == BRIDGE_ENTER) {
+            xSemaphoreTake(state_mutex, portMAX_DELAY);
+            receiver_configured = false;
+            p4_clock_fault(&clock_state);
+            xQueueReset(pps_queue);
+            xSemaphoreGive(state_mutex);
+            ESP_ERROR_CHECK(uart_wait_tx_done(UART_NUM_1,pdMS_TO_TICKS(500)));
+            reset_uart_rx();
+            __atomic_store_n(&gnss_bridge, BRIDGE_ACTIVE, __ATOMIC_RELEASE);
+        }
+        if (bridge == BRIDGE_EXIT) {
+            ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_1, P4_UBX_BAUD));
+            reset_uart_rx();
+            batch = (uart_batch_t){0};
+            used = first_ns = 0;
+            ubx_parser_init(&parser);
+            config_phase = CONFIG_PROBE;
+            verify_after = 0;
+            last_config = now_ns();
+            mask = __atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gnss_bridge, BRIDGE_NORMAL, __ATOMIC_RELEASE);
+            configure_ubx();
+            continue;
+        }
+        if (bridge != BRIDGE_NORMAL) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+#endif
         if (__atomic_exchange_n(&receiver_probe_requested,0,__ATOMIC_RELAXED)) probe_receiver();
 #if P4_GNSS_UBX
         uint64_t tick=now_ns();
-        if (p4_ptp_enabled() && (!last_leap_poll || tick-last_leap_poll >= 60ULL * P4_PTP_NS)) {
+        unsigned requested_mask = __atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE);
+        if (mask != requested_mask) {
+            mask = requested_mask;
+            xSemaphoreTake(state_mutex, portMAX_DELAY);
+            receiver_configured = false;
+            p4_clock_fault(&clock_state);
+            xSemaphoreGive(state_mutex);
+            config_phase = CONFIG_PROBE;
+            verify_after = 0;
+            last_config = tick;
+            configure_ubx();
+        }
+        if (verify_after && tick >= verify_after) {
+            verify_after = 0;
+            poll_ubx_config(mask);
+        }
+        if (!verify_after && (!last_leap_poll || tick-last_leap_poll >= 60ULL * P4_PTP_NS)) {
             static const uint8_t poll[] = {0xb5,0x62,0x01,0x26,0,0,0x27,0x76};
             uart_write_bytes(UART_NUM_1,poll,sizeof(poll));
             last_leap_poll=tick;
@@ -510,7 +650,7 @@ static void gnss_task(void *arg) {
         if (tick-last_config>=5000000000ULL) {
             last_config=tick;
             xSemaphoreTake(state_mutex,portMAX_DELAY);bool configured=receiver_configured;xSemaphoreGive(state_mutex);
-            if (!configured) configure_ubx();
+            if (!configured) { config_phase = CONFIG_PROBE; configure_ubx(); }
         }
 #endif
         uint8_t byte;
@@ -534,16 +674,45 @@ static void gnss_task(void *arg) {
             if (ubx_parser_feed(&parser, byte, received, &frame)) {
                 __atomic_add_fetch(&gnss_frames,1,__ATOMIC_RELAXED);
                 __atomic_add_fetch(&gnss_ubx_frames,1,__ATOMIC_RELAXED);
-                bool accepted;
-                if (p4_gnss_config_ack(&frame, &accepted)) {
-                    if (accepted) __atomic_add_fetch(&config_acks,1,__ATOMIC_RELAXED);
-                    else __atomic_add_fetch(&config_nacks,1,__ATOMIC_RELAXED);
-                    xSemaphoreTake(state_mutex, portMAX_DELAY);
-                    receiver_configured = accepted;
-                    if (!accepted) p4_clock_fault(&clock_state);
-                    xSemaphoreGive(state_mutex);
-                    ESP_LOGI(TAG, "Receiver UTC/PPS configuration %s", accepted ? "accepted" : "REJECTED");
+#if P4_GNSS_UBX
+                if (frame.cls == 0x0a && frame.id == 0x04 && frame.len >= 40) {
+                    ESP_LOGI(TAG, "GNSS software %.30s hardware %.10s",
+                             (const char *)frame.payload, (const char *)frame.payload + 30);
+                    for (size_t i = 40; i + 30 <= frame.len; i += 30) {
+                        const char *entry = (const char *)frame.payload + i;
+                        if (!strncmp(entry, "MOD=", 4) || !strncmp(entry, "FWVER=", 6) ||
+                            !strncmp(entry, "PROTVER=", 8)) ESP_LOGI(TAG, "GNSS %.30s", entry);
+                    }
                 }
+                if (config_phase == CONFIG_PROBE && p4_gnss_profile_readback(&frame, false, mask) &&
+                    !p4_gnss_profile_readback(&frame, true, mask)) {
+                    uint8_t settings[192];
+                    size_t n = p4_gnss_ubx_profile(settings, sizeof(settings), mask);
+                    assert(n);
+                    uart_write_bytes(UART_NUM_1, settings, n);
+                    config_phase = CONFIG_ACK;
+                }
+                bool accepted;
+                if (config_phase == CONFIG_ACK && p4_gnss_config_ack(&frame, &accepted)) {
+                    if (accepted) {
+                        __atomic_add_fetch(&config_acks,1,__ATOMIC_RELAXED);
+                        config_phase = CONFIG_VERIFY;
+                        verify_after = now_ns() + 550000000ULL;
+                    } else {
+                        __atomic_add_fetch(&config_nacks,1,__ATOMIC_RELAXED);
+                        config_phase = CONFIG_PROBE;
+                    }
+                }
+                if ((config_phase == CONFIG_VERIFY || config_phase == CONFIG_PROBE) &&
+                    p4_gnss_profile_readback(&frame, true, mask)) {
+                    xSemaphoreTake(state_mutex, portMAX_DELAY);
+                    receiver_configured = true;
+                    verified_constellation_mask = mask;
+                    xSemaphoreGive(state_mutex);
+                    config_phase = CONFIG_READY;
+                    ESP_LOGI(TAG, "Verified receiver configuration in RAM");
+                }
+#endif
                 xSemaphoreTake(state_mutex,portMAX_DELAY);
                 (void)p4_gnss_diagnostics_ubx(&gnss_diagnostics,&frame,frame.first_byte_ns);
                 ubx_tim_tp_t pulse;
@@ -1164,13 +1333,94 @@ static void poll_pps_pin(const char *label) {
     printf("PPS GPIO%d %s: low=%u high=%u transitions=%u IRQ_edges=%u\n",P4_GPS_PPS,label,low,high,changes,
         (unsigned)(__atomic_load_n(&pps_edges,__ATOMIC_RELAXED)-before));fflush(stdout);
 }
+#if P4_GNSS_UBX
+static void bridge_command(const char *command) {
+    uint8_t data[48];
+    if (!strcmp(command, "quit")) {
+        __atomic_store_n(&gnss_bridge, BRIDGE_EXIT, __ATOMIC_RELEASE);
+    } else if (!strncmp(command, "baud ", 5)) {
+        char *end;
+        long baud = strtol(command + 5, &end, 10);
+        if (*end || baud < 9600 || baud > 921600 ||
+            uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(500)) != ESP_OK ||
+            uart_set_baudrate(UART_NUM_1, (uint32_t)baud) != ESP_OK) {
+            puts("GNSS-BRIDGE ERROR");
+            return;
+        }
+    } else if (!strncmp(command, "tx ", 3)) {
+        const char *hex = command + 3;
+        size_t n = strlen(hex);
+        if (!n || n % 2 || n / 2 > sizeof(data) ||
+            strspn(hex, "0123456789abcdefABCDEF") != n) {
+            puts("GNSS-BRIDGE ERROR");
+            return;
+        }
+        for (size_t i = 0; i < n / 2; ++i) {
+            char byte[] = {hex[2*i], hex[2*i+1], 0};
+            data[i] = (uint8_t)strtoul(byte, NULL, 16);
+        }
+        if (uart_write_bytes(UART_NUM_1, data, n / 2) != (int)(n / 2)) {
+            puts("GNSS-BRIDGE ERROR");
+            return;
+        }
+    } else if (!strcmp(command, "rx")) {
+        int size = uart_read_bytes(UART_NUM_1, data, sizeof(data), 0);
+        if (size < 0) { puts("GNSS-BRIDGE ERROR"); return; }
+        printf("GNSS-BRIDGE RX ");
+        for (int i = 0; i < size; ++i) printf("%02x", data[i]);
+        putchar('\n');
+        return;
+    } else {
+        puts("GNSS-BRIDGE ERROR");
+        return;
+    }
+    puts("GNSS-BRIDGE OK");
+}
+#endif
+
 static void serial_status_task(void *arg) {
-    (void)arg;char command[24];size_t used=0;bool overflow=false;
+    (void)arg;char command[104];size_t used=0;bool overflow=false;
     for (;;) {
         uint8_t byte;
         if (esp_rom_output_rx_one_char(&byte)!=0) {vTaskDelay(pdMS_TO_TICKS(20));continue;}
         if (byte=='\r' || byte=='\n') {
             command[used]=0;
+#if P4_GNSS_UBX
+            if (__atomic_load_n(&gnss_bridge, __ATOMIC_ACQUIRE) == BRIDGE_ACTIVE) {
+                if (overflow) puts("GNSS-BRIDGE ERROR");
+                else if (used) bridge_command(command);
+                fflush(stdout);
+                used=0;overflow=false;
+                continue;
+            }
+            if (!overflow && !strcmp(command, "gnss-eeprom")) {
+                printf("GNSS EEPROM %s mask %u\n", gnss_eeprom ? "present" : "absent",
+                       __atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE));
+                fflush(stdout);
+                used=0;
+                continue;
+            }
+            if (!overflow && !strncmp(command, "gnss-mask ", 10)) {
+                const char *value = command + 10;
+                unsigned mask = (unsigned)strtoul(value, NULL, 10);
+                bool valid = *value && strspn(value, "0123456789") == strlen(value) &&
+                             mask && constellation_mask_valid(mask);
+                puts(valid && save_gnss_mask(mask) ? "GNSS EEPROM saved and verified" :
+                     "GNSS EEPROM save failed");
+                fflush(stdout);
+                used=0;
+                continue;
+            }
+            if (!overflow && !strcmp(command, "gnss-bridge")) {
+                __atomic_store_n(&gnss_bridge, BRIDGE_ENTER, __ATOMIC_RELEASE);
+                while (__atomic_load_n(&gnss_bridge, __ATOMIC_ACQUIRE) == BRIDGE_ENTER)
+                    vTaskDelay(1);
+                puts("GNSS-BRIDGE OK");
+                fflush(stdout);
+                used=0;
+                continue;
+            }
+#endif
             if (!overflow && !strcmp(command,"status")) {
                 static char body[8192];int n=build_health_body(body,sizeof(body));
                 if (n>=0 && n<(int)sizeof(body)) printf("%s\n",body);
@@ -1220,12 +1470,65 @@ static void serial_status_task(void *arg) {
         else overflow=true;
     }
 }
+#if P4_GNSS_UBX
+extern const char gnss_html_start[] asm("_binary_gnss_html_start");
+
+static esp_err_t gnss_settings_page(httpd_req_t *req) {
+    return httpd_resp_sendstr(req, gnss_html_start);
+}
+
+static esp_err_t gnss_settings_get(httpd_req_t *req) {
+    char response[128];
+    xSemaphoreTake(state_mutex, portMAX_DELAY);
+    unsigned mask = __atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE);
+    bool ready = receiver_configured && verified_constellation_mask == mask;
+    xSemaphoreGive(state_mutex);
+    snprintf(response, sizeof(response), "{\"mask\":%u,\"eeprom\":%s,\"verified\":%s}",
+             mask, gnss_eeprom ? "true" : "false", ready ? "true" : "false");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, response);
+}
+
+static esp_err_t gnss_settings_save(httpd_req_t *req) {
+    if (!p4_ota_authenticated(req)) {
+        httpd_resp_set_status(req, "401 Unauthorized");
+        return httpd_resp_sendstr(req, "Invalid update key");
+    }
+    char body[4] = {0};
+    if (!req->content_len || req->content_len >= sizeof(body))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid constellation mask");
+    size_t received = 0;
+    while (received < req->content_len) {
+        int n = httpd_req_recv(req, body + received, req->content_len - received);
+        if (n <= 0) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Incomplete request");
+        received += n;
+    }
+    unsigned mask = (unsigned)strtoul(body, NULL, 10);
+    if (strspn(body, "0123456789") != received || !mask || !constellation_mask_valid(mask))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid constellation mask");
+    if (__atomic_load_n(&gnss_bridge, __ATOMIC_ACQUIRE) != BRIDGE_NORMAL) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "GNSS maintenance active");
+    }
+    if (!save_gnss_mask(mask)) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "EEPROM write or readback unavailable");
+    }
+    httpd_resp_set_status(req, "202 Accepted");
+    return httpd_resp_sendstr(req, "Saved and verified in EEPROM. The receiver is applying the selection.");
+}
+#endif
+
 void app_main(void) {
     p4_ota_init();
     state_mutex = xSemaphoreCreateMutex();status_mutex=xSemaphoreCreateMutex();assert(state_mutex&&status_mutex);
     start_timers();
     assert(xTaskCreate(timing_task, "pps", 4096, NULL, 18, NULL) == pdPASS);
-    start_rtc(); start_gnss();
+    start_rtc();
+#if P4_GNSS_UBX
+    start_gnss_settings();
+#endif
+    start_gnss();
     history_mutex = xSemaphoreCreateMutex();
     assert(history_mutex);
     timing_history = heap_caps_calloc(1, sizeof(*timing_history), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1237,7 +1540,7 @@ void app_main(void) {
     start_ethernet();
     assert(xTaskCreate(ntp_task, "ntp-server", 6144, NULL, 10, NULL) == pdPASS);
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG(); cfg.stack_size = 8192; cfg.max_open_sockets = 4;
-    cfg.max_uri_handlers = 20;
+    cfg.max_uri_handlers = 24;
     cfg.lru_purge_enable = true; cfg.recv_wait_timeout = cfg.send_wait_timeout = 3;
     httpd_handle_t http; ESP_ERROR_CHECK(httpd_start(&http, &cfg));
     httpd_uri_t home = {.uri = "/", .method = HTTP_GET, .handler = page_handler};
@@ -1245,6 +1548,15 @@ void app_main(void) {
     ESP_ERROR_CHECK(httpd_register_uri_handler(http, &home)); ESP_ERROR_CHECK(httpd_register_uri_handler(http, &health));
     const httpd_uri_t history = {.uri = "/api/history", .method = HTTP_GET, .handler = history_handler};
     ESP_ERROR_CHECK(httpd_register_uri_handler(http, &history));
+#if P4_GNSS_UBX
+    const httpd_uri_t gnss_routes[] = {
+        {.uri="/gnss", .method=HTTP_GET, .handler=gnss_settings_page},
+        {.uri="/api/gnss/config", .method=HTTP_GET, .handler=gnss_settings_get},
+        {.uri="/api/gnss/config", .method=HTTP_POST, .handler=gnss_settings_save},
+    };
+    for (size_t i=0; i<sizeof(gnss_routes)/sizeof(gnss_routes[0]); ++i)
+        ESP_ERROR_CHECK(httpd_register_uri_handler(http, &gnss_routes[i]));
+#endif
     ESP_ERROR_CHECK(p4_ota_register(http));
     ESP_ERROR_CHECK(p4_ptp_register(http));
     ESP_LOGI(TAG, "GNSS %s: RX GPIO%d TX GPIO%d PPS GPIO%d; Ethernet only", P4_GNSS_UBX ? "UBX" : "L76K", P4_GPS_RX, P4_GPS_TX, P4_GPS_PPS);

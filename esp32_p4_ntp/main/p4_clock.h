@@ -25,6 +25,8 @@ typedef struct {
     uint32_t period_ns, frequency_period_ns, intervals[P4_INTERVALS], count, next, samples;
     uint64_t rejected, capture_faults;
     uint32_t generation, phase_generation;
+    uint64_t latency_candidate_sequence, pre_outlier_edge_ns;
+    uint32_t latency_candidate_ns;
     uint32_t association_latency_ns, association_window_ns, association_samples;
     uint32_t association_history[P4_INTERVALS], association_count, association_next;
     uint64_t association_edge_ns, association_rejected;

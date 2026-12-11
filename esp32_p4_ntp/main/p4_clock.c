@@ -36,6 +36,7 @@ static void reset_association(p4_clock_t *c) {
     c->association_latency_ns = 0;
     c->association_window_ns = 900000000u;
     c->association_edge_ns = 0;
+    c->latency_candidate_sequence = 0;
 }
 void p4_clock_init(p4_clock_t *c, uint64_t bound) {
     memset(c, 0, sizeof(*c)); c->capture_bound_ns = bound;
@@ -44,6 +45,7 @@ void p4_clock_init(p4_clock_t *c, uint64_t bound) {
 }
 static void reset_discipline(p4_clock_t *c) {
     ++c->phase_generation;
+    c->pre_outlier_edge_ns = 0;
     p4_regression_reset(&c->regression);
     p4_stability_reset(&c->stability);
     p4_phase_reset(&c->phase);
@@ -76,10 +78,22 @@ bool p4_clock_utc(p4_clock_t *c, int64_t epoch, uint64_t message_ns) {
     uint32_t latency = (uint32_t)(message_ns-c->edge_ns);
     if (c->association_samples >= 8 &&
         llabs((int64_t)latency-c->association_latency_ns) > c->association_window_ns) {
-        ++c->association_rejected;
-        ++c->association_latency_rejected;
-        return false;
+        bool predicted = c->epoch_known && c->recovery.locked && epoch == c->epoch_s &&
+                         c->association_edge_ns != c->edge_ns;
+        bool consecutive = c->latency_candidate_sequence &&
+                           c->pps_sequence - c->latency_candidate_sequence == 1;
+        if (predicted && consecutive &&
+            llabs((int64_t)latency - c->latency_candidate_ns) <= c->association_window_ns) {
+            reset_association(c);
+        } else {
+            c->latency_candidate_sequence = predicted ? c->pps_sequence : 0;
+            c->latency_candidate_ns = latency;
+            ++c->association_rejected;
+            ++c->association_latency_rejected;
+            return false;
+        }
     }
+    c->latency_candidate_sequence = 0;
     if (c->epoch_known && epoch != c->epoch_s) {
         ++c->generation;
         c->trusted_ns = 0;
@@ -146,11 +160,24 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
     c->last_interval_ns=delta<=UINT32_MAX?(uint32_t)delta:0;
     c->innovation_ns = (int64_t)delta - c->frequency_period_ns;
     bool good = delta >= PPS_MIN_PERIOD_NS && delta <= PPS_MAX_PERIOD_NS;
+    bool skip_interval = false;
     if (good && c->count >= 3) {
         p4_servo_statistics_t statistics=p4_clock_servo_statistics(c);
         uint32_t center=statistics.median_ns;uint64_t threshold=statistics.threshold_ns;
         uint64_t residual = delta > center ? delta - center : center - delta;
-        if (residual > threshold) { good = false; ++c->rejected; }
+        if (c->pre_outlier_edge_ns) {
+            /* Both intervals around one displaced edge are contaminated. */
+            int64_t span_error = (int64_t)(ns - c->pre_outlier_edge_ns) - 2LL * center;
+            skip_interval = llabs(span_error) <= (int64_t)threshold;
+            good = skip_interval;
+            c->pre_outlier_edge_ns = 0;
+        } else if (residual > threshold) {
+            ++c->rejected;
+            if (c->phase.active && c->recovery.locked) {
+                c->pre_outlier_edge_ns = c->edge_ns;
+                skip_interval = true;
+            } else good = false;
+        }
     }
     if (c->epoch_known && delta >= PPS_MIN_PERIOD_NS && delta <= PPS_MAX_PERIOD_NS) ++c->epoch_s;
     else c->epoch_known = false;
@@ -173,7 +200,7 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
     /* Repeated consistent intervals establish a genuine oscillator-rate change;
      * otherwise a spike guard could freeze frequency acquisition indefinitely. */
     bool confirmed_rate=c->frequency_suspects>=3;
-    bool train_frequency=good && (confirmed_rate || (!phase_outlier && !c->phase_previous_outlier));
+    bool train_frequency=good && !skip_interval && (confirmed_rate || (!phase_outlier && !c->phase_previous_outlier));
     c->phase_previous_outlier=phase_outlier && !confirmed_rate;
     if (rate_changed) {
         c->count = c->next = 0;
@@ -192,6 +219,11 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
     }
     c->edge_ns = ns;
     bool dated = c->epoch_known && timing_edge_fresh(ns, c->message_ns, PPS_UTC_LABEL_MAX_NS);
+    /* One predicted UTC label can corroborate continuity while a second
+     * label confirms a new serial latency. Bound coast from the last accepted label. */
+    if (!dated && c->epoch_known && c->latency_candidate_sequence &&
+        c->pps_sequence - c->latency_candidate_sequence == 1 &&
+        timing_edge_fresh(ns, c->message_ns, 2500000000ULL)) dated = true;
     bool recent_date = c->epoch_known && timing_edge_fresh(ns, c->message_ns, GNSS_MSG_FRESH_NS);
     if (good && recent_date && !dated) ++c->association_stale_pps;
 
@@ -201,13 +233,16 @@ bool p4_clock_pps(p4_clock_t *c, uint64_t ns) {
         (void)p4_stability_observe(&c->stability, ns);
         if (train_frequency)
             (void)p4_regression_observe(&c->regression, ns);
-        else
+        else if (!skip_interval)
             p4_regression_reset(&c->regression);
     } else if (c->phase.active || c->stability.count || c->regression.count) {
         reset_discipline(c);
     }
 
     if (gnss_recovery_observe(&c->recovery, ns, good && dated)) {
+        /* Coast on the last trusted anchor until the next physical edge
+         * resolves the suspect interval. RTC calibration uses this anchor too. */
+        if (c->pre_outlier_edge_ns) return false;
         c->trusted_ns = ns;
         c->trusted_epoch_s = c->epoch_s;
         c->trusted_raw_ns = c->raw_edge_ns;

@@ -12,6 +12,10 @@ bool p4_gnss_nmea(char *line, p4_gnss_t *out);
 bool p4_gnss_ubx(const ubx_frame_t *frame, p4_gnss_t *out);
 size_t p4_gnss_ubx_uart_config(char *out, size_t capacity);
 size_t p4_gnss_ubx_config(uint8_t *out, size_t capacity);
+size_t p4_gnss_ubx_profile(uint8_t *out, size_t capacity, unsigned mask);
+size_t p4_gnss_ubx_config_poll(uint8_t *out, size_t capacity, unsigned mask);
+bool p4_gnss_profile_readback(const ubx_frame_t *frame, bool require_values, unsigned mask);
+bool p4_gnss_config_readback(const ubx_frame_t *frame, bool require_values);
 bool p4_gnss_config_ack(const ubx_frame_t *frame, bool *accepted);
 
 /* Navigation diagnostics never qualify UTC or change navigation fix state. */

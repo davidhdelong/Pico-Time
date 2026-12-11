@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GNSS settings</title>
+<style>
+body{font:16px system-ui;max-width:36rem;margin:3rem auto;padding:0 1rem;color-scheme:light dark}
+label{display:block;margin:.75rem 0}button,input{font:inherit}button{padding:.4rem .85rem}
+</style>
+<a href="/">P4 dashboard</a>
+<h1>GNSS constellations</h1>
+<p>GPS stays enabled for the configured USNO UTC reference. Changes can interrupt timing while the receiver reacquires.</p>
+<form id="settings">
+<fieldset id="options" disabled>
+<legend>Receiver selection</legend>
+<label><input type="checkbox" checked disabled> GPS</label>
+<label><input type="checkbox" value="2"> Galileo</label>
+<label><input type="checkbox" value="4"> BeiDou</label>
+<label><input type="checkbox" value="8"> QZSS</label>
+<label><input type="checkbox" value="16"> SBAS / WAAS</label>
+<label><input type="checkbox" value="32"> NavIC</label>
+<label>Update key <input id="key" type="password" required autocomplete="off"></label>
+<button>Save to EEPROM</button>
+</fieldset>
+</form>
+<p id="status" role="status">Loading receiver settings</p>
+<script>
+const options = document.querySelector('#options');
+const statusLine = document.querySelector('#status');
+const boxes = [...options.querySelectorAll('input[type=checkbox][value]')];
+const api = '/api/gnss/config';
+async function load() {
+  const reply = await fetch(api, {cache:'no-store'});
+  if (!reply.ok) throw Error(await reply.text());
+  const data = await reply.json();
+  if (data.mask) boxes.forEach(box => { box.checked = Boolean(data.mask & Number(box.value)); });
+  else boxes.forEach(box => { box.checked = Number(box.value) <= 4; });
+  options.disabled = !data.eeprom;
+  statusLine.textContent = !data.eeprom ? 'EEPROM unavailable. The receiver uses its existing selection.' :
+    !data.mask ? 'No EEPROM selection saved. These checkboxes are a suggested starting selection.' :
+    data.verified ? 'Saved selection verified on the receiver.' : 'Waiting for receiver readback.';
+  return data;
+}
+document.querySelector('#settings').addEventListener('submit', async event => {
+  event.preventDefault();
+  const key = document.querySelector('#key');
+  const mask = boxes.reduce((sum, box) => sum + (box.checked ? Number(box.value) : 0), 1);
+  options.disabled = true;
+  try {
+    const reply = await fetch(api, {method:'POST', headers:{'X-Update-Key':key.value}, body:String(mask)});
+    statusLine.textContent = await reply.text();
+    if (reply.ok) setTimeout(() => load().catch(error => {statusLine.textContent = error.message;}), 2000);
+  } catch (error) { statusLine.textContent = error.message; }
+  finally { key.value = ''; options.disabled = false; }
+});
+load().catch(error => {statusLine.textContent = error.message;});
+</script>
+</html>
