@@ -26,6 +26,7 @@ struct Reader {
     pieces: VecDeque<Result<Vec<u8>, Failure>>,
     calls: usize,
     wait: bool,
+    allow_short_buffer: bool,
 }
 impl ErrorType for Reader {
     type Error = Failure;
@@ -33,7 +34,7 @@ impl ErrorType for Reader {
 impl Read for Reader {
     async fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Failure> {
         self.calls += 1;
-        assert_eq!(buffer.len(), 256); // full header block is never buffered
+        assert!(buffer.len() == 256 || (self.allow_short_buffer && buffer.len() < 256)); // full header block is never buffered
         if self.wait {
             return pending().await;
         }
@@ -64,6 +65,7 @@ fn reader(pieces: Vec<Result<Vec<u8>, Failure>>) -> Reader {
         pieces: pieces.into(),
         calls: 0,
         wait: false,
+        allow_short_buffer: false,
     }
 }
 
@@ -137,4 +139,34 @@ fn stalled_read_yields_and_can_be_cancelled_by_the_callers_absolute_deadline() {
         ready(receive::receive(&mut input, false)),
         Ok(Some(Route::Dashboard))
     );
+}
+
+mod wwvb_settings {
+    pub use pico_time_core::wwvb_settings::BODY_LIMIT;
+}
+
+#[path = "../../firmware/src/wwvb_http.rs"]
+mod wwvb_http;
+
+#[test]
+fn broadcaster_settings_accept_split_body_and_reject_untrusted_content_types() {
+    let body = b"Test\nOPEN\n\nUTC\n10.251.0.11";
+    let header = format!("POST /api/settings HTTP/1.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", body.len());
+    let mut first = header.into_bytes();
+    first.extend_from_slice(&body[..3]);
+    let mut input = reader(vec![Ok(first), Ok(body[3..].to_vec())]);
+    input.allow_short_buffer = true;
+    let (route, received) = ready(wwvb_http::receive_client(&mut input)).unwrap().unwrap();
+    assert_eq!(route, Route::SaveClientSettings);
+    assert_eq!(&received[..], body);
+    for headers in [
+        "Content-Type: text/plain\r\nContent-Length: 1",
+        "Content-Type: application/octet-stream\r\nContent-Length: 1\r\nContent-Length: 1",
+        "Content-Type: application/octet-stream\r\nContent-Length: 1\r\nTransfer-Encoding: chunked",
+    ] {
+        let message = format!("POST /api/settings HTTP/1.1\r\n{headers}\r\n\r\na");
+        let mut input = reader(vec![Ok(message.into_bytes())]);
+        let (route, _) = ready(wwvb_http::receive_client(&mut input)).unwrap().unwrap();
+        assert_eq!(route, Route::BadRequest);
+    }
 }

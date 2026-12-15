@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pico WWVB broadcaster</title>
+<style>
+  :root {color-scheme:dark;--bg:#0a1117;--surface:#101c24;--line:#253641;--ink:#edf6f6;--muted:#adc0c8;--mint:#87f1cf;--amber:#ffc67a}
+  * {box-sizing:border-box}
+  body {margin:0;background:radial-gradient(ellipse at top right,#123332 0,transparent 46rem),var(--bg);color:var(--ink);font:1rem system-ui,sans-serif}
+  .wrap {max-width:68rem;margin:auto;padding:0 clamp(1rem,4vw,2.5rem)}
+  header {border-bottom:1px solid var(--line)}
+  .mast {min-height:5rem;display:flex;align-items:center;justify-content:space-between;gap:1rem}
+  .brand {display:flex;align-items:center;gap:.8rem;font-size:1.2rem;font-weight:760}
+  .mark {display:grid;place-items:center;width:2.4rem;height:2.4rem;border:1px solid #457b70;border-radius:.65rem;color:var(--mint);font:700 1rem ui-monospace,monospace}
+  .mast small {color:var(--muted)}
+  main.wrap {padding-block:clamp(1.5rem,5vw,3.2rem) 3rem}
+  .overview,.controls {display:grid;gap:1rem;grid-template-columns:1.4fr 1fr}
+  .controls {margin-top:1rem;grid-template-columns:1fr 1fr;align-items:start}
+  .card {background:var(--surface);border:1px solid var(--line);border-radius:1rem;padding:clamp(1rem,3vw,1.65rem);min-width:0}
+  .label {color:var(--muted);font-size:.83rem;font-weight:650;letter-spacing:.05em}
+  .digits {display:block;margin:.35rem 0;font:clamp(2.1rem,8vw,5rem)/1.13 ui-monospace,monospace;letter-spacing:-.065em;font-variant-numeric:tabular-nums;color:var(--mint);white-space:nowrap}
+  #utc {color:var(--muted);font: .92rem ui-monospace,monospace;margin:.55rem 0 0}
+  #source {margin:.9rem 0 0}
+  h1,h2,p {margin:0}
+  h1 {font-size:1.25rem}
+  h2 {font-size:1.05rem;margin-bottom:1rem}
+  .tx {display:flex;align-items:center;gap:.75rem;margin:.85rem 0;font-size:clamp(1.2rem,3vw,1.75rem);font-weight:740}
+  .lamp {flex:none;width:.7rem;height:.7rem;border-radius:50%;background:#83949e}
+  [data-state=active] .lamp {background:var(--mint);box-shadow:0 0 1.1rem #87f1cf80}
+  [data-state=waiting] .lamp {background:var(--amber)}
+  [data-state=active] #carrier {color:var(--mint)}
+  .detail,.hint {color:var(--muted);font-size:.9rem;line-height:1.5}
+  .detail + .detail {margin-top:.55rem}
+  .hint {margin:.55rem 0 .9rem}
+  label {display:grid;gap:.35rem;margin:.7rem 0;font-size:.92rem}
+  .check {display:flex;align-items:center;gap:.55rem;min-height:1.8rem}
+  .pair {display:grid;grid-template-columns:1fr 1fr;gap:.75rem}
+  input,select,button {font:inherit;border:1px solid #3b505b;border-radius:.5rem;color:var(--ink)}
+  input:not([type=checkbox]),select {background:#0a151d;padding:.54rem .65rem;width:100%;min-width:0}
+  input[type=checkbox] {accent-color:var(--mint)}
+  button {padding:.58rem .9rem;background:var(--mint);color:#08261e;font-weight:720;cursor:pointer;margin-top:.55rem}
+  button:disabled {opacity:.55;cursor:default}
+  :focus-visible {outline:2px solid var(--mint);outline-offset:3px}
+  output {display:block;color:var(--muted);font-size:.9rem;margin-top:.7rem}
+  output:empty {display:none}
+  @media(max-width:42rem) {.overview,.controls {grid-template-columns:1fr}.mast {min-height:4rem}}
+</style>
+<header>
+  <div class="wrap mast">
+    <div class="brand"><span class="mark" aria-hidden="true">W</span> WWVB Broadcaster</div>
+    <small>Pico 2 W · 60 kHz</small>
+  </div>
+</header>
+<main class="wrap">
+  <div class="overview">
+    <section class="card" aria-label="Live clock">
+      <p id="display-time" class="label">Local time</p>
+      <time id="clock" class="digits">--:--:--</time>
+      <p id="utc"></p>
+      <p id="source" role="status">Connecting</p>
+    </section>
+    <section class="card" id="transmitter" data-state="off" aria-labelledby="tx-title">
+      <h1 id="tx-title">WWVB transmitter</h1>
+      <div class="tx"><span class="lamp" aria-hidden="true"></span><span id="carrier" role="status">Checking</span></div>
+      <p id="tx-detail" class="detail">Waiting for device telemetry.</p>
+      <p class="detail">Status reflects the Pico’s transmit logic. RF reception is measured at the receiving clock.</p>
+    </section>
+  </div>
+  <div class="controls">
+  <section class="card">
+    <h2>Broadcast schedule</h2>
+<form id="schedule">
+  <label class="check"><input id="enabled" type="checkbox"> Enable WWVB</label>
+  <label class="check"><input id="holdover" type="checkbox"> Allow broadcast during RTC holdover</label>
+  <p class="hint">Schedule uses the Pico’s timezone. Equal start and stop times enable all-day broadcasting.</p>
+  <div class="pair">
+  <label>Start <input id="start" type="time" required value="00:00"></label>
+  <label>Stop <input id="stop" type="time" required value="00:00"></label>
+  </div>
+  <button id="save" disabled>Save schedule</button>
+</form>
+<output id="result" aria-live="polite"></output>
+</section>
+<section class="card">
+<h2>Device settings</h2>
+<form id="device">
+  <label>Wi-Fi network <input id="ssid" required maxlength="32" autocomplete="off"></label>
+  <label>Wi-Fi security <select id="auth">
+    <option>WPA2_AES</option><option>WPA3</option><option>WPA2_WPA3</option><option>OPEN</option>
+  </select></label>
+  <label>Wi-Fi password <input id="password" type="password" maxlength="64" autocomplete="new-password"></label>
+  <p class="hint">Leave the password blank to keep it for the same network and security mode.</p>
+  <label>Timezone <select id="zone" required><!-- timezone options --></select></label>
+  <label>NTP server IPv4 address <input id="server" required inputmode="decimal" maxlength="15"></label>
+  <button id="save-device" disabled>Save device settings</button>
+</form>
+<output id="device-result" aria-live="polite"></output>
+<button id="reset-device" type="button" disabled>Reset saved settings</button>
+</section>
+</div>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const states = [
+  ['off', 'Off', 'WWVB is disabled.'],
+  ['waiting', 'Waiting for time', 'The transmitter needs NTP time or qualified RTC holdover.'],
+  ['waiting', 'Waiting for timezone', 'A timezone is needed for the saved schedule.'],
+  ['waiting', 'Outside schedule', 'WWVB is enabled and will resume at the next scheduled start.'],
+  ['waiting', 'Waiting for the minute', 'A WWVB frame starts on a UTC minute boundary.'],
+  ['active', 'Transmitting', 'Sending a WWVB frame using NTP time.'],
+  ['waiting', 'Paused', 'No WWVB frame is currently being sent.'],
+  ['active', 'Transmitting', 'Sending a WWVB frame using RTC holdover.'],
+];
+let initialized = false;
+let anchor = null;
+let lastHealth = null;
+const time = minutes => [Math.floor(minutes / 60), minutes % 60]
+  .map(value => String(value).padStart(2, '0')).join(':');
+function tx(state, label, detail) {
+  el('transmitter').dataset.state = state;
+  if (el('carrier').textContent !== label) el('carrier').textContent = label;
+  el('tx-detail').textContent = detail;
+}
+function renderClock() {
+  const now = performance.now();
+  if (!anchor || now - anchor.received > 6000) {
+    el('clock').textContent = '--:--:--';
+    el('utc').textContent = '';
+    if (lastHealth !== null && now - lastHealth > 6000) {
+      el('source').textContent = 'Device telemetry is stale';
+      tx('off', 'Status unavailable', 'Waiting for a new report from the Pico.');
+    }
+    return;
+  }
+  const unix = anchor.unix + now - anchor.sampled;
+  const utc = new Date(unix).toISOString();
+  const local = new Date(unix + anchor.offset * 1000).toISOString();
+  el('clock').textContent = local.slice(11, 19);
+  el('utc').textContent = utc.slice(0,10) + ' · ' + utc.slice(11,19) + ' UTC';
+}
+async function refresh() {
+  try {
+    const started = performance.now();
+    const response = await fetch('/api/health', {cache:'no-store', signal:AbortSignal.timeout(4500)});
+    if (!response.ok) throw Error();
+    const state = await response.json();
+    const received = performance.now();
+    lastHealth = received;
+    anchor = Number.isFinite(state.unix_ms) && Number.isFinite(state.display_offset_seconds)
+      ? {unix:state.unix_ms, offset:state.display_offset_seconds, sampled:(started + received) / 2, received}
+      : null;
+    el('source').textContent = state.clock_state;
+    el('display-time').textContent = state.timezone || 'Local time';
+    tx(...(states[state.wwvb_status] || ['off', 'Unknown', 'The firmware did not report a transmitter state.']));
+    renderClock();
+    if (!initialized) {
+      el('enabled').checked = state.wwvb_enabled;
+      el('holdover').checked = state.wwvb_holdover;
+      el('start').value = time(state.wwvb_start);
+      el('stop').value = time(state.wwvb_stop);
+      el('save').disabled = false;
+      initialized = true;
+    }
+  } catch {
+    anchor = null;
+    el('source').textContent = 'Device unavailable';
+    tx('off', 'Status unavailable', 'The Pico did not respond.');
+    renderClock();
+  }
+  finally { setTimeout(refresh, 2000); }
+}
+el('schedule').addEventListener('submit', async event => {
+  event.preventDefault();
+  el('save').disabled = true;
+  try {
+    const path = [Number(el('enabled').checked), el('start').value.replace(':', ''),
+                  el('stop').value.replace(':', ''), Number(el('holdover').checked)].join('/');
+    const response = await fetch('/api/wwvb/' + path, {method:'PUT', signal:AbortSignal.timeout(5000)});
+    el('result').textContent = await response.text();
+  } catch { el('result').textContent = 'Could not save the schedule'; }
+  finally { el('save').disabled = false; }
+});
+async function loadSettings() {
+  try {
+    const response = await fetch('/api/settings', {cache:'no-store', signal:AbortSignal.timeout(5000)});
+    if (!response.ok) throw Error();
+    const values = (await response.text()).split('\n');
+    if (values.length !== 4) throw Error();
+    ['ssid', 'auth', 'zone', 'server'].forEach((id, index) => { el(id).value = values[index]; });
+    el('save-device').disabled = false;
+    el('reset-device').disabled = false;
+    el('device-result').textContent = '';
+  } catch {
+    el('device-result').textContent = 'Waiting for device settings';
+    setTimeout(loadSettings, 3000);
+  }
+}
+el('device').addEventListener('submit', async event => {
+  event.preventDefault();
+  el('save-device').disabled = true;
+  try {
+    const values = ['ssid', 'auth', 'password', 'zone', 'server'].map(id => el(id).value);
+    if (values[1] === 'OPEN') values[2] = '';
+    const response = await fetch('/api/settings', {
+      method:'POST', headers:{'Content-Type':'application/octet-stream'},
+      body:values.join('\n'), signal:AbortSignal.timeout(8000)
+    });
+    el('device-result').textContent = await response.text();
+    if (response.ok) el('password').value = '';
+  } catch { el('device-result').textContent = 'Could not confirm the save'; }
+  finally { el('save-device').disabled = false; }
+});
+el('reset-device').addEventListener('click', async () => {
+  if (!confirm('Erase saved Wi-Fi, timezone, NTP and WWVB schedule settings? Broadcasting will stop and the Pico may reconnect on a different network.')) return;
+  el('reset-device').disabled = true;
+  el('save-device').disabled = true;
+  try {
+    const response = await fetch('/api/settings', {
+      method:'POST', headers:{'Content-Type':'application/octet-stream'},
+      body:'RESET WWVB SETTINGS', signal:AbortSignal.timeout(8000)
+    });
+    const result = await response.text();
+    if (response.ok) {
+      initialized = false;
+      el('password').value = '';
+      await loadSettings();
+    }
+    el('device-result').textContent = result;
+  } catch { el('device-result').textContent = 'Could not confirm the reset'; }
+  finally { el('reset-device').disabled = false; el('save-device').disabled = false; }
+});
+
+loadSettings();
+refresh();
+setInterval(renderClock, 200);
+</script>
+</html>

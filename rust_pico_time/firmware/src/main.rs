@@ -6,7 +6,10 @@ mod broadcast;
 mod display;
 mod gnss_config;
 mod gps_uart;
+#[cfg(not(feature = "wwvb-client"))]
 mod http_request;
+#[cfg(feature = "wwvb-client")]
+mod wwvb_http;
 mod mailbox;
 mod network;
 mod pps_dma;
@@ -55,14 +58,20 @@ use static_cell::StaticCell;
 
 #[cfg(any(
     all(feature = "ubx", feature = "l76k"),
-    not(any(feature = "ubx", feature = "l76k"))
+    all(feature = "wwvb-client", any(feature = "l76k", feature = "ubx")),
+    not(any(feature = "ubx", feature = "l76k", feature = "wwvb-client"))
 ))]
-compile_error!("Choose exactly one receiver feature: l76k or ubx");
+compile_error!("Choose exactly one variant: l76k, ubx or wwvb-client");
+
+#[cfg(feature = "wwvb-client")]
+mod wwvb_client;
+#[cfg(feature = "wwvb-client")]
+mod wwvb_settings;
 
 include!(concat!(env!("OUT_DIR"), "/wifi.rs"));
 include!(concat!(env!("OUT_DIR"), "/presentation.rs"));
 gps_uart_interrupt!();
-const VARIANT: &str = if cfg!(feature = "ubx") { "UBX" } else { "L76K" };
+const VARIANT: &str = if cfg!(feature = "wwvb-client") { "WWVB NTP client" } else if cfg!(feature = "ubx") { "UBX" } else { "L76K" };
 fn now_ns() -> u64 {
     Instant::now().as_micros() * 1000
 }
@@ -562,11 +571,25 @@ async fn timezone_task() {
         let (position, utc) = state(|s| {
             (
                 s.position,
+                #[cfg(not(feature = "wwvb-client"))]
                 s.clock.utc_ns(now).map(|t| t / pico_time_core::NS),
+                #[cfg(feature = "wwvb-client")]
+                wwvb_client::time(now).1.map(|t| t / pico_time_core::NS),
             )
         });
         // Geographic work stays outside State access and hardware timing tasks.
-        let view = policy.update(position, now, utc);
+        let mut view = policy.update(position, now, utc);
+        if cfg!(feature = "wwvb-client") {
+            #[cfg(feature = "wwvb-client")]
+            {
+                let zone = wwvb_settings::zone();
+                view = timezone_policy::Policy::new(timezone_policy::Config {
+                    mode: timezone_policy::Mode::Manual(zone), ..TIMEZONE_CONFIG
+                }).view();
+            }
+            #[cfg(not(feature = "wwvb-client"))]
+            let _ = &mut view;
+        }
         state(|s| s.timezone = view);
         Timer::after_secs(1).await;
     }
@@ -865,86 +888,94 @@ async fn main(spawner: Spawner) {
     });
     let dog = embassy_rp::watchdog::Watchdog::new(p.WATCHDOG);
     spawner.spawn(watchdog_task(dog).unwrap());
-    let mut timing = Pio::new(p.PIO1, Irqs);
-    let prog = pps_program::program();
-    let loaded = timing.common.load_program(&prog);
-    let (pps_pin, sqw_pin, clock32_pin) = signal_pins!(p);
-    // SAFETY: both owners are strictly input-only. Input supplies pad sampling
-    // and the GPIO level IRQ; PIO supplies JMP-PIN capture. Configure Input
-    // first, then PIO's mux once. Neither task reconfigures direction/mux and
-    // both live forever, so there are no competing writes or driver drops.
-    let physical_pps = Input::new(unsafe { pps_pin.clone_unchecked() }, Pull::Down);
-    let mut pin = timing.common.make_pio_pin(pps_pin);
-    pin.set_pull(Pull::Down);
-    // PIO2 reads the same pad without changing its PIO1 capture mux.
-    // Leave the output low until the EEPROM setting has been restored.
-    let pps_trigger = if let Some(pin) = trigger_pin!(p) {
-        let mut trigger = Pio::new(p.PIO2, Irqs);
-        let output = trigger.common.make_pio_pin(pin);
-        let program = trigger.common.load_program(&pps_trigger::program(GPS_PPS_GPIO));
-        let mut config = PioConfig::default();
-        config.use_program(&program, &[]);
-        config.set_set_pins(&[&output]);
-        trigger.sm0.set_config(&config);
-        trigger.sm0.set_pins(Level::Low, &[&output]);
-        trigger.sm0.set_pin_dirs(pio::Direction::Out, &[&output]);
-        Some((trigger, output, config))
-    } else {
-        None
-    };
-    let mut cfg = PioConfig::default();
-    cfg.use_program(&loaded, &[]);
-    cfg.set_jmp_pin(&pin);
-    // RP2350 default 150 MHz / 1.5 = 100 MHz, 50 MHz decrement counter.
-    assert_eq!(embassy_rp::clocks::clk_sys_freq(), 150_000_000);
-    cfg.clock_divider = cyw43_pio::DEFAULT_CLOCK_DIVIDER / 4 * 3;
-    timing.sm0.set_config(&cfg);
-    spawner.spawn(physical_pps_task(physical_pps).unwrap());
-    static PPS_RING: StaticCell<pps_dma::Ring> = StaticCell::new();
-    let capture = pps_dma::Capture::new(p.DMA_CH1, PPS_RING.init(pps_dma::Ring::new()));
-    spawner.spawn(pps_task(timing.sm0, cfg, timing.irq1, capture).unwrap());
-    if let Some(clock32_pin) = clock32_pin {
-        let prog32 = pio_asm!(
-            "pull block",
-            "mov x, ~null",
-            ".wrap_target",
-            "mov y, osr",
-            "count:",
-            "wait 0 pin 0",
-            "wait 1 pin 0",
-            "jmp y--, count",
-            "mov isr, x",
-            "push noblock",
-            "nop",
-            "jmp x--, done",
-            "done:",
-            "nop",
-            ".wrap"
-        );
-        let loaded32 = timing.common.load_program(&prog32.program);
-        let mut pin32 = timing.common.make_pio_pin(clock32_pin);
-        pin32.set_pull(Pull::Up);
-        let mut cfg32 = PioConfig::default();
-        cfg32.use_program(&loaded32, &[]);
-        cfg32.set_in_pins(&[&pin32]);
-        timing.sm2.set_config(&cfg32);
-        spawner.spawn(signal_task(timing.sm2).unwrap());
-    }
-    spawner.spawn(sqw_task(sqw_irq::Capture::new(sqw_pin)).unwrap());
-    let mut uc = UartConfig::default();
-    uc.baudrate = GPS_START_BAUD;
-    let (uart, tx, rx) = gps_uart_pins!(p);
-    let uart = TimestampedUart::new(uart, tx, rx, GpsIrqs, uc).await;
     let (controller, scl, sda) = rtc_i2c_pins!(p);
     let mut i2c_config = i2c::Config::default();
     i2c_config.frequency = RTC_I2C_BAUD;
     let bus = i2c::I2c::new_async(controller, scl, sda, Irqs, i2c_config);
     static RTC_BUS: StaticCell<SharedRtcBus> = StaticCell::new();
     let bus: &'static SharedRtcBus = RTC_BUS.init(SharedRtcBus::new(bus));
-    spawner.spawn(rtc_task(bus).unwrap());
-    spawner.spawn(gnss_task(uart, bus).unwrap());
-    if let Some((pio, output, config)) = pps_trigger {
-        spawner.spawn(trigger_control::task(pio, output, config, bus).unwrap());
+    if !cfg!(feature = "wwvb-client") {
+        let mut timing = Pio::new(p.PIO1, Irqs);
+        let prog = pps_program::program();
+        let loaded = timing.common.load_program(&prog);
+        let (pps_pin, sqw_pin, clock32_pin) = signal_pins!(p);
+        // SAFETY: both owners are strictly input-only. Input supplies pad sampling
+        // and the GPIO level IRQ; PIO supplies JMP-PIN capture. Configure Input
+        // first, then PIO's mux once. Neither task reconfigures direction/mux and
+        // both live forever, so there are no competing writes or driver drops.
+        let physical_pps = Input::new(unsafe { pps_pin.clone_unchecked() }, Pull::Down);
+        let mut pin = timing.common.make_pio_pin(pps_pin);
+        pin.set_pull(Pull::Down);
+        // PIO2 reads the same pad without changing its PIO1 capture mux.
+        // Leave the output low until the EEPROM setting has been restored.
+        let pps_trigger = if let Some(pin) = trigger_pin!(p) {
+            let mut trigger = Pio::new(p.PIO2, Irqs);
+            let output = trigger.common.make_pio_pin(pin);
+            let program = trigger.common.load_program(&pps_trigger::program(GPS_PPS_GPIO));
+            let mut config = PioConfig::default();
+            config.use_program(&program, &[]);
+            config.set_set_pins(&[&output]);
+            trigger.sm0.set_config(&config);
+            trigger.sm0.set_pins(Level::Low, &[&output]);
+            trigger.sm0.set_pin_dirs(pio::Direction::Out, &[&output]);
+            Some((trigger, output, config))
+        } else {
+            None
+        };
+        let mut cfg = PioConfig::default();
+        cfg.use_program(&loaded, &[]);
+        cfg.set_jmp_pin(&pin);
+        // RP2350 default 150 MHz / 1.5 = 100 MHz, 50 MHz decrement counter.
+        assert_eq!(embassy_rp::clocks::clk_sys_freq(), 150_000_000);
+        cfg.clock_divider = cyw43_pio::DEFAULT_CLOCK_DIVIDER / 4 * 3;
+        timing.sm0.set_config(&cfg);
+        spawner.spawn(physical_pps_task(physical_pps).unwrap());
+        static PPS_RING: StaticCell<pps_dma::Ring> = StaticCell::new();
+        let capture = pps_dma::Capture::new(p.DMA_CH1, PPS_RING.init(pps_dma::Ring::new()));
+        spawner.spawn(pps_task(timing.sm0, cfg, timing.irq1, capture).unwrap());
+        if let Some(clock32_pin) = clock32_pin {
+            let prog32 = pio_asm!(
+                "pull block",
+                "mov x, ~null",
+                ".wrap_target",
+                "mov y, osr",
+                "count:",
+                "wait 0 pin 0",
+                "wait 1 pin 0",
+                "jmp y--, count",
+                "mov isr, x",
+                "push noblock",
+                "nop",
+                "jmp x--, done",
+                "done:",
+                "nop",
+                ".wrap"
+            );
+            let loaded32 = timing.common.load_program(&prog32.program);
+            let mut pin32 = timing.common.make_pio_pin(clock32_pin);
+            pin32.set_pull(Pull::Up);
+            let mut cfg32 = PioConfig::default();
+            cfg32.use_program(&loaded32, &[]);
+            cfg32.set_in_pins(&[&pin32]);
+            timing.sm2.set_config(&cfg32);
+            spawner.spawn(signal_task(timing.sm2).unwrap());
+        }
+        spawner.spawn(sqw_task(sqw_irq::Capture::new(sqw_pin)).unwrap());
+        let mut uc = UartConfig::default();
+        uc.baudrate = GPS_START_BAUD;
+        let (uart, tx, rx) = gps_uart_pins!(p);
+        let uart = TimestampedUart::new(uart, tx, rx, GpsIrqs, uc).await;
+        spawner.spawn(rtc_task(bus).unwrap());
+        spawner.spawn(gnss_task(uart, bus).unwrap());
+        if let Some((pio, output, config)) = pps_trigger {
+            spawner.spawn(trigger_control::task(pio, output, config, bus).unwrap());
+        }
+    }
+    #[cfg(feature = "wwvb-client")]
+    {
+        wwvb_settings::restore(bus).await;
+        spawner.spawn(wwvb_settings::task(bus).unwrap());
+        spawner.spawn(wwvb_client::rtc_task(bus).unwrap());
     }
     spawner.spawn(timezone_task().unwrap());
     #[cfg(feature = "wwvb")]

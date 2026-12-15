@@ -90,21 +90,29 @@ fn main() {
     println!("cargo:rerun-if-changed=../tools/runtime_config.py");
     println!("cargo:rerun-if-changed=../tools/hardware_config.py");
     println!("cargo:rerun-if-changed=../../generated/timezone_data.c");
-    let settings = std::process::Command::new("python3")
-        .args([
-            "../tools/presentation_config.py",
-            "../../generated/timezone_data.c",
-        ])
-        .arg(out.join("presentation.rs"))
-        .status()
-        .expect("generate presentation build settings");
-    assert!(
-        settings.success(),
-        "invalid presentation build configuration"
-    );
+    let client = env::var_os("CARGO_FEATURE_WWVB_CLIENT").is_some();
+    let mut presentation = std::process::Command::new("python3");
+    presentation.args(["../tools/presentation_config.py", "../../generated/timezone_data.c"])
+        .arg(out.join("presentation.rs"));
+    if client && env::var("PICO_TIMEZONE_MODE").map_or(true, |mode| mode.eq_ignore_ascii_case("AUTO")) {
+        presentation.env("PICO_TIMEZONE_MODE", "UTC");
+    }
+    assert!(presentation.status().expect("generate presentation build settings").success(),
+            "invalid presentation build configuration");
+    if client {
+        println!("cargo:rerun-if-env-changed=PICO_WWVB_NTP_SERVER");
+        let server: std::net::Ipv4Addr = env::var("PICO_WWVB_NTP_SERVER")
+            .unwrap_or_else(|_| "10.251.0.11".into()).parse().expect("PICO_WWVB_NTP_SERVER must be an IPv4 address");
+        assert!(!server.is_unspecified() && !server.is_multicast() && !server.is_broadcast(),
+                "PICO_WWVB_NTP_SERVER must be unicast");
+        fs::write(out.join("ntp_server.rs"), format!("{:?}", server.octets())).unwrap();
+        println!("cargo:rerun-if-changed=wwvb_client.html");
+    }
     println!("cargo:rerun-if-changed=../tools/export_dashboard.py");
     println!("cargo:rerun-if-changed=../../main.c");
-    let variant = if env::var_os("CARGO_FEATURE_UBX").is_some() {
+    let variant = if client {
+        "wwvb-client"
+    } else if env::var_os("CARGO_FEATURE_UBX").is_some() {
         "ubx"
     } else {
         "l76k"
@@ -134,7 +142,7 @@ fn main() {
         env::var("PICO_WIFI_PASSWORD").expect("Set PICO_WIFI_PASSWORD (see README)")
     };
     println!("cargo:rerun-if-env-changed=PICO_WIFI_HOSTNAME");
-    let hostname = env::var("PICO_WIFI_HOSTNAME").unwrap_or_else(|_| "ntp1".into());
+    let hostname = env::var("PICO_WIFI_HOSTNAME").unwrap_or_else(|_| if client { "pico-wwvb".into() } else { "ntp1".into() });
     assert!(
         !hostname.is_empty()
             && hostname.len() <= 32

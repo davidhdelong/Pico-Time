@@ -10,6 +10,55 @@ Build status: both L76K and UBX images cross-compile for
 pass. **The L76K image has undergone initial hardware tests; UBX remains
 cross-build only. These are experimental images, not production releases.**
 
+## NTP-fed WWVB broadcaster without GPS
+
+The `wwvb-client` variant is for the same Pico 2 W PCB with the GPS module
+unpopulated. It joins Wi-Fi, queries one configurable unicast NTP server and
+drives the existing TM1637 display and 60 kHz WWVB output. It does not listen
+on UDP/123 or serve NTP. Build from the repository root:
+
+```sh
+PICO_WWVB_NTP_SERVER=10.251.0.11 python3 rust_pico_time/tools/build.py --variant wwvb-client
+```
+
+The IPv4 default is the P4 at `10.251.0.11`. The default DHCP hostname is
+`pico-wwvb`. The image is `build/rust-pico-time/pico-time-rust-wwvb-client.uf2`.
+The build-time settings provide first-boot defaults. On firmware 0.3.10 or
+newer, the dashboard's **Device settings** form changes Wi-Fi, timezone and
+the NTP IPv4 address. The timezone menu groups US zones and shows the active
+display time separately from UTC. All three settings are stored together in alternating
+AT24C32 records and applied after EEPROM readback. Settings are restored at
+boot. The password field stays blank on load. Leave it blank to retain the
+password for the same SSID and security mode. A Wi-Fi change reconnects the
+Pico and may change its DHCP address. If the new credentials fail, the Pico
+tries the Wi-Fi credentials baked into the image. Use the settings page on a
+trusted LAN because the HTTP connection is unencrypted.
+Select **Reset saved settings** and confirm to erase the broadcaster's
+device settings and WWVB schedule from AT24C32. The firmware verifies the
+erased pages before restoring the built-in defaults. The reset turns WWVB off
+and can change the Wi-Fi connection. It preserves the DS3231 calendar and
+EEPROM records for other firmware variants.
+The existing pin overrides still apply.
+The default pins are GP4/GP5 for RTC I²C, GP14/GP15 for the display and
+GP20/GP21 for the antenna. The RTC SQW and 32 kHz pins stay electrically
+unused in this variant. Holdover follows observed DS3231 calendar rollovers,
+and no GPS-based aging trim runs.
+
+Display and schedule default to UTC because the board has no GPS position.
+Set `PICO_TIMEZONE_MODE=MANUAL` and `PICO_TIMEZONE_MANUAL_NAME` to the desired
+IANA zone for local display and local-time schedules. WWVB encodes UTC. The
+dashboard provides the existing EEPROM-backed enable, schedule and holdover
+settings. It shares the schedule record format with the GPS WWVB build.
+
+The client checks reply origin, mode, stratum, timestamps and round-trip time.
+NTP is unauthenticated and intended for a trusted LAN. After 60 seconds
+without a usable reply, a recently verified RTC may feed WWVB for up to
+24 hours from the last accepted NTP sample if holdover is enabled. A valid RTC
+can display time after a cold offline boot. Transmission waits for NTP
+qualification in that boot because the age of the RTC reference is unknown.
+Timing accuracy, carrier reception and outage recovery on the PCB require
+hardware validation.
+
 ## Optional WWVB output
 
 Rust 0.3.1 adds the same local 60 kHz WWVB AM protocol and dashboard schedule

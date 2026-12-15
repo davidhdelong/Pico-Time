@@ -1,13 +1,13 @@
 //! Wi-Fi, NTP, HTTP and health broadcasts belong exclusively to core 1.
 use crate::{
-    bridge, broadcast, http_request,
+    bridge, broadcast,
     mailbox::{Publisher, Subscriber},
     now_ns,
     status::{health, BuildInfo, State, HEALTH_CAPACITY},
     Irqs, HEALTH_BROADCAST_CRC, HEALTH_BROADCAST_ENABLE, HEALTH_BROADCAST_PORT, HTTP_SERVER_ENABLE,
     HTTP_SERVER_PORT, LED_WAKE, SNTP_MAX_REQUESTS_PER_SECOND, VARIANT, WIFI_HOSTNAME,
-    WIFI_AUTH_NAME, WIFI_CONNECT_TIMEOUT_MS, WIFI_NO_POWERSAVE, WIFI_PASSWORD, WIFI_RETRY_MAX_MS,
-    WIFI_RETRY_MIN_MS, WIFI_RSSI_ENABLE, WIFI_SSID,
+    WIFI_CONNECT_TIMEOUT_MS, WIFI_NO_POWERSAVE, WIFI_RETRY_MAX_MS,
+    WIFI_RETRY_MIN_MS, WIFI_RSSI_ENABLE,
 };
 use core::cell::RefCell;
 use core::fmt::Write as _;
@@ -77,7 +77,14 @@ pub fn start(
 }
 
 async fn drive_led(control: &mut cyw43::Control<'static>, last: &mut Option<bool>) {
-    let indicator = Indicators::snapshot(&snapshot().clock, now_ns());
+    let indicator = if cfg!(feature = "wwvb-client") {
+        #[cfg(feature = "wwvb-client")]
+        { crate::wwvb_client::indicators(now_ns()) }
+        #[cfg(not(feature = "wwvb-client"))]
+        unreachable!()
+    } else {
+        Indicators::snapshot(&snapshot().clock, now_ns())
+    };
     if *last != Some(indicator.on) {
         control.gpio_set(0, indicator.on).await;
         let completed = now_ns();
@@ -282,13 +289,12 @@ async fn http_task(stack: Stack<'static>) {
             update(|s| s.http_failures.accept += 1);
             continue;
         }
-        let route = match with_timeout(
-            Duration::from_secs(3),
-            http_request::receive(&mut socket, cfg!(feature = "wwvb")),
-        )
-        .await
-        {
-            Ok(Ok(Some(route))) => route,
+        #[cfg(feature = "wwvb-client")]
+        let request = crate::wwvb_http::receive_client(&mut socket);
+        #[cfg(not(feature = "wwvb-client"))]
+        let request = crate::http_request::receive(&mut socket, cfg!(feature = "wwvb"));
+        let request = match with_timeout(Duration::from_secs(3), request).await {
+            Ok(Ok(Some(request))) => request,
             Ok(Ok(None)) => {
                 socket.close();
                 let _ = with_timeout(Duration::from_secs(1), socket.flush()).await;
@@ -303,11 +309,77 @@ async fn http_task(stack: Stack<'static>) {
                 continue;
             }
         };
+        #[cfg(feature = "wwvb-client")]
+        let (route, settings_body) = request;
+        #[cfg(not(feature = "wwvb-client"))]
+        let route = request;
         update(|s| s.http_requests = s.http_requests.saturating_add(1));
         let snapshot = snapshot();
         let mut json = heapless::String::<HEALTH_CAPACITY>::new();
         use pico_time_core::http_request::Route;
-        let (status, mime, body) = if route == Route::Health {
+        let (status, mime, body) = if route == Route::ClientSettings {
+            #[cfg(feature = "wwvb-client")]
+            if crate::wwvb_settings::settings().public(&mut json).is_ok() {
+                ("200 OK", "text/plain; charset=utf-8", json.as_bytes())
+            } else {
+                ("500 Internal Server Error", "text/plain", b"Settings unavailable".as_slice())
+            }
+            #[cfg(not(feature = "wwvb-client"))]
+            unreachable!()
+        } else if route == Route::SaveClientSettings {
+            #[cfg(feature = "wwvb-client")]
+            if settings_body.as_slice() == b"RESET WWVB SETTINGS" {
+                if crate::wwvb_settings::reset().await {
+                    ("200 OK", "text/plain", b"EEPROM settings erased and verified. Defaults restored.".as_slice())
+                } else {
+                    ("503 Service Unavailable", "text/plain", b"Reset incomplete. WWVB was stopped. Retry the reset.".as_slice())
+                }
+            } else {
+                match crate::wwvb_settings::save(&settings_body).await {
+                    Some(true) => ("200 OK", "text/plain", b"Saved and verified in EEPROM. Wi-Fi changes may move the dashboard.".as_slice()),
+                    Some(false) => ("503 Service Unavailable", "text/plain", b"EEPROM save could not be verified".as_slice()),
+                    None => ("400 Bad Request", "text/plain", b"Invalid settings. Use an installed timezone, a unicast IPv4 address, and valid Wi-Fi credentials.".as_slice()),
+                }
+            }
+            #[cfg(not(feature = "wwvb-client"))]
+            unreachable!()
+        } else if route == Route::Health && cfg!(feature = "wwvb-client") {
+            #[cfg(feature = "wwvb-client")]
+            {
+                let (source, utc) = crate::wwvb_client::time(now_ns());
+                let result = write!(json, "{{\"version\":\"{}\",\"clock_state\":\"{}\",\"unix\":",
+                                    env!("CARGO_PKG_VERSION"), source.name())
+                    .and_then(|()| match utc {
+                        Some(utc) => write!(json, "{}", utc.div_euclid(pico_time_core::NS)),
+                        None => json.push_str("null").map_err(|_| core::fmt::Error),
+                    })
+                    .and_then(|()| {
+                        use pico_time_core::{civil, timezone, NS};
+                        let zone = crate::wwvb_settings::zone();
+                        write!(json, ",\"settings_saved\":{}", crate::wwvb_settings::has_saved_settings())?;
+                        write!(json, ",\"timezone\":\"{}\",\"unix_ms\":", timezone::name(zone))?;
+                        match utc {
+                            Some(ns) => {
+                                let unix = ns.div_euclid(NS);
+                                let offset = timezone::offset(zone, unix).map_or(0, |(seconds, _)| seconds);
+                                let (_, _, _, h, m, _) = civil(unix + i64::from(offset));
+                                write!(json, "{},\"display_offset_seconds\":{offset},\"display_time\":\"{h:02}:{m:02}\"",
+                                       ns.div_euclid(1_000_000))
+                            }
+                            None => json.push_str("null,\"display_offset_seconds\":null,\"display_time\":null")
+                                .map_err(|_| core::fmt::Error),
+                        }
+                    })
+                    .and_then(|()| crate::wwvb::append_health(&mut json));
+                if result.is_ok() {
+                    ("200 OK", "application/json", json.as_bytes())
+                } else {
+                    ("500 Internal Server Error", "text/plain", b"Status unavailable".as_slice())
+                }
+            }
+            #[cfg(not(feature = "wwvb-client"))]
+            unreachable!()
+        } else if route == Route::Health {
             if health(
                 snapshot,
                 now_ns(),
@@ -359,7 +431,7 @@ async fn http_task(stack: Stack<'static>) {
             )
         } else if let Route::Constellations(mask) = route {
             use crate::gnss_config::Applied;
-            let (status, message): (&str, &[u8]) = if !crate::GPS_CONFIGURE_MODULE {
+            let (status, message): (&str, &[u8]) = if cfg!(feature = "wwvb-client") || !crate::GPS_CONFIGURE_MODULE {
                 ("404 Not Found", b"GNSS configuration disabled in this build\n")
             } else if !pico_time_core::constellation::valid(mask, cfg!(feature = "ubx")) {
                 ("400 Bad Request", b"Unsupported GNSS selection\n")
@@ -373,7 +445,7 @@ async fn http_task(stack: Stack<'static>) {
             };
             (status, "text/plain", message)
         } else if let Route::PpsTrigger(enabled) = route {
-            if crate::PPS_TRIGGER_GPIO < 0 {
+            if cfg!(feature = "wwvb-client") || crate::PPS_TRIGGER_GPIO < 0 {
                 ("404 Not Found", "text/plain", b"PPS trigger unavailable\n".as_slice())
             } else if crate::trigger_control::save(enabled).await {
                 ("200 OK", "text/plain", b"PPS trigger setting saved and verified\n".as_slice())
@@ -494,34 +566,52 @@ async fn boot(hw: Hardware, spawner: Spawner) {
     );
     spawner.spawn(net_runner(runner).unwrap());
     spawner.spawn(network_heartbeat(stack).unwrap());
-    spawner.spawn(ntp_task(stack).unwrap());
+    if !cfg!(feature = "wwvb-client") {
+        spawner.spawn(ntp_task(stack).unwrap());
+    }
+    #[cfg(feature = "wwvb-client")]
+    spawner.spawn(crate::wwvb_client::ntp_task(stack).unwrap());
     if HTTP_SERVER_ENABLE {
         for _ in 0..8 {
             spawner.spawn(http_task(stack).unwrap());
         }
     }
-    if HEALTH_BROADCAST_ENABLE {
+    if HEALTH_BROADCAST_ENABLE && !cfg!(feature = "wwvb-client") {
         spawner.spawn(health_broadcast_task(stack).unwrap());
     }
     let mut last_led = None;
     let mut last_rssi = 0;
-    let auth = match WIFI_AUTH_NAME {
-        "OPEN" => cyw43::JoinAuth::Open,
-        "WPA3" => cyw43::JoinAuth::Wpa3,
-        "WPA2_WPA3" => cyw43::JoinAuth::Wpa2Wpa3,
-        _ => cyw43::JoinAuth::Wpa2,
-    };
     let mut retry_ms = WIFI_RETRY_MIN_MS;
-    loop {
+    #[cfg(feature = "wwvb-client")]
+    let mut rejected_wifi = None;
+    'join: loop {
+        #[cfg(feature = "wwvb-client")]
+        let desired_wifi = crate::wwvb_settings::wifi();
+        #[cfg(feature = "wwvb-client")]
+        let selected_wifi = if rejected_wifi.as_ref() == Some(&desired_wifi) {
+            crate::wwvb_settings::default_wifi()
+        } else {
+            desired_wifi.clone()
+        };
+        #[cfg(feature = "wwvb-client")]
+        let (ssid, password, auth_name) = (selected_wifi.ssid.as_str(), selected_wifi.password.as_str(), selected_wifi.auth);
+        #[cfg(not(feature = "wwvb-client"))]
+        let (ssid, password, auth_name) = (crate::WIFI_SSID, crate::WIFI_PASSWORD, crate::WIFI_AUTH_NAME);
+        let auth = match auth_name {
+            "OPEN" => cyw43::JoinAuth::Open,
+            "WPA3" => cyw43::JoinAuth::Wpa3,
+            "WPA2_WPA3" => cyw43::JoinAuth::Wpa2Wpa3,
+            _ => cyw43::JoinAuth::Wpa2,
+        };
         let mut options = if auth == cyw43::JoinAuth::Open {
             cyw43::JoinOptions::new_open()
         } else {
-            cyw43::JoinOptions::new(WIFI_PASSWORD.as_bytes())
+            cyw43::JoinOptions::new(password.as_bytes())
         };
         options.auth = auth;
         update(|s| s.wifi_join_attempts += 1);
         let joined = with_timeout(Duration::from_millis(WIFI_CONNECT_TIMEOUT_MS), async {
-            control.join(WIFI_SSID, options).await?;
+            control.join(ssid, options).await?;
             stack.wait_link_up().await;
             Ok::<(), cyw43::JoinError>(())
         })
@@ -536,9 +626,14 @@ async fn boot(hw: Hardware, spawner: Spawner) {
             // The driver explicitly cancels outstanding IOCTLs/subscriptions
             // on drop. Disassociate before retrying an incomplete join.
             let _ = with_timeout(Duration::from_secs(2), control.leave()).await;
+            #[cfg(feature = "wwvb-client")]
+            if selected_wifi != crate::wwvb_settings::default_wifi() {
+                rejected_wifi = Some(desired_wifi);
+                continue;
+            }
             wait_wifi_retry(&mut control, &mut last_led, retry_ms).await;
             retry_ms = retry_ms.saturating_mul(2).min(WIFI_RETRY_MAX_MS);
-            continue;
+            continue 'join;
         }
         retry_ms = WIFI_RETRY_MIN_MS;
         update(|s| {
@@ -560,6 +655,12 @@ async fn boot(hw: Hardware, spawner: Spawner) {
                         s.wifi_rssi_updated_ns = now_ns();
                     });
                 }
+            }
+            #[cfg(feature = "wwvb-client")]
+            if crate::wwvb_settings::wifi() != desired_wifi {
+                rejected_wifi = None;
+                let _ = with_timeout(Duration::from_secs(2), control.leave()).await;
+                continue 'join;
             }
             // PPS/SQW hardware events wake immediately; the timeout only
             // expires stale-source modes when the hardware stops producing edges.

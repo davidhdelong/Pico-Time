@@ -2,8 +2,10 @@
 use embassy_rp::gpio::{Flex, Output, Pull};
 use embassy_time::Timer;
 use embassy_time::{with_timeout, Duration};
+#[cfg(not(feature = "wwvb-client"))]
+use pico_time_core::indicators::Indicators;
 use pico_time_core::{
-    indicators::{Indicators, Mode},
+    indicators::Mode,
     timezone,
 };
 
@@ -71,14 +73,17 @@ pub async fn task(mut clk: Output<'static>, mut data: Flex<'static>) {
     let mut previous_frame = None;
     let mut last_edge = 0;
     loop {
+        #[cfg(feature = "wwvb-client")]
+        let (indicator, zone) = (
+            crate::wwvb_client::indicators(super::now_ns()),
+            crate::wwvb_settings::zone(),
+        );
+        #[cfg(not(feature = "wwvb-client"))]
         let (indicator, zone) = super::SHARED.lock(|s| {
             let s = s.borrow();
-            (
-                Indicators::snapshot(&s.clock, super::now_ns()),
-                s.timezone.zone,
-            )
+            (Indicators::snapshot(&s.clock, super::now_ns()), s.timezone.zone)
         });
-        let offset = if super::DISPLAY_LOCAL {
+        let offset = if super::DISPLAY_LOCAL || cfg!(feature = "wwvb-client") {
             indicator
                 .utc_seconds
                 .and_then(|s| timezone::offset(zone, s))

@@ -49,6 +49,8 @@ pub enum Route {
     DashboardGzip = 6,
     PpsTrigger(bool) = 7,
     Constellations(u8) = 8,
+    ClientSettings = 9,
+    SaveClientSettings = 10,
 }
 
 impl Route {
@@ -61,6 +63,8 @@ impl Route {
             Self::Wwvb(_) => 5,
             Self::PpsTrigger(_) => 7,
             Self::Constellations(_) => 8,
+            Self::ClientSettings => 9,
+            Self::SaveClientSettings => 10,
         }
     }
 }

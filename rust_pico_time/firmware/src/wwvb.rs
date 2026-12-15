@@ -1,4 +1,6 @@
 //! Core 0 owns the transmitter and EEPROM. Core 1 submits schedule saves.
+#[cfg(not(feature = "wwvb-client"))]
+use pico_time_core::timing::Quality;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
 use embassy_futures::select::select;
@@ -10,7 +12,6 @@ use embassy_sync::{
 };
 use embassy_time::{with_timeout, Timer};
 use pico_time_core::{
-    timing::Quality,
     wwvb::{Envelope, Schedule},
     wwvb_storage,
     NS,
@@ -26,7 +27,7 @@ static SAVE_REQUEST: Signal<CriticalSectionRawMutex, Schedule> = Signal::new();
 static SAVE_RESULT: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 
 // AT24C32 pages are 32 bytes. The legacy leap-data cache used offset zero.
-const SLOT_ADDRESSES: [u16; 2] = [0x0fc0, 0x0fe0];
+pub const SLOT_ADDRESSES: [u16; 2] = [0x0fc0, 0x0fe0];
 
 pub async fn save(schedule: Schedule) -> bool {
     let _guard = SAVE_LOCK.lock().await;
@@ -74,7 +75,7 @@ pub async fn storage_task(bus: &'static crate::SharedRtcBus) {
     }
 }
 
-fn configure(schedule: Schedule) {
+pub fn configure(schedule: Schedule) {
     CONFIG.store(
         u32::from(schedule.start)
             | (u32::from(schedule.stop) << 11)
@@ -131,17 +132,33 @@ pub async fn task(mut pwm: Pwm<'static>) {
             envelope.carrier(None);
             0
         } else {
-            let (selected, zone) = crate::SHARED.lock(|s| {
+            let now = crate::now_ns();
+            let (utc, permitted, holdover, zone) = crate::SHARED.lock(|s| {
                 let s = s.borrow();
-                (s.clock.selected(crate::now_ns()), s.timezone)
+                #[cfg(feature = "wwvb-client")]
+                {
+                    use pico_time_core::network_time::Source;
+                    let (source, utc) = crate::wwvb_client::time(now);
+                    let holdover = source == Source::Holdover;
+                    let mut zone = s.timezone;
+                    zone.zone = crate::wwvb_settings::zone();
+                    zone.valid = true;
+                    (utc, source == Source::Ntp || (settings.holdover && holdover), holdover, zone)
+                }
+                #[cfg(not(feature = "wwvb-client"))]
+                {
+                    let selected = s.clock.selected(now);
+                    (selected.ns(), settings.accepts_clock(selected.quality),
+                     selected.quality == Quality::RtcSqw, s.timezone)
+                }
             });
-            if !settings.accepts_clock(selected.quality) {
+            if !permitted {
                 envelope.carrier(None);
                 1
             } else if !settings.all_day() && !zone.valid {
                 envelope.carrier(None);
                 2
-            } else if let Some(utc) = selected.ns() {
+            } else if let Some(utc) = utc {
                 let second = utc.div_euclid(NS);
                 let key = (settings, zone.zone, second);
                 if previous != Some(key) {
@@ -152,7 +169,7 @@ pub async fn task(mut pwm: Pwm<'static>) {
                 if !allowed {
                     3
                 } else if envelope.active() {
-                    if selected.quality == Quality::RtcSqw {
+                    if holdover {
                         7
                     } else {
                         5
