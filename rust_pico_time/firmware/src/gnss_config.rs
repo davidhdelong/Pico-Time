@@ -86,7 +86,7 @@ pub async fn store_and_apply(
 ) -> (Result<Applied, ()>, bool) {
     let verified = {
         let _lock = TRANSACTION.lock().await;
-        save_constellations(&mut Eeprom(bus, SLOTS), mask).await
+        !crate::eeprom::settings_resetting() && save_constellations(&mut Eeprom(bus, SLOTS), mask).await
     };
     if !verified {
         return (Err(()), false);

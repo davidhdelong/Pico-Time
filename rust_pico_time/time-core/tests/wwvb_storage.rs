@@ -208,3 +208,17 @@ fn constellation_selection_reboots_and_verified_saves_preserve_the_previous_slot
     assert!(run(wwvb_storage::save_constellations(&mut chip, 43)));
     assert_eq!(run(wwvb_storage::restore_constellations(&mut chip)).unwrap(), Some(43));
 }
+
+#[test]
+fn rtc_profile_verifies_and_preserves_last_good_selection() {
+    use wwvb_storage::{restore_rtc_type, save_rtc_type, RtcType};
+    let mut memory = Memory::blank();
+    assert_eq!(run(restore_rtc_type(&mut memory)).unwrap(), RtcType::Unknown);
+    assert!(run(save_rtc_type(&mut memory, RtcType::Mems)));
+    assert_eq!(run(restore_rtc_type(&mut memory)).unwrap(), RtcType::Mems);
+    memory.torn_write = true;
+    assert!(!run(save_rtc_type(&mut memory, RtcType::Crystal)));
+    assert_eq!(run(restore_rtc_type(&mut memory)).unwrap(), RtcType::Mems);
+    memory.slots = [[0xff; RECORD_BYTES]; 2];
+    assert_eq!(run(restore_rtc_type(&mut memory)).unwrap(), RtcType::Unknown);
+}

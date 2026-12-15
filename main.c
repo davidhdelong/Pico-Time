@@ -3815,6 +3815,17 @@ static const char http_dashboard[] =
 #endif
     "<button type=submit>Save selection</button> <span id=gnsssave role=status></span></fieldset></form>"
     "<p id=gnssstate role=status>Reading receiver settings…</p></section>"
+#if defined(RTC_PROFILE_UI) && RTC_PROFILE_UI
+    "<section><h2>RTC calibration</h2>"
+    "<form id=rtcprofileform><label>RTC type <select id=rtcprofile required disabled>"
+    "<option value=0>Unknown — automatic trim off</option><option value=1>DS3231 crystal</option>"
+    "<option value=2>DS3231M MEMS</option></select></label>"
+    "<button id=rtcprofilesave type=submit disabled>Save RTC type</button> "
+    "<span id=rtcprofileresult role=status></span></form>"
+    "<p id=rtctrimmethod role=status></p>"
+    "<button id=l76kreset type=button disabled>Reset saved settings</button> "
+    "<span id=l76kresetresult role=status></span></section>"
+#endif
     "<section id=triggerpanel hidden><h2>PPS test output</h2>"
     "<form id=triggerform><label><input id=triggercheck type=checkbox> Enable raw GNSS PPS on <span id=triggerpin></span></label>"
     "<p><button id=triggerapply type=submit>Save to EEPROM</button> <span id=triggersave role=status></span></p></form>"
@@ -3915,12 +3926,35 @@ static const char http_dashboard[] =
     "catch(e){v('triggersave','Save could not be confirmed');}"
     "finally{clearTimeout(timeout);triggerBusy=false;$('triggerapply').disabled=$('triggercheck').disabled=false;}};"
 #endif
+#if defined(RTC_PROFILE_UI) && RTC_PROFILE_UI
+    "let rtcProfileDirty=false,rtcProfileBusy=false;"
+    "function rtcProfileRender(d){if(!Number.isInteger(d.rtc_type))return;"
+    "v('rtctrimmethod',d.rtc_type===0?'Automatic trim off':d.rtc_32k_enabled?'32 kHz against GNSS PPS':'1 Hz SQW against GNSS PPS');if(rtcProfileBusy)return;"
+    "if(!rtcProfileDirty)$('rtcprofile').value=String(d.rtc_type);"
+    "$('rtcprofile').disabled=$('rtcprofilesave').disabled=$('l76kreset').disabled=false;}"
+    "$('rtcprofile').onchange=()=>{rtcProfileDirty=true;v('rtcprofileresult','Unsaved');};"
+    "$('rtcprofileform').onsubmit=async e=>{e.preventDefault();if(rtcProfileBusy)return;rtcProfileBusy=true;"
+    "$('rtcprofile').disabled=$('rtcprofilesave').disabled=$('l76kreset').disabled=true;"
+    "try{const r=await fetch('/api/rtc-type/'+$('rtcprofile').value,{method:'PUT',signal:AbortSignal.timeout(8000)});"
+    "v('rtcprofileresult',await r.text());if(r.ok)rtcProfileDirty=false;}"
+    "catch{v('rtcprofileresult','Save could not be confirmed');}"
+    "finally{rtcProfileBusy=false;$('rtcprofile').disabled=$('rtcprofilesave').disabled=$('l76kreset').disabled=false;}};"
+    "$('l76kreset').onclick=async()=>{if(rtcProfileBusy||!confirm('Erase saved RTC type, GNSS selection, PPS test output and WWVB schedule? The Pico will reboot.'))return;"
+    "rtcProfileBusy=true;$('rtcprofile').disabled=$('rtcprofilesave').disabled=$('l76kreset').disabled=true;"
+    "let rebooting=false;try{const r=await fetch('/api/l76k-settings/reset',{method:'PUT',signal:AbortSignal.timeout(10000)});"
+    "v('l76kresetresult',await r.text());rebooting=r.ok;if(rebooting)setTimeout(()=>location.reload(),8000);}"
+    "catch{v('l76kresetresult','Reset could not be confirmed');}"
+    "finally{if(!rebooting){rtcProfileBusy=false;$('rtcprofile').disabled=$('rtcprofilesave').disabled=$('l76kreset').disabled=false;}}};"
+#endif
     "async function tick(){if(tickBusy||document.hidden)return;tickBusy=true;const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),5000);try{const r=await fetch('/api/health',{cache:'no-store',signal:ac.signal});if(!r.ok)throw Error('HTTP '+r.status);let d=await r.json();if(!Number.isFinite(d.unix)||!Number.isFinite(d.sntp_stratum))throw Error('Invalid health snapshot');if(document.hidden)return;lastSuccess=Date.now();failures=0;document.body.className='';"
 #if WWVB_ENABLE
     "wwvbRender(d);"
 #endif
 #if PPS_TRIGGER_UI
     "triggerRender(d);renderGnss(d);"
+#if defined(RTC_PROFILE_UI) && RTC_PROFILE_UI
+    "rtcProfileRender(d);"
+#endif
 #endif
     "const locked=d.sntp_stratum===1&&d.clock_uncertainty_valid,holdover=d.sntp_stratum===2&&d.clock_uncertainty_valid;$('status').className='sub '+(locked?'good':'warn');"
     "v('status',locked?'GPS disciplined / UTC synchronized':holdover?'RTC holdover / GPS precision unavailable':'Unqualified time / do not use as a precision reference');v('freshness','Live snapshot');"

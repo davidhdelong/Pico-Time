@@ -125,6 +125,9 @@ fn main() {
         dashboard_command.args(["--wwvb", "--holdover-ui"]);
     }
     dashboard_command.arg("--trigger-ui");
+    if variant == "l76k" {
+        dashboard_command.arg("--rtc-profile-ui");
+    }
     let dashboard = dashboard_command.status().expect("export C dashboard");
     assert!(dashboard.success(), "dashboard extraction failed");
     println!("cargo:rustc-link-search={}", out.display());

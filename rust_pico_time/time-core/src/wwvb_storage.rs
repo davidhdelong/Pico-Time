@@ -172,3 +172,39 @@ pub async fn save_constellations(storage: &mut impl Storage, mask: u8) -> bool {
     data[0] = mask;
     GNSS.save(storage, data).await
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RtcType {
+    #[default]
+    Unknown = 0,
+    Crystal = 1,
+    Mems = 2,
+}
+
+impl RtcType {
+    pub const fn from_byte(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Unknown),
+            1 => Some(Self::Crystal),
+            2 => Some(Self::Mems),
+            _ => None,
+        }
+    }
+}
+
+const RTC_TYPE: Journal = Journal {
+    magic: b"RTC1",
+    valid: |data| RtcType::from_byte(data[0]).is_some() && data[1..] == [0; 7],
+};
+
+pub async fn restore_rtc_type(storage: &mut impl Storage) -> Result<RtcType, RestoreError> {
+    let (record, _) = RTC_TYPE.latest(storage).await?;
+    Ok(record.and_then(|(_, record)| RtcType::from_byte(record.data[0])).unwrap_or_default())
+}
+
+pub async fn save_rtc_type(storage: &mut impl Storage, profile: RtcType) -> bool {
+    let mut data = [0; 8];
+    data[0] = profile as u8;
+    RTC_TYPE.save(storage, data).await
+}

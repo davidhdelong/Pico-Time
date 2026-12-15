@@ -65,7 +65,7 @@ pub async fn storage_task(bus: &'static crate::SharedRtcBus) {
         };
         let verified = {
             let _lock = TRANSACTION.lock().await;
-            wwvb_storage::save(&mut eeprom, request).await
+            !crate::eeprom::settings_resetting() && wwvb_storage::save(&mut eeprom, request).await
         };
         if verified {
             configure(request);

@@ -15,6 +15,10 @@
   .mast small {color:var(--muted)}
   main.wrap {padding-block:clamp(1.5rem,5vw,3.2rem) 3rem}
   .overview,.controls {display:grid;gap:1rem;grid-template-columns:1.4fr 1fr}
+  .discipline {margin-top:1rem}
+  .metrics {display:grid;grid-template-columns:repeat(auto-fit,minmax(8rem,1fr));gap:1rem;margin:0}
+  .metrics dt {color:var(--muted);font-size:.8rem}
+  .metrics dd {margin:.3rem 0 0;font:1.15rem ui-monospace,monospace}
   .controls {margin-top:1rem;grid-template-columns:1fr 1fr;align-items:start}
   .card {background:var(--surface);border:1px solid var(--line);border-radius:1rem;padding:clamp(1rem,3vw,1.65rem);min-width:0}
   .label {color:var(--muted);font-size:.83rem;font-weight:650;letter-spacing:.05em}
@@ -66,6 +70,17 @@
       <p class="detail">Status reflects the Pico’s transmit logic. RF reception is measured at the receiving clock.</p>
     </section>
   </div>
+  <section class="card discipline" aria-labelledby="discipline-title">
+    <h2 id="discipline-title">NTP clock discipline</h2>
+    <dl class="metrics">
+      <div><dt>Frequency correction</dt><dd id="ntp-rate">—</dd></div>
+      <div><dt>Phase correction at last sync</dt><dd id="ntp-phase">—</dd></div>
+      <div><dt>Round-trip delay</dt><dd id="ntp-delay">—</dd></div>
+      <div><dt>Samples in fit window</dt><dd id="ntp-samples">—</dd></div>
+      <div><dt>Filtered replies</dt><dd id="ntp-filtered">—</dd></div>
+      <div><dt>Last accepted reply</dt><dd id="ntp-age">—</dd></div>
+    </dl>
+  </section>
   <div class="controls">
   <section class="card">
     <h2>Broadcast schedule</h2>
@@ -138,6 +153,16 @@ function renderClock() {
   el('clock').textContent = local.slice(11, 19);
   el('utc').textContent = utc.slice(0,10) + ' · ' + utc.slice(11,19) + ' UTC';
 }
+function renderDiscipline(state) {
+  const metric = (value, digits, unit) => Number.isFinite(value) ? value.toFixed(digits) + unit : '—';
+  el('ntp-rate').textContent = state.ntp_frequency_ppb === null && state.ntp_samples > 0
+    ? 'Learning' : metric(state.ntp_frequency_ppb, 0, ' ppb');
+  el('ntp-phase').textContent = metric(state.ntp_phase_correction_ms, 3, ' ms');
+  el('ntp-delay').textContent = metric(state.ntp_delay_ms, 3, ' ms');
+  el('ntp-samples').textContent = metric(state.ntp_samples, 0, '');
+  el('ntp-filtered').textContent = metric(state.ntp_filtered, 0, '');
+  el('ntp-age').textContent = metric(state.ntp_age_s, 0, ' s ago');
+}
 async function refresh() {
   try {
     const started = performance.now();
@@ -153,6 +178,7 @@ async function refresh() {
     el('display-time').textContent = state.timezone || 'Local time';
     tx(...(states[state.wwvb_status] || ['off', 'Unknown', 'The firmware did not report a transmitter state.']));
     renderClock();
+    renderDiscipline(state);
     if (!initialized) {
       el('enabled').checked = state.wwvb_enabled;
       el('holdover').checked = state.wwvb_holdover;
@@ -164,6 +190,7 @@ async function refresh() {
   } catch {
     anchor = null;
     el('source').textContent = 'Device unavailable';
+    renderDiscipline({});
     tx('off', 'Status unavailable', 'The Pico did not respond.');
     renderClock();
   }

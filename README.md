@@ -1,24 +1,119 @@
 # Pico-Time
 
-**The C firmware for Pico 2 W is deprecated.** The
-[Rust Pico 2 W firmware](rust_pico_time/README.md) is its successor and has
-L76K and UBX builds. Review the Rust hardware validation status before flashing.
+Pico-Time builds GNSS-disciplined network time servers, WWVB broadcasters, and
+a hardware PPS comparison monitor. Each board has its own firmware image.
 
-The **ESP32-P4 PoE timing appliance** has separate L76K and UBX builds.
-Firmware **0.15.24** uses ESP-IDF 6.1.1 and serves NTP with hardware
-Ethernet timestamps and interleaved mode. It captures GNSS PPS in hardware
-and can use the DS3231 32.768 kHz output on GPIO2 for calibrated holdover
-and automatic aging trim. The dashboard shows GPS-referenced Allan deviation
-and retains up to 24 hours of timing summaries in RAM. An opt-in build also sends NTPv4 broadcasts. Ethernet firmware updates use
-authenticated OTA with rollback. Pass `--gpsdo` to the P4 build script to
-include the optional 2–20 MHz GPS-referenced output on GPIO15. Standard builds
-omit the output and its I²S driver. The P4 dashboard and health API display UTC.
+| Board | Firmware and build options | What it does |
+| --- | --- | --- |
+| **Raspberry Pi Pico 2 W + GNSS** | [Pico Rust](rust_pico_time/README.md), `l76k` or `ubx`, optionally `--wwvb` | GPS/PPS-disciplined NTP over Wi-Fi, RTC holdover, TM1637 display, optional 60 kHz WWVB. The L76K build supports EEPROM-selectable crystal or MEMS RTC calibration. |
+| **Raspberry Pi Pico 2 W without GNSS** | [Pico Rust WWVB client](rust_pico_time/README.md#ntp-fed-wwvb-broadcaster-without-gps), `wwvb-client` | NTP input over Wi-Fi, RTC backup, TM1637 display, and 60 kHz WWVB output. It does not serve NTP. |
+| **Waveshare ESP32-P4-ETH with optional PoE** | [P4 C firmware](esp32_p4_ntp/README.md), `l76k` or `ubx`, `rev1` or `rev3` | Wired hardware-timestamped NTP and [PTP 2.0/2.1 grandmaster](esp32_p4_ntp/PTP.md). Optional NTP broadcast and GPS-referenced frequency output. |
+| **Seeed Studio XIAO ESP32-C6** | [PPS monitor](esp32_pps_monitor/README.md), PlatformIO `esp32c6` | Independent hardware capture of two PPS inputs, with relative offset, drift, history, and CSV over Wi-Fi. |
 
-The firmware also supports a hardware-timestamped, two-step Layer 2 PTP
-grandmaster with end-to-end delay measurement. Choose PTP 2.0 (default) or
-PTP 2.1 in the PTP page. Both versions share the GNSS-disciplined clock with
-NTP. PTP is disabled by default and requires a valid TAI–UTC offset before
-serving time. [P4 wiring, builds, and OTA](esp32_p4_ntp/README.md) · [PTP configuration and test status](esp32_p4_ntp/PTP.md)
+The original [Pico 2 W C firmware](#deprecated-c-firmware-for-pico-2-w) is
+deprecated. Use the Rust images for new Pico installations. The P4 and C6
+firmware are separate ESP-IDF projects.
+
+## Build and flash
+
+### Pico 2 W Rust
+
+Use **Rust 1.100.0**, the `thumbv8m.main-none-eabihf` target, Python 3, and
+`picotool`. Run these commands from the repository root:
+
+| Build command | UF2 under `build/rust-pico-time/` |
+| --- | --- |
+| `python3 rust_pico_time/tools/build.py --variant l76k` | `pico-time-rust-l76k.uf2` |
+| `python3 rust_pico_time/tools/build.py --variant ubx` | `pico-time-rust-ubx.uf2` |
+| `python3 rust_pico_time/tools/build.py --variant l76k --wwvb` | `pico-time-rust-l76k-wwvb.uf2` |
+| `python3 rust_pico_time/tools/build.py --variant ubx --wwvb` | `pico-time-rust-ubx-wwvb.uf2` |
+| `python3 rust_pico_time/tools/build.py --variant wwvb-client` | `pico-time-rust-wwvb-client.uf2` |
+
+With no `--variant`, the script builds both GNSS variants. `--tests-only`
+runs the host checks without Wi-Fi credentials. Use physical **BOOTSEL** and
+copy the matching UF2 to the RP2350 volume. See the
+[Pico build and hardware options](rust_pico_time/README.md#build-on-the-host)
+for Wi-Fi, pin overrides, holdover, and verification.
+
+- **Pico GNSS builds** take private Wi-Fi settings at build time. L76K uses
+  NMEA and the u-blox variant uses UBX. The optional WWVB build adds the
+  transmitter and EEPROM-backed schedule to the existing NTP server.
+- **L76K RTC calibration** supports crystal DS3231 using 32 kHz against GPS
+  PPS and DS3231M using 1 Hz SQW against PPS. Choose the chip type in the
+  dashboard. The EEPROM stores the selection, and automatic aging writes
+  stay off while the type is **Unknown**.
+- **WWVB client** learns the Pico timer's frequency from NTP and slews small
+  corrections. The dashboard shows the live clock and transmit state, NTP
+  discipline statistics, and EEPROM-backed Wi-Fi, timezone, NTP server, and
+  broadcast settings. The DS3231 provides holdover. The MEMS/crystal
+  calibration selector applies to the separate L76K GNSS build.
+- Pico timezone data is offline and used for presentation and WWVB scheduling.
+  The broadcast itself encodes UTC and the US daylight saving flags.
+
+### ESP32-P4 Ethernet appliance
+
+Activate **ESP-IDF 6.1.1**, then run:
+
+```sh
+. /path/to/esp-idf/export.sh
+bash esp32_p4_ntp/tools/build.sh ubx rev3
+bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --gpsdo
+```
+
+Substitute `l76k` for the Quectel receiver. Choose `rev1` for ESP32-P4 silicon
+0.x/1.x or `rev3` for 3.x. The deployed Waveshare board uses rev 3.2 and a
+u-blox NEO-F10N. Both build flags are optional and can be used independently:
+
+- `--ntp-broadcast` adds configurable NTPv4 broadcasts over Ethernet.
+- `--gpsdo` adds the GPIO15 **2–20 MHz** frequency output. The default build
+  omits it. Retunes can interrupt the waveform, and the output has no
+  defined UTC phase. [GPSDO details](esp32_p4_ntp/PTP.md#gps-disciplined-frequency-output)
+
+The standard firmware serves NTP and supports hardware-timestamped, two-step
+Layer 2 PTP with E2E delay measurement. PTP is configurable at runtime and
+defaults to disabled on a fresh installation. The P4 dashboard and health API
+display UTC. Use the application BIN for authenticated Ethernet OTA and the
+factory BIN for a wired installation as described in the
+[P4 flash guide](esp32_p4_ntp/README.md#flash-and-verify).
+
+### ESP32-C6 PPS monitor
+
+Use the pinned PlatformIO environment in `esp32_pps_monitor/`. Set
+`PPS_WIFI_SSID` and `PPS_WIFI_PASSWORD` privately, then run `pio run` from
+that directory. See the [monitor build and flash guide](esp32_pps_monitor/README.md#build-and-flash).
+
+## Hardware reference
+
+These are GPIO labels and default assignments. See the per-board guides for
+power, pull-ups, antenna wiring, PCB details, and configurable pins.
+
+| Signal | Pico 2 W default | ESP32-P4 default |
+| --- | --- | --- |
+| GNSS TX → host RX | GP1 | GPIO5 |
+| GNSS RX ← host TX | GP0 | GPIO4 |
+| GNSS PPS | GP16 | GPIO14 |
+| RTC I²C SDA / SCL | GP4 / GP5 | GPIO7 / GPIO8 |
+| RTC 1 Hz SQW | GP17 for Pico GNSS builds | Unconnected |
+| RTC 32.768 kHz | GP22 for Pico crystal measurement | GPIO2 |
+| TM1637 CLK / DIO | GP14 / GP15 | No physical display |
+| WWVB antenna drive | GP20 / GP21 on WWVB builds | — |
+| Optional timing output | GP18 PPS trigger when enabled at build time | GPIO15 with `--gpsdo` |
+
+The GPS-free WWVB client uses the same RTC I²C, display, and antenna pins.
+It follows DS3231 calendar rollovers. SQW and 32 kHz inputs are unused in
+that build. The AT24C32 on the RTC module stores its runtime settings.
+The DS3231 calendar is at I²C address `0x68`. The RTC module's AT24C32
+settings EEPROM uses `0x57` by default. Power the RTC module at 3.3 V and
+use 3.3 V signal levels and a shared ground for GNSS UART, PPS, and I²C.
+The Waveshare P4 uses its onboard IP101 10/100 Ethernet PHY.
+
+The PPS monitor takes the two separate 3.3 V PPS signals on XIAO
+**D0/GPIO0** and **D1/GPIO1**, with common ground. Its ESP32-C6FH4 has
+4 MB embedded flash.
+
+**Keep build outputs private.** The Pico and C6 images contain the Wi-Fi
+credentials used to build them. Private build configuration, firmware
+artifacts, and P4 OTA keys belong outside Git.
 
 ## Deprecated C firmware for Pico 2 W
 

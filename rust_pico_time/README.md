@@ -1,14 +1,15 @@
-# Experimental Pico 2 W Rust NTP firmware
+# Pico 2 W Rust firmware
 
 This native Rust firmware is the successor to the
 [deprecated C firmware](../README.md#deprecated-c-firmware-for-pico-2-w) for
 **RP2350 Pico 2 W** appliances. The images below are experimental builds for
 the Pico 2 W.
 
-Build status: both L76K and UBX images cross-compile for
-`thumbv8m.main-none-eabihf`. Host regression tests and UF2/ELF consistency checks
-pass. **The L76K image has undergone initial hardware tests; UBX remains
-cross-build only. These are experimental images, not production releases.**
+Current source version is **0.3.16**. The `l76k` and `ubx` builds
+provide GPS/PPS NTP and accept the optional `--wwvb` build flag. The separate
+`wwvb-client` build gets UTC from NTP and broadcasts WWVB. The L76K 0.3.16
+build and the NTP-fed WWVB client have run on hardware. The latest UBX
+variant has build and host-test coverage.
 
 ## NTP-fed WWVB broadcaster without GPS
 
@@ -51,6 +52,15 @@ dashboard provides the existing EEPROM-backed enable, schedule and holdover
 settings. It shares the schedule record format with the GPS WWVB build.
 
 The client checks reply origin, mode, stratum, timestamps and round-trip time.
+The WWVB client filters high-delay samples, fits the Pico timer's frequency
+using up to 32 accepted NTP observations, and slews small phase corrections.
+An isolated large time jump is rejected. A higher-delay reply that agrees with
+the running clock can keep the reference fresh without altering the fit. The
+dashboard reports the frequency
+correction, phase correction queued at the last update, round-trip delay,
+sample count, filtered replies, and age of the last accepted sample. The
+displayed frequency correction applies to the Pico timer while NTP is active.
+RTC holdover still uses the DS3231 calendar with no learned aging correction.
 NTP is unauthenticated and intended for a trusted LAN. After 60 seconds
 without a usable reply, a recently verified RTC may feed WWVB for up to
 24 hours from the last accepted NTP sample if holdover is enabled. A valid RTC
@@ -114,6 +124,20 @@ continuous, the hardware PPS segment is unchanged, and the newly qualified UTC
 projection agrees with the RTC report count. Long gaps, capture faults, and
 UTC discontinuities start a fresh fit. An aging write requires a fresh,
 qualified GPS reference.
+On the L76K Rust build, use **RTC calibration** in the dashboard to identify
+the installed module. **DS3231 crystal** uses the 32 kHz fit when that input is
+enabled in the build. **DS3231M MEMS** disables 32 kHz calibration and uses
+1 Hz SQW against GNSS PPS, with a nominal 0.12 ppm per aging step. **Unknown**
+leaves automatic aging writes off. Selecting a different type resets the
+measurement fit and holdover qualification. The Pico verifies the saved type
+in the RTC board's AT24C32 EEPROM before applying it.
+
+The L76K **Reset saved settings** button erases that type, the L76K
+constellation selection, the PPS test-output setting, and the shared WWVB
+schedule from the RTC EEPROM. It verifies the erase and reboots. It preserves
+the RTC calendar, age-trim register, and the separate NTP-fed WWVB client
+settings.
+
 Builds with 32 kHz explicitly disabled retain SQW-based calibration.
 `/api/health` reports the 32 kHz trim fit and GNSS frequency regression statistics.
 The Pico still uses SQW for holdover phase. Hardware validation of this
@@ -438,7 +462,7 @@ Physical BOOTSEL remains the required recovery/update workflow for this project.
 do not use host reset commands in place of the AGENTS.md BOOTSEL requirement. The Wi-Fi radio uses its hardware MAC, so an existing DHCP
 reservation should still apply (`10.254.0.10` L76K, `.11` UBX); confirm the lease.
 
-1. Open `/api/health` and confirm `firmware: 0.3.2-rust-test` and the receiver.
+1. Open `/api/health` and confirm the version from the build and the receiver.
 2. Wait for `pps_present`, `gps_fix`, `clock_state: LOCKED` and `stratum: 1`.
    Confirm local zone and timezone database versions in the dashboard.
 3. Query UDP/123 from the existing chrony host. Confirm replies show the GPS
@@ -543,7 +567,7 @@ After flashing the L76K, run:
 
 ```sh
 python3 rust_pico_time/tools/check_http.py 10.254.0.10 \
-  --expect-version 0.3.2-rust-test \
+  --expect-version 0.3.16-rust-test \
   --output build/rust-pico-time/l76k-http-compatibility.json
 ```
 

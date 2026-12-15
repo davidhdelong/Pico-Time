@@ -4,7 +4,7 @@ Hardware-timestamped PTP grandmaster operation is available on wired Ethernet.
 The PTP page offers PTP 2.0 and 2.1 for the same Layer 2, two-step, end-to-end
 profile. PTP is disabled by default. [PTP architecture and configuration](PTP.md)
 
-The `0.15.9-regression` build uses rolling linear regression as the GPS PPS
+The current `0.15.24-regression` build uses rolling linear regression as the GPS PPS
 frequency estimator. The startup interval median supplies the rate until the
 fit has 16 qualified edges. The fit uses up to 64 consecutive edges and
 shortens its window when clustered residuals indicate a rate change. The
@@ -319,7 +319,14 @@ bash esp32_p4_ntp/tools/build.sh l76k rev1
 bash esp32_p4_ntp/tools/build.sh ubx rev1
 bash esp32_p4_ntp/tools/build.sh l76k rev3
 bash esp32_p4_ntp/tools/build.sh ubx rev3
+# Optional features can be combined or used independently.
+bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --gpsdo
 ```
+
+`--ntp-broadcast` adds NTPv4 broadcast support as described below.
+`--gpsdo` adds the [GPIO15 frequency output](PTP.md#gps-disciplined-frequency-output).
+These options add `-broadcast` and `-gpsdo` suffixes to the build directory.
+The dashboard and health API use UTC.
 
 `rev1` covers **silicon 0.x/1.x**; `rev3` covers **silicon 3.x**. These are
 silicon versions, not PCB version labels. ESP-IDF 6 requires distinct binaries

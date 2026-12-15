@@ -15,10 +15,10 @@ def declaration(source):
     return source[start:end]
 
 
-def render(source, ubx, wwvb=False, holdover_ui=False, trigger_ui=False):
+def render(source, ubx, wwvb=False, holdover_ui=False, trigger_ui=False, rtc_profile_ui=False):
     expanded=subprocess.run(['cc','-E','-P','-x','c',f'-DGPS_PROTOCOL_UBX={int(ubx)}',f'-DWWVB_ENABLE={int(wwvb)}',
                              f'-DWWVB_RTC_HOLDOVER_UI={int(holdover_ui)}',
-                             f'-DPPS_TRIGGER_UI={int(trigger_ui)}','-'],
+                             f'-DPPS_TRIGGER_UI={int(trigger_ui)}',f'-DRTC_PROFILE_UI={int(rtc_profile_ui)}','-'],
                             input=declaration(source),text=True,stdout=subprocess.PIPE,check=True).stdout
     html=''.join(ast.literal_eval(token) for token in re.findall(r'"(?:\\.|[^"\\])*"',expanded))
     if not html.startswith('<!doctype html>') or not html.endswith('</html>'):
@@ -69,7 +69,7 @@ def wwvb_client_dashboard(template, timezone_data):
 
 if __name__=='__main__':
     source,variant,output,*options=sys.argv[1:]
-    assert set(options) <= {'--wwvb', '--holdover-ui', '--trigger-ui'}
+    assert set(options) <= {'--wwvb', '--holdover-ui', '--trigger-ui', '--rtc-profile-ui'}
     assert variant in ('l76k','ubx','wwvb-client')
     if variant == 'wwvb-client':
         root = Path(__file__).resolve().parents[2]
@@ -79,6 +79,6 @@ if __name__=='__main__':
         )
     else:
         html = render(Path(source).read_text(), variant == 'ubx', '--wwvb' in options,
-                  '--holdover-ui' in options, '--trigger-ui' in options).encode()
+                  '--holdover-ui' in options, '--trigger-ui' in options, '--rtc-profile-ui' in options).encode()
     Path(output).write_bytes(html)
     Path(output + '.gz').write_bytes(gzip.compress(html, mtime=0))

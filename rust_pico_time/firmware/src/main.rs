@@ -20,6 +20,8 @@ mod eeprom;
 mod pps_trigger;
 mod trigger_control;
 mod sqw_irq;
+#[cfg(feature = "l76k")]
+mod rtc_profile;
 mod status;
 mod usb;
 mod usb_descriptors;
@@ -316,6 +318,9 @@ async fn signal_task(mut sm: StateMachine<'static, PIO1, 2>) {
             let half_width = (received - empty_at).div_ceil(2);
             (empty_at + half_width, half_width + 2_000)
         });
+        if !rtc_uses_32k() {
+            continue;
+        }
         state(|s| {
             if !s.rtc_present || s.rtc_osf || s.rtc_conversion_pending || s.rtc_conversion_failed {
                 reset_trim(s, ResetReason::RtcUnavailable);
@@ -325,8 +330,13 @@ async fn signal_task(mut sm: StateMachine<'static, PIO1, 2>) {
             let captured = capture.map_or(received, |(stamp, _)| stamp);
             s.signal
                 .report_period(seq, captured, locked, s.clock.pps_period_ns());
-            s.clock
-                .signal_32k_sample(captured, s.signal.pico_period_ns, s.signal.qualified(received));
+            #[cfg(feature = "l76k")]
+            let usable = rtc_profile::current() == pico_time_core::wwvb_storage::RtcType::Crystal;
+            #[cfg(not(feature = "l76k"))]
+            let usable = true;
+            s.clock.signal_32k_sample(
+                captured, s.signal.pico_period_ns, usable && s.signal.qualified(received),
+            );
             if backlog {
                 reset_trim(s, ResetReason::CaptureGap);
                 return;
@@ -647,17 +657,25 @@ async fn rtc_write_calendar(
         && rtc_read(bus, 0, &mut readback).await
         && rtc::decode(&readback).is_some_and(|actual| (utc..=utc + 1).contains(&actual))
         && rtc_read(bus, 15, &mut status).await
-        && rtc_write(bus, &[15, timing::status_output_bits(status[0], RTC_32K_ENABLE) & !0x80]).await
+        && rtc_write(bus, &[15, timing::status_output_bits(status[0], rtc_uses_32k()) & !0x80]).await
         && rtc_read(bus, 15, &mut status).await
         && status[0] & 0x80 == 0;
     Some((utc, verified))
+}
+
+fn rtc_uses_32k() -> bool {
+    #[cfg(feature = "l76k")]
+    if rtc_profile::current() == pico_time_core::wwvb_storage::RtcType::Mems {
+        return false;
+    }
+    RTC_32K_ENABLE
 }
 
 fn rtc_aging_target(s: &State, now: u64) -> Option<i8> {
     if s.rtc_conversion_pending || s.rtc_conversion_failed {
         return None;
     }
-    if !RTC_32K_ENABLE {
+    if !rtc_uses_32k() {
         return s.clock.aging_target_with_config(now, s.rtc_aging, s.aging_config);
     }
     if !s.clock.gps_locked(now) || !s.clock.rtc_qualified(now)
@@ -720,6 +738,8 @@ async fn rtc_apply_conversion(bus: &SharedRtcBus, target: i8) -> bool {
 
 #[embassy_executor::task]
 async fn rtc_task(bus: &'static SharedRtcBus) {
+    #[cfg(feature = "l76k")]
+    rtc_profile::restore(bus).await;
     let mut data = [0; 19];
     let mut next_calendar_check = 0;
     loop {
@@ -764,8 +784,8 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
             if data[14] != control {
                 let _ = rtc_write(bus, &[14, control]).await;
             }
-            if (data[15] & 8 != 0) != RTC_32K_ENABLE {
-                let status = timing::status_output_bits(data[15], RTC_32K_ENABLE);
+            if (data[15] & 8 != 0) != rtc_uses_32k() {
+                let status = timing::status_output_bits(data[15], rtc_uses_32k());
                 let _ = rtc_write(bus, &[15, status]).await;
             }
             let set = state(|s| {
@@ -832,6 +852,9 @@ async fn rtc_task(bus: &'static SharedRtcBus) {
                 }
             }
         }
+        #[cfg(feature = "l76k")]
+        rtc_profile::service(bus).await;
+        #[cfg(not(feature = "l76k"))]
         Timer::after_secs(1).await;
     }
 }

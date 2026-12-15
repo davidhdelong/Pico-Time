@@ -181,3 +181,21 @@ fn eof_before_complete_headers_is_not_a_completed_request_or_a_c_error() {
         assert_eq!(unsafe { http_reference_eof_errors() }, 0);
     }
 }
+
+#[test]
+fn l76k_settings_routes_decode_only_supported_values() {
+    for (path, expected) in [
+        ("/api/rtc-type/0", Route::RtcType(0)),
+        ("/api/rtc-type/1", Route::RtcType(1)),
+        ("/api/rtc-type/2", Route::RtcType(2)),
+        ("/api/rtc-type/3", Route::BadRequest),
+        ("/api/l76k-settings/reset", Route::ResetL76kSettings),
+    ] {
+        let request = format!("PUT {path} HTTP/1.1\r\nHost: pico\r\n\r\n");
+        let mut decoder = Decoder::new();
+        for byte in &request.as_bytes()[..request.len() - 1] {
+            assert_eq!(decoder.feed(&[*byte]), None);
+        }
+        assert_eq!(decoder.feed(&request.as_bytes()[request.len() - 1..]), Some(expected));
+    }
+}

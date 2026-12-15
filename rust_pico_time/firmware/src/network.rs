@@ -370,6 +370,23 @@ async fn http_task(stack: Stack<'static>) {
                                 .map_err(|_| core::fmt::Error),
                         }
                     })
+                    .and_then(|()| {
+                        let (model, filtered) = crate::wwvb_client::ntp_diagnostics();
+                        write!(json, ",\"ntp_filtered\":{filtered}")?;
+                        if let Some(model) = model {
+                            let age = now_ns().saturating_sub(model.last_valid_ns) / 1_000_000_000;
+                            write!(json, ",\"ntp_samples\":{},\"ntp_age_s\":{age},\"ntp_delay_ms\":{:.3},\"ntp_phase_correction_ms\":{:.3},\"ntp_frequency_ppb\":",
+                                   model.samples, model.delay_ns as f64 / 1e6, model.phase_ns as f64 / 1e6)?;
+                            if model.rate_learned {
+                                write!(json, "{}", model.rate_ppb)
+                            } else {
+                                json.push_str("null").map_err(|_| core::fmt::Error)
+                            }
+                        } else {
+                            json.push_str(",\"ntp_samples\":0,\"ntp_age_s\":null,\"ntp_delay_ms\":null,\"ntp_phase_correction_ms\":null,\"ntp_frequency_ppb\":null")
+                                .map_err(|_| core::fmt::Error)
+                        }
+                    })
                     .and_then(|()| crate::wwvb::append_health(&mut json));
                 if result.is_ok() {
                     ("200 OK", "application/json", json.as_bytes())
@@ -397,6 +414,11 @@ async fn http_task(stack: Stack<'static>) {
                 let (gnss_mask, gnss_status) = crate::gnss_config::state();
                 write!(json, ",\"pps_trigger_enabled\":{trigger_enabled},\"pps_trigger_ready\":{trigger_ready},\"gnss_configurable\":{},\"gnss_supported_mask\":{},\"gnss_saved_mask\":{gnss_mask},\"gnss_config_status\":\"{gnss_status}\"}}",
                     crate::GPS_CONFIGURE_MODULE, crate::gnss_config::SUPPORTED)?;
+                #[cfg(feature = "l76k")]
+                {
+                    json.pop();
+                    write!(json, ",\"rtc_type\":{}}}", crate::rtc_profile::current() as u8)?;
+                }
                 #[cfg(feature = "wwvb")]
                 {
                     json.pop();
@@ -429,6 +451,33 @@ async fn http_task(stack: Stack<'static>) {
                 "text/html; charset=utf-8",
                 include_bytes!(concat!(env!("OUT_DIR"), "/dashboard.html")).as_slice(),
             )
+        } else if matches!(route, Route::RtcType(_) | Route::ResetL76kSettings) {
+            #[cfg(feature = "l76k")]
+            {
+                use crate::rtc_profile::Request;
+                use pico_time_core::wwvb_storage::RtcType;
+                let command = match route {
+                    Route::RtcType(value) => RtcType::from_byte(value).map(Request::Set),
+                    Route::ResetL76kSettings => Some(Request::Reset),
+                    _ => None,
+                };
+                match command {
+                    Some(command) => {
+                        if crate::rtc_profile::request(command).await {
+                            let message = match command {
+                                Request::Set(_) => b"RTC type saved and verified in EEPROM".as_slice(),
+                                Request::Reset => b"EEPROM settings erased and verified. Rebooting.".as_slice(),
+                            };
+                            ("200 OK", "text/plain", message)
+                        } else {
+                            ("503 Service Unavailable", "text/plain", b"EEPROM operation incomplete or reset in progress".as_slice())
+                        }
+                    }
+                    None => ("400 Bad Request", "text/plain", b"Invalid RTC type".as_slice()),
+                }
+            }
+            #[cfg(not(feature = "l76k"))]
+            ("404 Not Found", "text/plain", b"Not found".as_slice())
         } else if let Route::Constellations(mask) = route {
             use crate::gnss_config::Applied;
             let (status, message): (&str, &[u8]) = if cfg!(feature = "wwvb-client") || !crate::GPS_CONFIGURE_MODULE {

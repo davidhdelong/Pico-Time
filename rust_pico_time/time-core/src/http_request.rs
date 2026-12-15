@@ -51,6 +51,8 @@ pub enum Route {
     Constellations(u8) = 8,
     ClientSettings = 9,
     SaveClientSettings = 10,
+    RtcType(u8) = 11,
+    ResetL76kSettings = 12,
 }
 
 impl Route {
@@ -65,6 +67,8 @@ impl Route {
             Self::Constellations(_) => 8,
             Self::ClientSettings => 9,
             Self::SaveClientSettings => 10,
+            Self::RtcType(_) => 11,
+            Self::ResetL76kSettings => 12,
         }
     }
 }
@@ -133,6 +137,18 @@ impl Decoder {
                             b"1 HTTP/1.0\r\n" | b"1 HTTP/1.1\r\n" => Route::PpsTrigger(true),
                             _ => Route::BadRequest,
                         }
+                    } else if let Some(path) = line.strip_prefix(b"PUT /api/rtc-type/") {
+                        match path {
+                            b"0 HTTP/1.1\r\n" | b"0 HTTP/1.0\r\n" => Route::RtcType(0),
+                            b"1 HTTP/1.1\r\n" | b"1 HTTP/1.0\r\n" => Route::RtcType(1),
+                            b"2 HTTP/1.1\r\n" | b"2 HTTP/1.0\r\n" => Route::RtcType(2),
+                            _ => Route::BadRequest,
+                        }
+                    } else if matches!(line,
+                        b"PUT /api/l76k-settings/reset HTTP/1.1\r\n" |
+                        b"PUT /api/l76k-settings/reset HTTP/1.0\r\n")
+                    {
+                        Route::ResetL76kSettings
                     } else if let Some(path) = line.strip_prefix(b"PUT /api/gnss/") {
                         constellation_mask(path).map_or(Route::BadRequest, Route::Constellations)
                     } else if self.wwvb_enabled && line.starts_with(b"PUT /api/wwvb/") {

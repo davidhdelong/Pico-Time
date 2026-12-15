@@ -39,3 +39,31 @@ impl Storage for Eeprom {
         Timer::after_millis(10).await;
     }
 }
+
+#[cfg(feature = "l76k")]
+pub async fn erase_page(bus: &crate::SharedRtcBus, address: u16) -> bool {
+    const ERASED: [u8; 32] = [0xff; 32];
+    let mut bytes = [0; 34];
+    bytes[..2].copy_from_slice(&address.to_be_bytes());
+    bytes[2..].copy_from_slice(&ERASED);
+    {
+        let mut bus = bus.lock().await;
+        if !matches!(with_timeout(crate::RTC_DEADLINE, bus.write(crate::WWVB_EEPROM_ADDR, &bytes)).await, Ok(Ok(()))) {
+            return false;
+        }
+    }
+    Timer::after_millis(10).await;
+    let mut actual = [0; 32];
+    let mut bus = bus.lock().await;
+    matches!(with_timeout(crate::RTC_DEADLINE,
+        bus.write_read(crate::WWVB_EEPROM_ADDR, &address.to_be_bytes(), &mut actual)).await, Ok(Ok(())))
+        && actual == ERASED
+}
+
+
+pub fn settings_resetting() -> bool {
+    #[cfg(feature = "l76k")]
+    { crate::rtc_profile::resetting() }
+    #[cfg(not(feature = "l76k"))]
+    { false }
+}

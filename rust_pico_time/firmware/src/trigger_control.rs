@@ -74,7 +74,7 @@ pub async fn task(
         };
         let verified = {
             let _lock = TRANSACTION.lock().await;
-            save_trigger(&mut eeprom, enabled).await
+            !crate::eeprom::settings_resetting() && save_trigger(&mut eeprom, enabled).await
         };
         if verified {
             apply(enabled);
