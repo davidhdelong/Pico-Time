@@ -3,7 +3,10 @@ use crate::timezone;
 use core::{fmt::Write, net::Ipv4Addr};
 use heapless::String;
 
-pub const BODY_LIMIT: usize = 168;
+pub const BODY_LIMIT: usize = 208;
+pub const MAX_SERVERS: usize = 3;
+const SERVER_OFFSET: usize = RECORD - 4 - MAX_SERVERS * 4;
+pub type Servers = heapless::Vec<Ipv4Addr, MAX_SERVERS>;
 pub const RECORD: usize = 192;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -17,7 +20,7 @@ pub struct Wifi {
 pub struct Settings {
     pub wifi: Wifi,
     pub zone: u16,
-    pub server: Ipv4Addr,
+    pub servers: Servers,
 }
 
 impl Settings {
@@ -39,16 +42,24 @@ impl Settings {
             entered
         };
         let zone = timezone::id_from_name(fields.next()?)?;
-        let server: Ipv4Addr = fields.next()?.parse().ok()?;
+        let mut servers = Servers::new();
+        for entry in fields.next()?.split(',') {
+            let server: Ipv4Addr = entry.trim().parse().ok()?;
+            if server.is_unspecified()
+                || server.is_multicast()
+                || server.is_broadcast()
+                || server.is_loopback()
+                || server.octets()[0] == 0
+                || servers.contains(&server)
+            {
+                return None;
+            }
+            servers.push(server).ok()?;
+        }
         if fields.next().is_some()
             || ssid.is_empty()
             || ssid.chars().any(char::is_control)
             || password.chars().any(char::is_control)
-            || server.is_unspecified()
-            || server.is_multicast()
-            || server.is_broadcast()
-            || server.is_loopback()
-            || server.octets()[0] == 0
             || if auth == "OPEN" {
                 !password.is_empty()
             } else {
@@ -64,19 +75,25 @@ impl Settings {
                 auth,
             },
             zone,
-            server,
+            servers,
         })
     }
 
     pub fn public(&self, out: &mut impl Write) -> core::fmt::Result {
         write!(
             out,
-            "{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n",
             self.wifi.ssid,
             self.wifi.auth,
-            timezone::name(self.zone),
-            self.server
-        )
+            timezone::name(self.zone)
+        )?;
+        for (index, server) in self.servers.iter().enumerate() {
+            if index != 0 {
+                out.write_char(',')?;
+            }
+            write!(out, "{server}")?;
+        }
+        Ok(())
     }
 }
 
@@ -96,32 +113,55 @@ pub fn encode(sequence: u32, value: &Settings) -> Option<[u8; RECORD]> {
     let mut body = String::<BODY_LIMIT>::new();
     write!(
         body,
-        "{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n",
         value.wifi.ssid,
         value.wifi.auth,
         value.wifi.password,
-        timezone::name(value.zone),
-        value.server
+        timezone::name(value.zone)
     )
     .ok()?;
-    bytes[..4].copy_from_slice(b"WWC1");
+    if body.len() > SERVER_OFFSET - 9 || value.servers.is_empty() {
+        return None;
+    }
+    bytes[..4].copy_from_slice(b"WWC2");
     bytes[4..8].copy_from_slice(&sequence.to_le_bytes());
     bytes[8] = body.len() as u8;
     bytes[9..9 + body.len()].copy_from_slice(body.as_bytes());
+    for (entry, server) in bytes[SERVER_OFFSET..RECORD - 4]
+        .chunks_exact_mut(4)
+        .zip(&value.servers)
+    {
+        entry.copy_from_slice(&server.octets());
+    }
     let check = crc(&bytes[..RECORD - 4]);
     bytes[RECORD - 4..].copy_from_slice(&check.to_le_bytes());
     Some(bytes)
 }
 
 pub fn decode(bytes: &[u8; RECORD]) -> Option<(u32, Settings)> {
-    if &bytes[..4] != b"WWC1"
-        || usize::from(bytes[8]) > BODY_LIMIT
-        || crc(&bytes[..RECORD - 4]) != u32::from_le_bytes(bytes[RECORD - 4..].try_into().ok()?)
-    {
+    if crc(&bytes[..RECORD - 4]) != u32::from_le_bytes(bytes[RECORD - 4..].try_into().ok()?) {
         return None;
     }
-    Some((
-        u32::from_le_bytes(bytes[4..8].try_into().ok()?),
-        Settings::parse(&bytes[9..9 + usize::from(bytes[8])], None)?,
-    ))
+    let end = 9 + usize::from(bytes[8]);
+    let settings = match &bytes[..4] {
+        b"WWC1" if end <= RECORD - 4 => Settings::parse(&bytes[9..end], None)?,
+        b"WWC2" if end <= SERVER_OFFSET => {
+            let mut body =
+                String::<BODY_LIMIT>::try_from(core::str::from_utf8(&bytes[9..end]).ok()?).ok()?;
+            for (index, entry) in bytes[SERVER_OFFSET..RECORD - 4]
+                .chunks_exact(4)
+                .take_while(|entry| *entry != [0; 4])
+                .enumerate()
+            {
+                if index != 0 {
+                    body.write_char(',').ok()?;
+                }
+                let address = Ipv4Addr::from(<[u8; 4]>::try_from(entry).ok()?);
+                write!(body, "{address}").ok()?;
+            }
+            Settings::parse(body.as_bytes(), None)?
+        }
+        _ => return None,
+    };
+    Some((u32::from_le_bytes(bytes[4..8].try_into().ok()?), settings))
 }

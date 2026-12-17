@@ -14,7 +14,7 @@ variant has build and host-test coverage.
 ## NTP-fed WWVB broadcaster without GPS
 
 The `wwvb-client` variant is for the same Pico 2 W PCB with the GPS module
-unpopulated. It joins Wi-Fi, queries one configurable unicast NTP server and
+unpopulated. It joins Wi-Fi, queries up to three configurable unicast NTP servers and
 drives the existing TM1637 display and 60 kHz WWVB output. It does not listen
 on UDP/123 or serve NTP. Build from the repository root:
 
@@ -26,7 +26,7 @@ The IPv4 default is the P4 at `10.251.0.11`. The default DHCP hostname is
 `pico-wwvb`. The image is `build/rust-pico-time/pico-time-rust-wwvb-client.uf2`.
 The build-time settings provide first-boot defaults. On firmware 0.3.10 or
 newer, the dashboard's **Device settings** form changes Wi-Fi, timezone and
-the NTP IPv4 address. The timezone menu groups US zones and shows the active
+the prioritized NTP server list. The timezone menu groups US zones and shows the active
 display time separately from UTC. All three settings are stored together in alternating
 AT24C32 records and applied after EEPROM readback. Settings are restored at
 boot. The password field stays blank on load. Leave it blank to retain the
@@ -50,6 +50,12 @@ Set `PICO_TIMEZONE_MODE=MANUAL` and `PICO_TIMEZONE_MANUAL_NAME` to the desired
 IANA zone for local display and local-time schedules. WWVB encodes UTC. The
 dashboard provides the existing EEPROM-backed enable, schedule and holdover
 settings. It shares the schedule record format with the GPS WWVB build.
+
+Enter one to three distinct unicast IPv4 addresses separated by commas.
+Each poll starts with the first server. If a server fails to return a valid
+reply within two seconds, the client tries the next address. It retries the
+preferred server on the next poll. The dashboard shows the last source that
+updated the clock. A saved single-server configuration remains valid.
 
 The client checks reply origin, mode, stratum, timestamps and round-trip time.
 The WWVB client filters high-delay samples, fits the Pico timer's frequency

@@ -338,7 +338,7 @@ async fn http_task(stack: Stack<'static>) {
                 match crate::wwvb_settings::save(&settings_body).await {
                     Some(true) => ("200 OK", "text/plain", b"Saved and verified in EEPROM. Wi-Fi changes may move the dashboard.".as_slice()),
                     Some(false) => ("503 Service Unavailable", "text/plain", b"EEPROM save could not be verified".as_slice()),
-                    None => ("400 Bad Request", "text/plain", b"Invalid settings. Use an installed timezone, a unicast IPv4 address, and valid Wi-Fi credentials.".as_slice()),
+                    None => ("400 Bad Request", "text/plain", b"Invalid settings. Use an installed timezone, one to three distinct unicast IPv4 addresses, and valid Wi-Fi credentials.".as_slice()),
                 }
             }
             #[cfg(not(feature = "wwvb-client"))]
@@ -371,7 +371,12 @@ async fn http_task(stack: Stack<'static>) {
                         }
                     })
                     .and_then(|()| {
-                        let (model, filtered) = crate::wwvb_client::ntp_diagnostics();
+                        let (model, filtered, server) = crate::wwvb_client::ntp_diagnostics();
+                        if model.is_some() {
+                            write!(json, ",\"ntp_server\":\"{server}\"")?;
+                        } else {
+                            json.push_str(",\"ntp_server\":null").map_err(|_| core::fmt::Error)?;
+                        }
                         write!(json, ",\"ntp_filtered\":{filtered}")?;
                         if let Some(model) = model {
                             let age = now_ns().saturating_sub(model.last_valid_ns) / 1_000_000_000;

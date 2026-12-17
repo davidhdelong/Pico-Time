@@ -37,3 +37,32 @@ fn password_reuse_requires_matching_network_and_security() {
     assert!(Settings::parse(b"Other network\nOPEN\n\nInvalid/Zone\n10.251.0.12", None).is_none());
     assert!(Settings::parse(b"Other network\nOPEN\n\nUTC\n224.0.0.1", None).is_none());
 }
+
+#[test]
+fn prioritized_servers_round_trip_and_single_server_records_migrate() {
+    let mut old = [0; 192];
+    old[..4].copy_from_slice(b"WWC1");
+    old[4..8].copy_from_slice(&7u32.to_le_bytes());
+    old[8] = INITIAL.len() as u8;
+    old[9..9 + INITIAL.len()].copy_from_slice(INITIAL);
+    old[188..].copy_from_slice(&0xa465_6eefu32.to_le_bytes());
+    let (_, legacy) = decode(&old).unwrap();
+    assert_eq!(
+        legacy.servers.as_slice(),
+        &[core::net::Ipv4Addr::new(10, 251, 0, 11)]
+    );
+
+    let multiple = Settings::parse(
+        b"Bench network\nWPA2_AES\n\nAmerica/Chicago\n10.251.0.11, 10.251.0.9,10.251.0.12",
+        Some(&legacy),
+    )
+    .unwrap();
+    assert_eq!(multiple.servers.len(), 3);
+    assert!(decode(&encode(8, &multiple).unwrap()).unwrap().1 == multiple);
+    assert!(Settings::parse(b"Bench\nOPEN\n\nUTC\n10.251.0.11,10.251.0.11", None).is_none());
+    assert!(Settings::parse(
+        b"Bench\nOPEN\n\nUTC\n10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4",
+        None
+    )
+    .is_none());
+}

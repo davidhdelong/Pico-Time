@@ -73,6 +73,7 @@
   <section class="card discipline" aria-labelledby="discipline-title">
     <h2 id="discipline-title">NTP clock discipline</h2>
     <dl class="metrics">
+      <div><dt>Last NTP source</dt><dd id="ntp-server">—</dd></div>
       <div><dt>Frequency correction</dt><dd id="ntp-rate">—</dd></div>
       <div><dt>Phase correction at last sync</dt><dd id="ntp-phase">—</dd></div>
       <div><dt>Round-trip delay</dt><dd id="ntp-delay">—</dd></div>
@@ -106,7 +107,8 @@
   <label>Wi-Fi password <input id="password" type="password" maxlength="64" autocomplete="new-password"></label>
   <p class="hint">Leave the password blank to keep it for the same network and security mode.</p>
   <label>Timezone <select id="zone" required><!-- timezone options --></select></label>
-  <label>NTP server IPv4 address <input id="server" required inputmode="decimal" maxlength="15"></label>
+  <label>NTP servers <input id="server" required maxlength="53" placeholder="10.251.0.11, 10.251.0.9"></label>
+  <p class="hint">Enter up to three IPv4 addresses separated by commas, in priority order.</p>
   <button id="save-device" disabled>Save device settings</button>
 </form>
 <output id="device-result" aria-live="polite"></output>
@@ -155,6 +157,7 @@ function renderClock() {
 }
 function renderDiscipline(state) {
   const metric = (value, digits, unit) => Number.isFinite(value) ? value.toFixed(digits) + unit : '—';
+  el('ntp-server').textContent = state.ntp_server || '—';
   el('ntp-rate').textContent = state.ntp_frequency_ppb === null && state.ntp_samples > 0
     ? 'Learning' : metric(state.ntp_frequency_ppb, 0, ' ppb');
   el('ntp-phase').textContent = metric(state.ntp_phase_correction_ms, 3, ' ms');

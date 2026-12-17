@@ -32,7 +32,7 @@ fn defaults() -> Settings {
         zone: timezone_policy::Policy::new(crate::TIMEZONE_CONFIG)
             .view()
             .zone,
-        server: crate::wwvb_client::DEFAULT_SERVER.into(),
+        servers: heapless::Vec::from_slice(&[crate::wwvb_client::DEFAULT_SERVER.into()]).unwrap(),
     }
 }
 
@@ -208,7 +208,7 @@ pub async fn task(bus: &'static crate::SharedRtcBus) {
                 let until = crate::now_ns() + 3_000_000_000;
                 WIFI_DELAY.lock(|s| *s.borrow_mut() = Some((until, previous.wifi)));
             }
-            let server_changed = applied.server != previous.server;
+            let server_changed = applied.servers != previous.servers;
             ACTIVE.lock(|s| *s.borrow_mut() = next);
             if server_changed {
                 crate::wwvb_client::reset_ntp();

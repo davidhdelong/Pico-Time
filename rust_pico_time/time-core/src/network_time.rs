@@ -98,6 +98,11 @@ pub struct Discipline {
 }
 
 impl Discipline {
+    /// Preserve the served phase during failover while starting a source-specific fit.
+    pub fn from_model(model: Option<Model>) -> Self {
+        Self { model, ..Self::default() }
+    }
+
     pub fn observe(&mut self, sample: Sample) -> Option<Model> {
         let anchor = sample.anchor;
         let previous = self.model;

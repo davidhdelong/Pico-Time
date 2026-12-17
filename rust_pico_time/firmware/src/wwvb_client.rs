@@ -23,7 +23,10 @@ static CLOCK: Mutex<CriticalSectionRawMutex, RefCell<Clock>> = Mutex::new(RefCel
 }));
 
 pub fn reset_ntp() {
-    CLOCK.lock(|clock| clock.borrow_mut().ntp = None);
+    CLOCK.lock(|clock| {
+        clock.borrow_mut().ntp = None;
+        ACTIVE_SERVER.store(0, Ordering::Relaxed);
+    });
 }
 
 pub fn time(now: u64) -> (Source, Option<i64>) {
@@ -32,11 +35,16 @@ pub fn time(now: u64) -> (Source, Option<i64>) {
 
 static FILTERED: AtomicU32 = AtomicU32::new(0);
 
-pub fn ntp_diagnostics() -> (Option<Model>, u32) {
-    (
-        CLOCK.lock(|clock| clock.borrow().ntp),
-        FILTERED.load(Ordering::Relaxed),
-    )
+static ACTIVE_SERVER: AtomicU32 = AtomicU32::new(0);
+
+pub fn ntp_diagnostics() -> (Option<Model>, u32, core::net::Ipv4Addr) {
+    CLOCK.lock(|clock| {
+        (
+            clock.borrow().ntp,
+            FILTERED.load(Ordering::Relaxed),
+            core::net::Ipv4Addr::from(ACTIVE_SERVER.load(Ordering::Relaxed).to_be_bytes()),
+        )
+    })
 }
 
 pub fn indicators(now: u64) -> Indicators {
@@ -64,56 +72,70 @@ pub async fn ntp_task(stack: Stack<'static>) {
     let mut buffer = [0; 512];
     let mut discipline = Discipline::default();
     let mut last_server = None;
+    let mut configured = pico_time_core::wwvb_settings::Servers::new();
     loop {
         stack.wait_config_up().await;
-        let address = crate::wwvb_settings::settings().server;
-        if last_server != Some(address) {
+        let servers = crate::wwvb_settings::settings().servers;
+        if servers != configured {
+            configured = servers.clone();
             discipline = Discipline::default();
-            last_server = Some(address);
+            last_server = None;
             FILTERED.store(0, Ordering::Relaxed);
         }
-        let server = (Ipv4Address::from(address.octets()), 123);
-        let cookie = embassy_rp::clocks::RoscRng.next_u64().to_be_bytes();
-        let sent = crate::now_ns();
-        let result = with_timeout(Duration::from_secs(2), async {
-            socket
-                .send_to(&network_time::request(cookie), server)
-                .await
-                .ok()?;
-            loop {
-                let (size, remote) = socket.recv_from(&mut buffer).await.ok()?;
-                let now = crate::now_ns();
-                if remote.endpoint == server.into() {
-                    if let Some((utc_ns, delay_ns)) =
-                        network_time::reply(&buffer[..size], cookie, now - sent)
-                    {
-                        break Some(Sample {
-                            anchor: Anchor {
-                                mono_ns: now,
-                                utc_ns,
-                            },
-                            delay_ns,
-                        });
+        for &address in &servers {
+            let server = (Ipv4Address::from(address.octets()), 123);
+            let cookie = embassy_rp::clocks::RoscRng.next_u64().to_be_bytes();
+            let sent = crate::now_ns();
+            let result = with_timeout(Duration::from_secs(2), async {
+                socket
+                    .send_to(&network_time::request(cookie), server)
+                    .await
+                    .ok()?;
+                loop {
+                    let (size, remote) = socket.recv_from(&mut buffer).await.ok()?;
+                    let now = crate::now_ns();
+                    if remote.endpoint == server.into() {
+                        if let Some((utc_ns, delay_ns)) =
+                            network_time::reply(&buffer[..size], cookie, now - sent)
+                        {
+                            break Some(Sample {
+                                anchor: Anchor {
+                                    mono_ns: now,
+                                    utc_ns,
+                                },
+                                delay_ns,
+                            });
+                        }
                     }
                 }
+            })
+            .await;
+            if crate::wwvb_settings::settings().servers != servers {
+                break;
             }
-        })
-        .await;
-        if let Ok(Some(sample)) = result {
+            let Ok(Some(sample)) = result else { continue };
+            if last_server != Some(address) {
+                let model = CLOCK.lock(|clock| clock.borrow().ntp);
+                discipline = Discipline::from_model(model);
+                last_server = Some(address);
+            }
             if let Some(model) = discipline.observe(sample) {
                 CLOCK.lock(|clock| {
-                    if crate::wwvb_settings::settings().server == address {
+                    if crate::wwvb_settings::settings().servers == servers {
                         clock.borrow_mut().ntp = Some(model);
+                        ACTIVE_SERVER
+                            .store(u32::from_be_bytes(address.octets()), Ordering::Relaxed);
                     }
                 });
             }
+            FILTERED.store(discipline.rejected, Ordering::Relaxed);
+            break;
         }
-        FILTERED.store(discipline.rejected, Ordering::Relaxed);
         for _ in 0..16 {
-            Timer::after_secs(1).await;
-            if crate::wwvb_settings::settings().server != address {
+            if crate::wwvb_settings::settings().servers != servers {
                 break;
             }
+            Timer::after_secs(1).await;
         }
     }
 }
