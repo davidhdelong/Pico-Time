@@ -69,6 +69,9 @@ int main(void) {
     sec.payload[3]=2;
     assert(!p4_gnss_diagnostics_ubx(&d,&sec,3000000000));
     assert(d.sec_sig_ns==2000000000 && d.jamming_state==1);
+    sec.payload[0]=3;sec.payload[3]=1;sec.payload[1]=7;
+    assert(p4_gnss_diagnostics_ubx(&d,&sec,3000000000));
+    assert(d.jamming_enabled && d.jamming_state==3);
     f=(ubx_frame_t){.cls=0x0d,.id=1,.len=16};
     memset(f.payload+8,0xff,4);f.payload[12]=4;f.payload[14]=3;
     assert(p4_gnss_diagnostics_ubx(&d,&f,2000000000));

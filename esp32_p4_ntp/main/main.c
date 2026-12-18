@@ -600,7 +600,7 @@ static void gnss_task(void *arg) {
     uart_batch_t batch = {0};
     uint64_t last_pvt_utc_ns = 0;
 #if P4_GNSS_UBX
-    uint64_t last_config=now_ns(), last_leap_poll=0, last_sec_poll=0, verify_after=0;
+    uint64_t last_config=now_ns(), last_leap_poll=0, verify_after=0;
     enum { CONFIG_PROBE, CONFIG_ACK, CONFIG_VERIFY, CONFIG_READY } config_phase = CONFIG_PROBE;
     unsigned mask = __atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE);
 #endif
@@ -659,12 +659,6 @@ static void gnss_task(void *arg) {
             static const uint8_t poll[] = {0xb5,0x62,0x01,0x26,0,0,0x27,0x76};
             uart_write_bytes(UART_NUM_1,poll,sizeof(poll));
             last_leap_poll=tick;
-        }
-        if (config_phase == CONFIG_READY &&
-            (!last_sec_poll || tick - last_sec_poll >= P4_SEC_SIG_POLL_NS)) {
-            static const uint8_t poll[] = {0xb5,0x62,0x27,0x09,0,0,0x30,0xb7};
-            uart_write_bytes(UART_NUM_1,poll,sizeof(poll));
-            last_sec_poll=tick;
         }
         if (tick-last_config>=5000000000ULL) {
             last_config=tick;
@@ -726,6 +720,12 @@ static void gnss_task(void *arg) {
                     verified_constellation_mask = mask;
                     xSemaphoreGive(state_mutex);
                     config_phase = CONFIG_READY;
+                    /* Enable SEC-SIG UART1 reports every five epochs in RAM.
+                     * Keep this optional command outside the timing profile. */
+                    static const uint8_t sec_sig_rate[] = {
+                        0xb5,0x62,0x06,0x8a,9,0,0,1,0,0,0x35,0x06,0x91,0x20,5,0x8b,0x4a
+                    };
+                    uart_write_bytes(UART_NUM_1,sec_sig_rate,sizeof(sec_sig_rate));
                     ESP_LOGI(TAG, "Verified receiver configuration in RAM");
                 }
 #endif

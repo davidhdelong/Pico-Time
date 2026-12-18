@@ -229,6 +229,10 @@ bool p4_gnss_diagnostics_ubx(p4_gnss_diagnostics_t *d, const ubx_frame_t *f, uin
         } else if (f->len >= 4 && f->payload[0] == 2 &&
                    f->len == 4u + 4u * f->payload[3]) {
             flags = f->payload[1];
+        } else if (f->len >= 4 && f->payload[0] == 3 &&
+                   f->len >= 4u + 4u * f->payload[3]) {
+            /* Version 3 retains the version 2 signal-security header. */
+            flags = f->payload[1];
         } else {
             return false;
         }

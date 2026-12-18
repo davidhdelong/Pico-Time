@@ -275,8 +275,9 @@ leave the server unqualified.
 The keys follow [SparkFun's receiver library](https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3/blob/main/src/u-blox_config_keys.h).
 
 The UBX dashboard's **GNSS interference** row reports the receiver's
-`UBX-SEC-SIG` jamming status. The firmware polls every five seconds and
-expires a report after 15 seconds. Detector-disabled and unavailable reports
+`UBX-SEC-SIG` jamming status. The firmware requests a report every five
+navigation epochs via a RAM-only receiver setting and expires a report
+after 15 seconds. Detector-disabled and unavailable reports
 have their own labels. The status is also available as
 `gnss_jamming_status` in `/api/health`. A clear report means the receiver
 currently indicates no jamming. The status does not change timing policy.

@@ -2,8 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "../../ubx.h"
-#define P4_SEC_SIG_POLL_NS 5000000000ULL
-#define P4_SEC_SIG_FRESH_NS (3 * P4_SEC_SIG_POLL_NS)
+#define P4_SEC_SIG_FRESH_NS 15000000000ULL
 #define P4_NAV_DOP_PERIOD_S 5u
 #define P4_NAV_DOP_FRESH_NS ((P4_NAV_DOP_PERIOD_S + 2ULL) * 1000000000ULL)
 typedef struct {
