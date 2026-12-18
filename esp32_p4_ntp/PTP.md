@@ -296,3 +296,20 @@ live phase samples ranged from −25 ns to +6 ns with 13 ns RMS. This is
 on-board loopback alignment. The packet cross-clock mapping still reported
 about 1.68 µs estimated uncertainty, and downstream PTP accuracy was
 outside the scope of this test.
+
+### Packet timestamp mapping diagnostics
+
+The PTP overview and `/api/ptp/status` report the latest accepted MAC read
+bracket, clock-fit residual, map age at publication, and fit sample count.
+The read bracket spans the GPTimer reads around the EMAC time read. The
+residual describes the current fit, and the reported cross-clock bound is
+evaluated at the latest fit anchor. Individual event timestamps can have
+additional uncertainty when projected away from the anchor. Fields are
+unavailable until the map qualifies. These diagnostics reuse the PTP worker's
+existing map snapshot and do not make additional clock reads or alter packet
+timestamp conversion.
+
+On the deployed rev3 steering build, 24 readings showed a 1,200 ns read
+bracket and a 53–69 ns fit residual. The anchor uncertainty was 1,685–1,702 ns.
+These are on-device estimates. Client-side synchronization and absolute UTC
+accuracy require separate measurements.

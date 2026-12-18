@@ -69,6 +69,8 @@ typedef struct {
 typedef struct {
     p4_ptp_reference_t ref;
     uint64_t bound, uncertainty, holdover_ns, last_election;
+    uint64_t map_age_ns, map_bracket_ns, map_residual_ns;
+    unsigned map_samples;
     int64_t phase_min, phase_max;
     unsigned phase_rms, seconds_remaining, stack_bytes, free_heap;
     int32_t mac_frequency_ppb;
@@ -337,6 +339,12 @@ static void clock_quality(public_t *p, const p4_ptp_config_t *c, const p4_ptp_le
                           const p4_clock_map_t *map, uint64_t now, bool had_lock) {
     uint64_t value;
     p->map_valid = p4_clock_map_convert(map, map->b.mac_ns, now, &value, &p->bound);
+    if (p->map_valid) {
+        p->map_age_ns = now - map->b.system_ns;
+        p->map_bracket_ns = 2 * (map->b.bound_ns - P4_MAC_BRACKET_ALLOWANCE_NS);
+        p->map_residual_ns = (uint64_t)ceil(map->residual_ns);
+        p->map_samples = map->count;
+    }
     p->mac_frequency_ppb = p->map_valid ?
         (int32_t)llround((map->rate * p->ref.view.utc_rate - 1.0) * NS) : 0;
     int64_t utc = p->ref.view.sample.time.unix_sec;
@@ -811,7 +819,7 @@ static esp_err_t status_get(httpd_req_t *req) {
     char gm[17], local[17], cross[24], error[24], offset[24], accuracy[24], expiry[24], resolution[24];
     identity_text(p.grandmaster, 8, gm);
     identity_text(ptp.id, 8, local);
-    char json[1900];
+    char json[2100], mapping[4][24];
 #if P4_PPS_LOOPBACK
     p4_pps_loopback_t loop = p4_pps_loopback_snapshot();
     bool steered = loop.adjustments != 0;
@@ -831,7 +839,9 @@ static esp_err_t status_get(httpd_req_t *req) {
         "\"ptp_timescale\":true,\"current_utc_offset\":%s,\"current_utc_offset_valid\":%s,"
         "\"utc_offset_source\":%s,\"utc_offset_expires_utc\":%s,"
         "\"time_traceable\":%s,\"frequency_traceable\":%s,\"leap59\":%s,\"leap61\":%s,\"time_source\":%s,"
-        "\"uncertainty_ns\":%s,\"cross_timestamp_uncertainty_ns\":%s,\"holdover_seconds\":%" PRIu64 ",\"remaining_holdover_seconds\":%u}",
+        "\"uncertainty_ns\":%s,\"cross_timestamp_uncertainty_ns\":%s,"
+        "\"cross_timestamp_bracket_ns\":%s,\"cross_timestamp_fit_residual_ns\":%s,"
+        "\"cross_timestamp_model_age_ns\":%s,\"cross_timestamp_fit_samples\":%s,\"holdover_seconds\":%" PRIu64 ",\"remaining_holdover_seconds\":%u}",
         boolean(p4_ptp_enabled()), boolean(ptp.supported), boolean(__atomic_load_n(&ptp.link,__ATOMIC_ACQUIRE)),
         state_names[p.state], role_names[p.role], local, strcmp(gm,"0000000000000000") ? "\"" : "",
         strcmp(gm,"0000000000000000") ? gm : "null", strcmp(gm,"0000000000000000") ? "\"" : "",
@@ -844,6 +854,8 @@ static esp_err_t status_get(httpd_req_t *req) {
         boolean(advertised && (p.flags & 32)), boolean(advertised && (p.flags & 2)), boolean(advertised && (p.flags & 1)),
         advertised ? (p.state == GNSS_LOCKED ? "32" : "160") : "null",
         num(error,(int64_t)p.uncertainty,p.uncertainty != UINT64_MAX), num(cross,p.bound,p.map_valid),
+        num(mapping[0],p.map_bracket_ns,p.map_valid), num(mapping[1],p.map_residual_ns,p.map_valid),
+        num(mapping[2],p.map_age_ns,p.map_valid), num(mapping[3],p.map_samples,p.map_valid),
         p.holdover_ns / NS, p.seconds_remaining);
 #if P4_PPS_LOOPBACK
     size_t length = strlen(json);

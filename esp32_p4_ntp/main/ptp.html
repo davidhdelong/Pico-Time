@@ -47,6 +47,8 @@ extended_history_memory:'History memory',week_history_resolution_seconds:'Seven-
 phase_rms_ns:'RMS phase error (ns)',phase_peak_to_peak_ns:'Peak-to-peak phase (ns)',local_clock_identity:'Local clock identity',
 grandmaster_identity:'Grandmaster identity',current_utc_offset:'TAI − UTC (s)',emac_correlation_ppb:'EMAC rate conversion (ppb)',
 uncertainty_ns:'Estimated uncertainty (ns)',cross_timestamp_uncertainty_ns:'Cross-timestamp uncertainty (ns)',
+cross_timestamp_bracket_ns:'Latest MAC read bracket (ns)',cross_timestamp_fit_residual_ns:'Clock fit residual (ns)',
+cross_timestamp_model_age_ns:'Clock map age (ns)',cross_timestamp_fit_samples:'Clock fit samples',
 holdover_seconds:'Holdover (s)',remaining_holdover_seconds:'Qualified holdover remaining (s)',
 pps_loopback_active:'Same-pad PPS capture',pps_loopback_capture_hz:'PPS capture timer (Hz)',pps_loopback_gps_edges:'GPS PPS edges',pps_loopback_emac_edges:'EMAC PPS edges',pps_loopback_phase_ns:'EMAC − GPS PPS phase (ns)',
 silicon_revision:'Silicon revision code',pps_output_supported:'Precision PPS output supported',utc_valid_until:'UTC offset expiry (Unix seconds)',
@@ -120,6 +122,8 @@ async function update(){
   rows('overview',{grandmaster_identity:s.grandmaster_identity,clock_class:s.clock_class,clock_accuracy:s.clock_accuracy,
    gnss_phase_ns:c.gnss_phase_ns,phase_rms_ns:c.phase_rms_ns,emac_correlation_ppb:c.emac_correlation_ppb,
    uncertainty_ns:s.uncertainty_ns,cross_timestamp_uncertainty_ns:s.cross_timestamp_uncertainty_ns,
+   cross_timestamp_bracket_ns:s.cross_timestamp_bracket_ns,cross_timestamp_fit_residual_ns:s.cross_timestamp_fit_residual_ns,
+   cross_timestamp_model_age_ns:s.cross_timestamp_model_age_ns,cross_timestamp_fit_samples:s.cross_timestamp_fit_samples,
    holdover_seconds:s.holdover_seconds,remaining_holdover_seconds:s.remaining_holdover_seconds,hardware_timestamping:s.hardware_timestamping});
   rows('clock',{local_clock_identity:s.local_clock_identity,port_number:s.port_number,ptp_version:s.ptp_version+'.'+s.ptp_minor_version,domain:s.domain,transport:s.transport,
    delay_mechanism:s.delay_mechanism,two_step:s.two_step,ptp_timescale:s.ptp_timescale,current_utc_offset:s.current_utc_offset,

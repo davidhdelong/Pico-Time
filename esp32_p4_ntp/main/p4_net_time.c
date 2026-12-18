@@ -67,7 +67,7 @@ bool p4_mac_read_pair_valid(uint64_t first, uint64_t next, uint64_t bracket, uin
 }
 bool p4_clock_map_observe(p4_clock_map_t *m,uint64_t mac,uint64_t before,uint64_t after){
     if(!mac||after<before||after-before>P4_MAC_BRACKET_MAX_NS)return false;
-    p4_cross_stamp_t p={mac,before+(after-before)/2,(after-before+1)/2+250};
+    p4_cross_stamp_t p={mac,before+(after-before)/2,(after-before+1)/2+P4_MAC_BRACKET_ALLOWANCE_NS};
     if(!m->have){map_restart(m,p);return false;}
     if(p.mac_ns<=m->b.mac_ns||p.system_ns<=m->b.system_ns ||
        p.system_ns-m->b.system_ns>2000000000ULL) {map_restart(m,p);return false;}

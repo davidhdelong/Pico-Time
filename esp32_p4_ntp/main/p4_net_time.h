@@ -21,6 +21,7 @@ size_t p4_net_response(const p4_net_request_t *request,const uint8_t payload[48]
 typedef struct {uint64_t mac_ns, system_ns, bound_ns;} p4_cross_stamp_t;
 #define P4_MAP_SAMPLES 32u
 #define P4_MAC_BRACKET_MAX_NS 20000u
+#define P4_MAC_BRACKET_ALLOWANCE_NS 250u
 typedef struct {
     p4_cross_stamp_t a,b,history[P4_MAP_SAMPLES];
     unsigned count,next,outliers;

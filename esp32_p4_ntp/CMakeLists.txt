@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 if(P4_EMAC_STEER)
-    set(PROJECT_VER "0.15.24-emac-steer")
+    set(PROJECT_VER "0.15.25-emac-steer")
 elseif(P4_PPS_LOOPBACK)
     set(PROJECT_VER "0.15.24-pps-loopback.2")
 else()
