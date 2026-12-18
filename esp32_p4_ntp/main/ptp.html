@@ -48,6 +48,7 @@ phase_rms_ns:'RMS phase error (ns)',phase_peak_to_peak_ns:'Peak-to-peak phase (n
 grandmaster_identity:'Grandmaster identity',current_utc_offset:'TAI − UTC (s)',emac_correlation_ppb:'EMAC rate conversion (ppb)',
 uncertainty_ns:'Estimated uncertainty (ns)',cross_timestamp_uncertainty_ns:'Cross-timestamp uncertainty (ns)',
 holdover_seconds:'Holdover (s)',remaining_holdover_seconds:'Qualified holdover remaining (s)',
+pps_loopback_active:'Same-pad PPS capture',pps_loopback_capture_hz:'PPS capture timer (Hz)',pps_loopback_gps_edges:'GPS PPS edges',pps_loopback_emac_edges:'EMAC PPS edges',pps_loopback_phase_ns:'EMAC − GPS PPS phase (ns)',
 silicon_revision:'Silicon revision code',pps_output_supported:'Precision PPS output supported',utc_valid_until:'UTC offset expiry (Unix seconds)',
 ptp_version:'PTP version',minor_version:'Transmit version',
 log_sync:'Log₂ Sync interval',log_announce:'Log₂ Announce interval',log_delay:'Log₂ minimum Delay_Req interval',
@@ -124,7 +125,11 @@ async function update(){
    delay_mechanism:s.delay_mechanism,two_step:s.two_step,ptp_timescale:s.ptp_timescale,current_utc_offset:s.current_utc_offset,
    current_utc_offset_valid:s.current_utc_offset_valid,utc_offset_source:s.utc_offset_source,time_traceable:s.time_traceable,frequency_traceable:s.frequency_traceable,
    time_source:s.time_source,hardware_timestamp_resolution_ns:s.hardware_timestamp_resolution_ns,management_get_supported:s.management_get_supported,silicon_revision:s.silicon_revision,pps_output_supported:s.pps_output_supported,extended_history_memory:s.extended_history_memory,week_history_resolution_seconds:s.week_history_resolution_seconds});
-  rows('stats',stats);
+  const loopback = s.pps_loopback_active === undefined ? {} : {
+   pps_loopback_active:s.pps_loopback_active,pps_loopback_capture_hz:s.pps_loopback_capture_hz,
+   pps_loopback_gps_edges:s.pps_loopback_gps_edges,pps_loopback_emac_edges:s.pps_loopback_emac_edges,
+   pps_loopback_phase_ns:s.pps_loopback_phase_ns};
+  rows('stats',{...stats,...loopback});
   node('peers').replaceChildren(...(peers.length?peers.map(p=>{
    const line=document.createElement('p');line.textContent=p.grandmaster_identity+' · port '+p.port_identity+
      ' · class '+p.clock_class+(p.qualified?'':' · qualifying');return line;

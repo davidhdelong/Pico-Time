@@ -59,6 +59,9 @@ Activate **ESP-IDF 6.1.1**, then run:
 . /path/to/esp-idf/export.sh
 bash esp32_p4_ntp/tools/build.sh ubx rev3
 bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --gpsdo
+# Jumper-free timing experiments on rev3 silicon.
+bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --pps-loopback
+bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --emac-steer
 ```
 
 Substitute `l76k` for the Quectel receiver. Choose `rev1` for ESP32-P4 silicon
@@ -76,6 +79,12 @@ defaults to disabled on a fresh installation. The P4 dashboard and health API
 display UTC. Use the application BIN for authenticated Ethernet OTA and the
 factory BIN for a wired installation as described in the
 [P4 flash guide](esp32_p4_ntp/README.md#flash-and-verify).
+
+The rev3 loopback test compares GPS PPS on GPIO14 with the EMAC PPS on
+GPIO15 using one hardware capture timer. Leave GPIO15 unconnected. The
+steering test uses the same capture to align the EMAC to GPS PPS. Both test
+options share GPIO15 with GPSDO. Packet timestamps still use the existing
+clock mapping. See the [PPS loopback and steering notes](esp32_p4_ntp/PTP.md#same-pad-pps-loopback-test).
 
 ### ESP32-C6 PPS monitor
 

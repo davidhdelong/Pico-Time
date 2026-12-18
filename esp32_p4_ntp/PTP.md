@@ -253,3 +253,46 @@ The dashboard shows the driver-reported frequency and the output state.
 The MCLK output is frequency disciplined. Its edges have no defined UTC
 phase. APLL retunes can interrupt the output. Output amplitude, jitter,
 frequency error, and retune continuity require bench measurement.
+
+
+## Same-pad PPS loopback test
+
+Build the rev3 UBX test image with `bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --pps-loopback`
+after activating ESP-IDF 6.1.1. Leave GPIO15 unconnected. The EMAC drives
+its 1 PPS output on GPIO15, and the GPIO matrix feeds the same pad to one
+MCPWM capture channel. A second channel on the same timer captures the
+existing GNSS PPS on GPIO14. GPSDO and this build option share GPIO15.
+
+The PTP statistics card and `/api/ptp/status` show whether capture
+initialized, the capture timer frequency, both edge counts and the
+signed EMAC-minus-GNSS phase modulo one second. Phase is unavailable until
+both channels report recent, regular pulses. The free-running EMAC phase
+will drift. This diagnostic does not associate UTC seconds, steer the MAC
+or feed the existing PTP and NTP timestamp conversion paths.
+
+On hardware, confirm both edge counts increase about once per second
+without an external connection to GPIO15. Check capture stability under
+normal network load before using these observations for a servo.
+
+### Experimental EMAC steering
+
+Use `bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --emac-steer`
+for the opt-in steering image. It uses the same jumper-free GPIO15 loopback.
+When both PPS signals and the GNSS reference qualify within a bounded boot
+window, the firmware coarsely aligns the MAC phase before Ethernet starts.
+The MAC counter keeps its local epoch. The existing PTP and NTP conversions
+still supply TAI and UTC respectively and observe the actual MAC rate.
+
+After startup, the controller applies bounded absolute frequency corrections
+through ESP-IDF. It never steps the MAC while serving traffic. Loss of a
+qualified PPS reference freezes the last applied correction. The status and
+clock APIs report capture phase, startup alignment, servo activity, applied
+ppb and hardware adjustment failures. A PTP client comparison against the
+monitor-only build is needed to establish any precision gain.
+
+On the UBX rev3.02 appliance, the steering image booted, passed OTA
+verification, and resumed serving PTP and Stratum 1 NTP. Nine consecutive
+live phase samples ranged from −25 ns to +6 ns with 13 ns RMS. This is
+on-board loopback alignment. The packet cross-clock mapping still reported
+about 1.68 µs estimated uncertainty, and downstream PTP accuracy was
+outside the scope of this test.

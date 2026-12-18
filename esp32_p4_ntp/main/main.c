@@ -42,6 +42,9 @@
 #include "p4_history.h"
 #include "p4_capture.h"
 #include "p4_ota.h"
+#if P4_PPS_LOOPBACK
+#include "p4_pps_loopback.h"
+#endif
 #include "p4_hwntp.h"
 #include "p4_ptp.h"
 #include "p4_interleave.h"
@@ -426,6 +429,12 @@ static p4_ptp_reference_t ptp_reference(void) {
     xSemaphoreGive(state_mutex);
     return p;
 }
+#if P4_EMAC_STEER
+static bool pps_steer_reference_trusted(void) {
+    p4_ptp_reference_t ref = ptp_reference();
+    return ref.view.sample.locked && !ref.calendar_conflict;
+}
+#endif
 static void ethernet_event(void *arg, esp_event_base_t base, int32_t id, void *data) {
     (void)arg;
     xSemaphoreTake(state_mutex, portMAX_DELAY);
@@ -467,8 +476,19 @@ static void start_ethernet(void) {
     ESP_ERROR_CHECK(esp_netif_attach(netif, esp_eth_new_netif_glue(eth)));
     esp_err_t timestamping=p4_hwntp_init(eth,mac,netif,now_ns);
     if(timestamping!=ESP_OK)ESP_LOGW(TAG,"MAC timestamping unavailable (%s); using socket timestamps",esp_err_to_name(timestamping));
+#if P4_EMAC_STEER
+    /* The only phase step occurs before the Ethernet driver can serve or
+     * queue packets, so the NTP and PTP maps start in the new epoch. */
+    if (timestamping == ESP_OK) {
+        p4_pps_loopback_start(mac);
+        p4_pps_steer_start(mac, pps_steer_reference_trusted);
+    }
+#endif
     p4_ptp_init(eth,timestamping == ESP_OK,now_ns,ptp_reference);
     ESP_ERROR_CHECK(esp_eth_start(eth));
+#if P4_PPS_LOOPBACK && !P4_EMAC_STEER
+    if (timestamping == ESP_OK) p4_pps_loopback_start(mac);
+#endif
 }
 static void accept_gnss(p4_gnss_t msg, uint64_t first_ns) {
     if (msg.time_valid) __atomic_add_fetch(&gnss_utc_messages,1,__ATOMIC_RELAXED);

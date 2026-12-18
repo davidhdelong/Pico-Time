@@ -16,6 +16,9 @@
 #include "nvs.h"
 #include "soc/soc_caps.h"
 #include "p4_hwntp.h"
+#if P4_PPS_LOOPBACK
+#include "p4_pps_loopback.h"
+#endif
 #include "p4_ota.h"
 
 #define NS P4_PTP_NS
@@ -808,14 +811,20 @@ static esp_err_t status_get(httpd_req_t *req) {
     char gm[17], local[17], cross[24], error[24], offset[24], accuracy[24], expiry[24], resolution[24];
     identity_text(p.grandmaster, 8, gm);
     identity_text(ptp.id, 8, local);
-    char json[1500];
+    char json[1900];
+#if P4_PPS_LOOPBACK
+    p4_pps_loopback_t loop = p4_pps_loopback_snapshot();
+    bool steered = loop.adjustments != 0;
+#else
+    bool steered = false;
+#endif
     bool advertised = p.role == MASTER;
     uint32_t increment = p4_hwntp_timestamp_resolution_ns();
     snprintf(json, sizeof(json),
         "{\"enabled\":%s,\"hardware_timestamping\":%s,\"ethernet_link\":%s,\"state\":\"%s\","
         "\"role\":\"%s\",\"local_clock_identity\":\"%s\",\"port_number\":1,\"grandmaster_identity\":%s%s%s,"
         "\"ptp_version\":2,\"ptp_minor_version\":%" PRId32 ",\"domain\":%" PRIu32 ",\"transport\":\"L2\",\"delay_mechanism\":\"E2E\",\"two_step\":true,\"silicon_revision\":%u,"
-        "\"pps_output_supported\":false,\"external_emac_capture_supported\":false,\"hardware_clock_steered\":false,"
+        "\"pps_output_supported\":false,\"external_emac_capture_supported\":false,\"hardware_clock_steered\":%s,"
         "\"extended_history_available\":%s,\"extended_history_memory\":\"%s\",\"week_history_resolution_seconds\":%s,"
         "\"hardware_timestamp_resolution_ns\":%s,\"management_get_supported\":true,"
         "\"clock_class\":%s,\"clock_accuracy\":%s,\"offset_scaled_log_variance\":%s,\"steps_removed\":%s,"
@@ -826,7 +835,7 @@ static esp_err_t status_get(httpd_req_t *req) {
         boolean(p4_ptp_enabled()), boolean(ptp.supported), boolean(__atomic_load_n(&ptp.link,__ATOMIC_ACQUIRE)),
         state_names[p.state], role_names[p.role], local, strcmp(gm,"0000000000000000") ? "\"" : "",
         strcmp(gm,"0000000000000000") ? gm : "null", strcmp(gm,"0000000000000000") ? "\"" : "",
-        p.minor_version, p.domain, ptp.revision, boolean(p.history_extended), p.history_psram ? "PSRAM" : p.history_extended ? "internal" : "none",
+        p.minor_version, p.domain, ptp.revision, boolean(steered), boolean(p.history_extended), p.history_psram ? "PSRAM" : p.history_extended ? "internal" : "none",
         p.history_psram ? "60" : p.history_extended ? "3600" : "null", num(resolution,increment,increment != 0), advertised ? "248" : "null", num(accuracy,p.accuracy,advertised), advertised ? "65535" : "null",
         advertised ? "0" : "null", num(offset,p.offset,p.offset && p.map_valid),
         boolean(p.offset && p.map_valid), p.offset && p.map_valid ?
@@ -836,12 +845,32 @@ static esp_err_t status_get(httpd_req_t *req) {
         advertised ? (p.state == GNSS_LOCKED ? "32" : "160") : "null",
         num(error,(int64_t)p.uncertainty,p.uncertainty != UINT64_MAX), num(cross,p.bound,p.map_valid),
         p.holdover_ns / NS, p.seconds_remaining);
+#if P4_PPS_LOOPBACK
+    size_t length = strlen(json);
+    if (length && json[length - 1] == '}') {
+        char phase[24];
+        snprintf(json + length - 1, sizeof(json) - length + 1,
+            ",\"pps_loopback_active\":%s,\"pps_loopback_capture_hz\":%" PRIu32
+            ",\"pps_loopback_gps_edges\":%" PRIu32 ",\"pps_loopback_emac_edges\":%" PRIu32
+            ",\"pps_loopback_phase_ns\":%s,\"emac_steering_active\":%s"
+            ",\"emac_startup_phase_aligned\":%s,\"emac_frequency_adjustments\":%" PRIu32
+            ",\"emac_adjustment_errors\":%" PRIu32 "}",
+            boolean(loop.active), loop.resolution_hz, loop.gps_edges, loop.emac_edges,
+            num(phase, loop.phase_ns, loop.phase_valid),
+            boolean(loop.steering), boolean(loop.startup_aligned), loop.adjustments, loop.adjustment_errors);
+    }
+#endif
     return json_response(req, json);
 }
 
 static esp_err_t clock_get(httpd_req_t *req) {
     public_t p = snapshot();
     char json[1250], value[15][24];
+#if P4_PPS_LOOPBACK
+    int32_t applied_ppb = p4_pps_loopback_snapshot().applied_ppb;
+#else
+    int32_t applied_ppb = 0;
+#endif
     p4_ptp_stamp_t tai = {0};
     p4_clock_view_t *v = &p.ref.view;
     bool valid = p4_ptp_enabled() && v->sample.time.valid && p.role != DISABLED &&
@@ -851,7 +880,7 @@ static esp_err_t clock_get(httpd_req_t *req) {
         "{\"utc_seconds\":%s,\"utc_nanoseconds\":%s,\"tai_seconds\":%s,\"tai_nanoseconds\":%s,"
         "\"monotonic_ns\":%s,\"last_pps_ns\":%s,\"last_gnss_monotonic_ns\":%s,\"last_gnss_utc_seconds\":%s,"
         "\"gnss_phase_ns\":%s,\"filtered_phase_ns\":%s,\"phase_rms_ns\":%s,\"phase_peak_to_peak_ns\":%s,"
-        "\"oscillator_frequency_error_ppb\":%s,\"emac_correlation_ppb\":%s,\"applied_emac_frequency_ppb\":0,"
+        "\"oscillator_frequency_error_ppb\":%s,\"emac_correlation_ppb\":%s,\"applied_emac_frequency_ppb\":%" PRId32 ","
         "\"rejected_pps\":%" PRIu64 ",\"worker_stack_free_bytes\":%u,\"heap_free_bytes\":%u}",
         num(value[0],v->sample.time.unix_sec,valid),num(value[1],tai_valid ? tai.nanoseconds :
             (int64_t)((uint64_t)v->sample.time.fraction * NS >> 32),valid),
@@ -861,7 +890,7 @@ static esp_err_t clock_get(httpd_req_t *req) {
         num(value[8],p.ref.phase_ns,valid && p.ref.phase_valid),num(value[9],p.ref.filtered_ns,valid && p.ref.phase_valid),
         num(value[10],p.phase_rms,valid && p.phase_statistics),num(value[11],p.phase_max-p.phase_min,valid && p.phase_statistics),
         num(value[12],p.ref.raw_ppb,valid && v->sample.locked),num(value[13],p.mac_frequency_ppb,p.map_valid),
-        p.ref.rejected,p.stack_bytes,p.free_heap);
+        applied_ppb,p.ref.rejected,p.stack_bytes,p.free_heap);
     return json_response(req,json);
 }
 

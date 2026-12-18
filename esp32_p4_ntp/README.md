@@ -321,11 +321,17 @@ bash esp32_p4_ntp/tools/build.sh l76k rev3
 bash esp32_p4_ntp/tools/build.sh ubx rev3
 # Optional features can be combined or used independently.
 bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --gpsdo
+bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --pps-loopback
+bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --emac-steer
 ```
 
 `--ntp-broadcast` adds NTPv4 broadcast support as described below.
 `--gpsdo` adds the [GPIO15 frequency output](PTP.md#gps-disciplined-frequency-output).
-These options add `-broadcast` and `-gpsdo` suffixes to the build directory.
+`--pps-loopback` measures the GPS-to-EMAC PPS phase on rev3 silicon.
+`--emac-steer` adds experimental phase and frequency discipline using that
+measurement. Both use GPIO15 and are mutually exclusive with `--gpsdo`.
+The build directory suffix identifies the selected options.
+See [PPS loopback and steering](PTP.md#same-pad-pps-loopback-test).
 The dashboard and health API use UTC.
 
 `rev1` covers **silicon 0.x/1.x**; `rev3` covers **silicon 3.x**. These are
