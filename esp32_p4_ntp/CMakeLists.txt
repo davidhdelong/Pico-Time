@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 if(P4_FAST_MAP)
-    set(PROJECT_VER "0.15.29-gnss-jamming")
+    set(PROJECT_VER "0.15.30-gnss-lock")
 elseif(P4_EMAC_STEER)
     set(PROJECT_VER "0.15.25-emac-steer")
 elseif(P4_PPS_LOOPBACK)

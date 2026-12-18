@@ -274,14 +274,6 @@ accepting UTC; a NACK or absent ACK leaves it unqualified and is reported as
 leave the server unqualified.
 The keys follow [SparkFun's receiver library](https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3/blob/main/src/u-blox_config_keys.h).
 
-The UBX dashboard's **GNSS interference** row reports the receiver's
-`UBX-SEC-SIG` jamming status. The firmware requests a report every five
-navigation epochs via a RAM-only receiver setting and expires a report
-after 15 seconds. Detector-disabled and unavailable reports
-have their own labels. The status is also available as
-`gnss_jamming_status` in `/api/health`. A clear report means the receiver
-currently indicates no jamming. The status does not change timing policy.
-
 ## Serial diagnostics without Ethernet
 
 The board's USB-UART console runs at **115200 baud** (separate from the GPS
@@ -300,7 +292,10 @@ enabled. `status` and `pins` are read-only:
   Normal input bias is restored afterward and the clock must reacquire. Do not
   power-cycle the GPS during this explicit bias test.
 
-`fix` describes fresh navigation data independently of UTC qualification.
+`fix` describes a fresh position fix independently of UTC qualification.
+For UBX, it requires NAV-PVT's receiver validity flag and a position-producing
+fix type. A time-only solution does not provide coordinates. The dashboard
+uses `gnss_time_locked` for the separate GNSS/PPS timing status.
 A valid NMEA fix in a UBX build does not bypass the NAV-PVT/configuration gate;
 `receiver_configured`, `synced` and stratum indicate timing qualification.
 UART receive bytes, valid UBX/NMEA frames, configuration attempts/ACK/NACK and

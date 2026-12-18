@@ -2,7 +2,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "../../ubx.h"
-#define P4_SEC_SIG_FRESH_NS 15000000000ULL
 #define P4_NAV_DOP_PERIOD_S 5u
 #define P4_NAV_DOP_FRESH_NS ((P4_NAV_DOP_PERIOD_S + 2ULL) * 1000000000ULL)
 typedef struct {
@@ -34,9 +33,6 @@ typedef struct {
     ubx_tim_tp_t pulse;
     ubx_nav_dop_t nav_dop;
     uint64_t satellite_ns, pulse_ns, dop_ns, nav_dop_ns, nav_pvt_ns;
-    uint64_t sec_sig_ns;
-    uint8_t jamming_state;
-    bool jamming_enabled;
     uint8_t nav_pvt_fix_type;
     bool nav_pvt_fix_ok;
     uint32_t nav_sat_messages, tim_tp_messages, gsa_messages, gsv_messages, timeutc_accepted;

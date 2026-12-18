@@ -79,7 +79,12 @@ int main(void) {
     frame.payload[4]=0xe8;frame.payload[5]=7;frame.payload[6]=2;frame.payload[7]=29;
     frame.payload[11]=7;frame.payload[20]=3;frame.payload[21]=1;frame.payload[23]=12;
     assert(p4_gnss_ubx(&frame,&msg)&&msg.time_valid&&msg.epoch_s==1709164800);
-    frame.payload[11]=0;assert(p4_gnss_ubx(&frame,&msg)&&!msg.time_valid);
+    frame.payload[21]=0;
+    assert(p4_gnss_ubx(&frame,&msg)&&!msg.fix&&!msg.position_valid&&!msg.time_valid);
+    frame.payload[21]=1;frame.payload[20]=5;
+    assert(p4_gnss_ubx(&frame,&msg)&&!msg.fix&&!msg.position_valid&&msg.time_valid);
+    frame.payload[20]=3;frame.payload[11]=0;
+    assert(p4_gnss_ubx(&frame,&msg)&&msg.fix&&msg.position_valid&&!msg.time_valid);
     /* Valid time-only UTC through a navigation outage, with corroborating TIM-TP. */
     const int64_t epoch = 1709164800;
     uint64_t utc_since_gps = epoch - 315964800;

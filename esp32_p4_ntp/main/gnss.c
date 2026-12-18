@@ -67,8 +67,10 @@ bool p4_gnss_ubx(const ubx_frame_t *f, p4_gnss_t *o) {
     ubx_nav_pvt_t p;
     memset(o, 0, sizeof(*o));
     if (!ubx_decode_nav_pvt(f, &p)) return false;
-    o->fix = (p.flags & 1u) && p.fix_type >= 2; o->satellites = p.satellites; o->satellites_valid = true;
-    o->time_valid = o->fix && (p.valid & 7u) == 7u && calendar(p.year,p.month,p.day,p.hour,p.min,p.sec,&o->epoch_s);
+    bool receiver_fix_ok = (p.flags & 1u) != 0;
+    o->fix = receiver_fix_ok && p.fix_type >= 2 && p.fix_type <= 4;
+    o->satellites = p.satellites; o->satellites_valid = true;
+    o->time_valid = receiver_fix_ok && p.fix_type >= 2 && p.fix_type <= 5 && (p.valid & 7u) == 7u && calendar(p.year,p.month,p.day,p.hour,p.min,p.sec,&o->epoch_s);
     o->latitude = p.latitude_1e7 / 1e7; o->longitude = p.longitude_1e7 / 1e7;
     o->position_valid = o->fix && p.latitude_1e7 >= -900000000 && p.latitude_1e7 <= 900000000 &&
         p.longitude_1e7 >= -1800000000 && p.longitude_1e7 <= 1800000000;
@@ -222,25 +224,6 @@ bool p4_gnss_config_ack(const ubx_frame_t *f, bool *accepted) {
 }
 
 bool p4_gnss_diagnostics_ubx(p4_gnss_diagnostics_t *d, const ubx_frame_t *f, uint64_t now) {
-    if (f->cls == 0x27 && f->id == 0x09) {
-        uint8_t flags;
-        if (f->len == 12 && f->payload[0] == 1) {
-            flags = f->payload[4];
-        } else if (f->len >= 4 && f->payload[0] == 2 &&
-                   f->len == 4u + 4u * f->payload[3]) {
-            flags = f->payload[1];
-        } else if (f->len >= 4 && f->payload[0] == 3 &&
-                   f->len >= 4u + 4u * f->payload[3]) {
-            /* Version 3 retains the version 2 signal-security header. */
-            flags = f->payload[1];
-        } else {
-            return false;
-        }
-        d->jamming_enabled = (flags & 1u) != 0;
-        d->jamming_state = (flags >> 1) & 3u;
-        d->sec_sig_ns = now;
-        return true;
-    }
     ubx_nav_sat_summary_t satellites;
     ubx_tim_tp_t pulse;
     ubx_nav_pvt_t p;

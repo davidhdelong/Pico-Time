@@ -60,18 +60,6 @@ int main(void) {
     assert(d.satellites.gps_used==1 && d.satellites.galileo_used==1);
     f.len=31;assert(!p4_gnss_diagnostics_ubx(&d,&f,2000000000));
     assert(d.nav_sat_messages==1 && d.satellite_ns==1000000000);
-    ubx_frame_t sec={.cls=0x27,.id=0x09,.len=12,.payload={1,0,0,0,5}};
-    assert(p4_gnss_diagnostics_ubx(&d,&sec,1000000000));
-    assert(d.jamming_enabled && d.jamming_state==2 && d.sec_sig_ns==1000000000);
-    sec.len=8;sec.payload[0]=2;sec.payload[1]=3;sec.payload[3]=1;
-    assert(p4_gnss_diagnostics_ubx(&d,&sec,2000000000));
-    assert(d.jamming_enabled && d.jamming_state==1);
-    sec.payload[3]=2;
-    assert(!p4_gnss_diagnostics_ubx(&d,&sec,3000000000));
-    assert(d.sec_sig_ns==2000000000 && d.jamming_state==1);
-    sec.payload[0]=3;sec.payload[3]=1;sec.payload[1]=7;
-    assert(p4_gnss_diagnostics_ubx(&d,&sec,3000000000));
-    assert(d.jamming_enabled && d.jamming_state==3);
     f=(ubx_frame_t){.cls=0x0d,.id=1,.len=16};
     memset(f.payload+8,0xff,4);f.payload[12]=4;f.payload[14]=3;
     assert(p4_gnss_diagnostics_ubx(&d,&f,2000000000));

@@ -496,6 +496,7 @@ static void accept_gnss(p4_gnss_t msg, uint64_t first_ns) {
     /* RMC has no satellite count; preserve the most recent GGA count. */
     if (msg.satellites_valid) gnss_state.satellites = msg.satellites;
     gnss_state.fix = msg.fix;navigation_ns=first_ns;
+    if (P4_GNSS_UBX) gnss_state.position_valid = msg.position_valid;
     if (msg.position_valid) {
         gnss_state.latitude = msg.latitude; gnss_state.longitude = msg.longitude;
         gnss_state.position_valid = true; position_ns = first_ns;
@@ -720,12 +721,12 @@ static void gnss_task(void *arg) {
                     verified_constellation_mask = mask;
                     xSemaphoreGive(state_mutex);
                     config_phase = CONFIG_READY;
-                    /* Enable SEC-SIG UART1 reports every five epochs in RAM.
-                     * Keep this optional command outside the timing profile. */
-                    static const uint8_t sec_sig_rate[] = {
-                        0xb5,0x62,0x06,0x8a,9,0,0,1,0,0,0x35,0x06,0x91,0x20,5,0x8b,0x4a
+                    /* Clear the optional UART report left in receiver RAM
+                     * by earlier firmware when the receiver stays powered. */
+                    static const uint8_t disable_sec_sig[] = {
+                        0xb5,0x62,0x06,0x8a,9,0,0,1,0,0,0x35,0x06,0x91,0x20,0,0x86,0x45
                     };
-                    uart_write_bytes(UART_NUM_1,sec_sig_rate,sizeof(sec_sig_rate));
+                    uart_write_bytes(UART_NUM_1,disable_sec_sig,sizeof(disable_sec_sig));
                     ESP_LOGI(TAG, "Verified receiver configuration in RAM");
                 }
 #endif
@@ -762,8 +763,7 @@ static void gnss_task(void *arg) {
                 }
             }
         }
-        /* NMEA is also observed in UBX builds for diagnosis/navigation, but it
-         * cannot bypass the configured UBX NAV-PVT UTC acceptance path. */
+        /* Count NMEA traffic on UBX builds, where NAV-PVT owns navigation. */
         {
             if (byte == '$') { used = 0; first_ns = received; }
             if (byte == '\r') continue;
@@ -777,8 +777,7 @@ static void gnss_task(void *arg) {
                     p4_gnss_t msg; if (p4_gnss_nmea(line, &msg)) {
                     __atomic_add_fetch(&gnss_frames,1,__ATOMIC_RELAXED);
                     __atomic_add_fetch(&gnss_nmea_frames,1,__ATOMIC_RELAXED);
-                    if (P4_GNSS_UBX) msg.time_valid=false;
-                    accept_gnss(msg,first_ns);
+                    if (!P4_GNSS_UBX) accept_gnss(msg,first_ns);
                 } }
                 used = 0; first_ns = 0;
             } else if (first_ns && used < sizeof(line) - 1) line[used++] = (char)byte;
@@ -929,7 +928,7 @@ static void format_time(int64_t epoch, char *out, size_t n) {
 }
 static int build_health_body_unlocked(char *body,size_t capacity) {
     p4_net_stats_t net=p4_hwntp_stats();
-    uint64_t now; p4_sample_t sample; p4_gnss_t gps;
+    uint64_t now, position_stamp; p4_sample_t sample; p4_gnss_t gps;
     uint64_t faults, rejects, message_age, association_rejected;
     uint64_t association_order_rejected, association_latency_rejected, association_stale_pps;bool nav_fresh; uint32_t period, samples; bool link, ready, configured;
     uint32_t association_latency,association_window,association_samples;
@@ -980,6 +979,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     message_age=clock_state.message_ns && now>=clock_state.message_ns ? (now-clock_state.message_ns)/1000000ULL : UINT64_MAX;
     diagnostics=gnss_diagnostics;
     nav_fresh=timing_edge_fresh(now,navigation_ns,3000000000ULL);
+    position_stamp=position_ns;
     link = link_up; ready = ip_ready; memcpy(ip, ip_address, sizeof(ip));
     configured = receiver_configured;
     const p4_rtc_t *r=&clock_state.rtc;
@@ -1010,12 +1010,6 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     bool constellation_valid=satellite_valid && (P4_GNSS_UBX ||
         !timing_edge_fresh(now,diagnostics.gsv[5].updated_ns,10000000000ULL));
     bool nav_pvt_fresh = P4_GNSS_UBX && timing_edge_fresh(now, diagnostics.nav_pvt_ns, 3000000000ULL);
-    const char *jamming = "unavailable";
-    if (!P4_GNSS_UBX) jamming = "unsupported";
-    else if (timing_edge_fresh(now, diagnostics.sec_sig_ns, P4_SEC_SIG_FRESH_NS)) {
-        static const char *const states[] = {"unknown", "clear", "warning", "critical"};
-        jamming = diagnostics.jamming_enabled ? states[diagnostics.jamming_state] : "disabled";
-    }
     char nav_pvt_fix_type[5] = "null";
     if (nav_pvt_fresh) snprintf(nav_pvt_fix_type, sizeof(nav_pvt_fix_type), "%u", (unsigned)diagnostics.nav_pvt_fix_type);
     bool dop_valid=diagnostics.dop_valid && timing_edge_fresh(now,diagnostics.dop_ns,3000000000ULL);
@@ -1041,7 +1035,8 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     const char *pulse_state=!P4_GNSS_UBX?"NOT_APPLICABLE":pulse_active?"APPLIED":
         !pulse_valid?"NO_DATA":(diagnostics.pulse.flags&16)?"RECEIVER_INVALID":
         (diagnostics.pulse.flags&32)?"PULSE_UNLOCKED":(diagnostics.pulse.flags&3)!=3?"NON_UTC":"WAITING_FOR_MATCH";
-    bool located = gps.position_valid && now >= position_ns && now - position_ns < 10000000000ULL;
+    bool position_fix = gps.fix && nav_fresh;
+    bool located = position_fix && gps.position_valid && timing_edge_fresh(now, position_stamp, 10000000000ULL);
     char utc[32] = "", uncertainty[40], unix_s[40];
     if (sample.time.valid) {
         format_time(sample.time.unix_sec, utc, sizeof(utc));
@@ -1051,7 +1046,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     else strcpy(uncertainty, "null");
     int n=snprintf(body, capacity,
         "{\"version\":\"%s\",\"device\":\"ESP32-P4 Ethernet NTP server\",\"gnss\":\"%s\",\"receiver_configured\":%s,"
-        "\"unix\":%s,\"utc\":%s%s%s,\"clock_state\":\"%s\",\"synced\":%s,"
+        "\"unix\":%s,\"utc\":%s%s%s,\"clock_state\":\"%s\",\"synced\":%s,\"gnss_time_locked\":%s,"
         "\"sntp_stratum\":%u,\"sntp_refid\":\"%s\",\"clock_uncertainty_us\":%s,"
         "\"pps\":%s,\"fix\":%s,\"sats\":%u,\"pps_period_ns\":%u,\"pps_samples\":%u,"
         "\"pps_capture_faults\":%llu,\"pps_rejected\":%llu,\"queue_drops\":%u,\"uart_errors\":%u,"
@@ -1072,9 +1067,9 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         esp_app_get_description()->version,P4_GNSS_UBX ? "UBX" : "L76K", configured ? "true" : "false", unix_s,
         sample.time.valid ? "\"" : "", sample.time.valid ? utc : "null", sample.time.valid ? "\"" : "",
         sample.locked ? "LOCKED" : sample.time.quality==SNTP_QUALITY_RTC_SQW ? "HOLDOVER" : sample.pps_present ? "ACQUIRING" : "UNSYNCED",
-        timing_stratum(sample.time.quality)<16 ? "true" : "false",
+        timing_stratum(sample.time.quality)<16 ? "true" : "false", sample.locked ? "true" : "false",
         (unsigned)timing_stratum(sample.time.quality),timing_refid(sample.time.quality),uncertainty,
-        sample.pps_present ? "true" : "false", gps.fix && nav_fresh ? "true" : "false", gps.satellites, (unsigned)period, (unsigned)samples,
+        sample.pps_present ? "true" : "false", position_fix ? "true" : "false", gps.satellites, (unsigned)period, (unsigned)samples,
         (unsigned long long)faults, (unsigned long long)rejects, (unsigned)__atomic_load_n(&queue_drops, __ATOMIC_RELAXED),
         (unsigned)__atomic_load_n(&uart_errors, __ATOMIC_RELAXED), link ? "true" : "false", ready ? "true" : "false", ip,
         (unsigned long long)(now / 1000000000ULL), (unsigned)__atomic_load_n(&ntp_requests, __ATOMIC_RELAXED),
@@ -1161,7 +1156,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         "\"satellite_details_valid\":%s,\"satellite_used_valid\":%s,\"satellite_constellations_valid\":%s,\"satellites_visible\":%u,\"satellites_used\":%u,"
         "\"gps_visible\":%u,\"gps_used\":%u,\"galileo_visible\":%u,\"galileo_used\":%u,\"beidou_visible\":%u,\"beidou_used\":%u,"
         "\"glonass_visible\":%u,\"glonass_used\":%u,\"qzss_visible\":%u,\"qzss_used\":%u,\"sbas_visible\":%u,\"sbas_used\":%u,"
-        "\"nav_pvt_fix_type\":%s,\"nav_pvt_fix_ok\":%s,\"gnss_jamming_status\":\"%s\","
+        "\"nav_pvt_fix_type\":%s,\"nav_pvt_fix_ok\":%s,"
         "\"ubx_nav_sat_messages\":%u,\"ubx_tim_tp_messages\":%u,\"nmea_gsa_messages\":%u,\"nmea_gsv_messages\":%u,"
         "\"tim_tp_valid\":%s,\"tim_tp_tow_ms\":%u,\"tim_tp_week\":%u,\"tim_tp_qerr_ps\":%ld,\"tim_tp_flags\":%u,\"tim_tp_ref_info\":%u,"
         "\"rtc_phase_qualified\":%s,\"rtc_phase_offset_ns\":%lld,\"rtc_phase_jitter_ns\":%llu,\"rtc_phase_rejected\":%u,"
@@ -1182,7 +1177,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         satellite_valid?"true":"false",satellite_used_valid?"true":"false",constellation_valid?"true":"false",satellites.total,satellites.used,
         satellites.gps_total,satellites.gps_used,satellites.galileo_total,satellites.galileo_used,satellites.beidou_total,satellites.beidou_used,
         satellites.glonass_total,satellites.glonass_used,satellites.qzss_total,satellites.qzss_used,satellites.sbas_total,satellites.sbas_used,
-        nav_pvt_fix_type, nav_pvt_fresh ? (diagnostics.nav_pvt_fix_ok ? "true" : "false") : "null", jamming,
+        nav_pvt_fix_type, nav_pvt_fresh ? (diagnostics.nav_pvt_fix_ok ? "true" : "false") : "null",
         (unsigned)diagnostics.nav_sat_messages,(unsigned)diagnostics.tim_tp_messages,(unsigned)diagnostics.gsa_messages,(unsigned)diagnostics.gsv_messages,
         pulse_valid?"true":"false",(unsigned)diagnostics.pulse.tow_ms,diagnostics.pulse.week,(long)diagnostics.pulse.q_err,diagnostics.pulse.flags,diagnostics.pulse.ref_info,
         "false",0LL,(unsigned long long)rtc.phase_jitter,(unsigned)rtc.phase_rejected,

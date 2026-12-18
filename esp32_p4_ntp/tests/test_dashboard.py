@@ -21,12 +21,15 @@ const context={document:{hidden:false,body:{className:'stale'},getElementById:id
 vm.createContext(context);vm.runInContext(SCRIPT,context);
 (async()=>{
  await new Promise(r=>setImmediate(r));
- assert.equal(elements.overviewstate.textContent,'GPS locked');
+ assert.equal(elements.overviewstate.textContent,'GNSS time locked');
  assert.equal(elements.glonass_label.hidden,true);assert.equal(elements.glonass.hidden,true);
  timers.clear();data.gnss='L76K';await context.poll();assert.equal(elements.glonass.hidden,false);data.gnss='UBX';
  assert.equal(elements.tdop.textContent,'Unavailable');
- Object.assign(data,{nav_pvt_fix_type:3,nav_pvt_fix_ok:false});
- timers.clear();await context.poll();assert.match(elements.gps.textContent,/NAV-PVT 3 \(3D, invalid\)/);
+ Object.assign(data,{fix:false,gnss_time_locked:true,nav_pvt_fix_type:3,nav_pvt_fix_ok:false});
+ timers.clear();await context.poll();assert.match(elements.gps.textContent,/NAV-PVT 3 \(3D, receiver valid flag clear\)/);
+ assert.match(elements.gps.textContent,/^No valid position fix/);
+ assert.equal(elements.overviewstate.textContent,'GNSS time locked');
+ data.fix=true;delete data.gnss_time_locked;
  data.nav_pvt_fix_type=null;data.nav_pvt_fix_ok=null;
  timers.clear();await context.poll();assert.doesNotMatch(elements.gps.textContent,/NAV-PVT/);
  Object.assign(data,{dop_valid:true,hdop_valid:true,vdop_valid:true,tdop_valid:true,pdop:1.78,hdop:.95,vdop:1.5,tdop:.83});
