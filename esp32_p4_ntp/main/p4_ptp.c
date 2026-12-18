@@ -73,11 +73,12 @@ typedef struct {
     unsigned map_samples;
 #if P4_FAST_MAP
     int64_t shadow_delta_ns;
+    uint64_t next_anchor_update;
     bool shadow_valid;
 #endif
     int64_t phase_min, phase_max;
     unsigned phase_rms, seconds_remaining, stack_bytes, free_heap;
-    int32_t mac_frequency_ppb;
+    int32_t mac_frequency_ppb, anchor_applied_ns;
     int offset, flags;
     uint32_t domain;
     int32_t minor_version;
@@ -248,7 +249,7 @@ static uint64_t transmit(const void *message, size_t size, const uint8_t destina
 }
 
 static stamp_result_t stamp_event(const p4_clock_map_t *map, const p4_ptp_timeline_t *timeline,
-    uint64_t mac, const p4_ptp_reference_t *ref, int correction, int offset, unsigned max_error,
+    uint64_t mac, const p4_ptp_reference_t *ref, int correction, int anchor_ns, int offset, unsigned max_error,
     uint64_t tx_start, p4_ptp_stamp_t *out, uint64_t *mapped) {
     uint64_t system, bound;
     uint64_t now = ref->view.now_ns;
@@ -257,6 +258,8 @@ static stamp_result_t stamp_event(const p4_clock_map_t *map, const p4_ptp_timeli
     if (tx_start && system < tx_start && tx_start - system > bound + TS_FUTURE_NS)
         return STAMP_TX_WINDOW;
     if (now > system && now - system > P4_PTP_EVENT_MAX_AGE_NS) return STAMP_STALE;
+    correction += anchor_ns;
+    bound += (uint64_t)(anchor_ns < 0 ? -anchor_ns : anchor_ns);
     const p4_clock_view_t *view = p4_ptp_event_model(timeline, &ref->view, system, offset);
     if (!view || (correction < 0 && system < (uint64_t)-correction)) return STAMP_MODEL;
     /* The event predates the receive worker's fresh view. Retain the larger
@@ -295,7 +298,7 @@ static void sync_frame(public_t *p, const p4_ptp_config_t *cfg, const p4_ptp_lea
     if (ref.view.generation == p->ref.view.generation &&
         ref.view.phase_generation == p->ref.view.phase_generation && !ref.calendar_conflict &&
         active(net_gen, cfg_gen) && p4_ptp_offset(cfg, ls, ref.view.sample.time.unix_sec) == p->offset)
-        result = stamp_event(map, timeline, mac, &ref, cfg->tx_ns, p->offset, cfg->max_error_ns,
+        result = stamp_event(map, timeline, mac, &ref, cfg->tx_ns, p->anchor_applied_ns, p->offset, cfg->max_error_ns,
                              before, &stamp, NULL);
     if (result != STAMP_OK) {
         ++p->stats.association;
@@ -321,7 +324,7 @@ static void delay_frame(public_t *p, const p4_ptp_config_t *cfg, const p4_ptp_le
     p4_ptp_reference_t ref = ptp.reference();
     stamp_result_t result = STAMP_MODEL;
     if (!ref.calendar_conflict && p4_ptp_offset(cfg, ls, ref.view.sample.time.unix_sec) == p->offset)
-        result = stamp_event(map, timeline, packet->mac_ns, &ref, -cfg->rx_ns, p->offset,
+        result = stamp_event(map, timeline, packet->mac_ns, &ref, -cfg->rx_ns, p->anchor_applied_ns, p->offset,
                              cfg->max_error_ns, 0, &stamp, &mapped);
     if (result != STAMP_OK || !active(net_gen, cfg_gen)) {
         ++p->stats.association;
@@ -363,7 +366,8 @@ static void compare_pps_anchor(public_t *p, const p4_clock_map_t *map, uint64_t 
     uint64_t mapped, bound;
     if (!p4_clock_map_convert(map, mac_edge, now, &mapped, &bound)) return;
     /* Keeping the same rate makes this phase shift the difference for
-     * every packet converted with this snapshot. It is diagnostic only. */
+     * every packet converted with this snapshot. The bounded correction
+     * is applied separately from map and timeline validity checks. */
     p->shadow_delta_ns = system_edge - (int64_t)mapped;
     p->shadow_valid = true;
 }
@@ -381,6 +385,11 @@ static void clock_quality(public_t *p, const p4_ptp_config_t *c, const p4_ptp_le
     }
 #if P4_FAST_MAP
     compare_pps_anchor(p, map, now);
+    if (now >= p->next_anchor_update) {
+        p->anchor_applied_ns = p4_ptp_anchor_step(p->anchor_applied_ns, p->shadow_delta_ns,
+            p->shadow_valid && !p->ref.calendar_conflict);
+        p->next_anchor_update = now + NS / 4;
+    }
 #endif
     p->mac_frequency_ppb = p->map_valid ?
         (int32_t)llround((map->rate * p->ref.view.utc_rate - 1.0) * NS) : 0;
@@ -389,8 +398,9 @@ static void clock_quality(public_t *p, const p4_ptp_config_t *c, const p4_ptp_le
     p->offset_from_gnss = p->offset && p->offset == ls->offset &&
                         utc >= ls->observed_epoch - 2 && utc < ls->valid_until;
     p->utc_offset_expiry = p->offset_from_gnss ? ls->valid_until : c->utc_valid_until;
+    uint64_t anchor_allowance = (uint64_t)llabs(p->anchor_applied_ns);
     p->uncertainty = p->map_valid ? ntp_saturating_add(
-        ntp_saturating_add(p->bound, PHY_ALLOWANCE_NS + (uint64_t)p4_hwntp_timestamp_resolution_ns()), p->ref.view.sample.uncertainty.total_ns) : UINT64_MAX;
+        ntp_saturating_add(p->bound, anchor_allowance + PHY_ALLOWANCE_NS + (uint64_t)p4_hwntp_timestamp_resolution_ns()), p->ref.view.sample.uncertainty.total_ns) : UINT64_MAX;
     p->holdover_ns = !p->ref.view.sample.locked && now >= p->ref.last_pps_ns && p->ref.last_pps_ns ?
         now - p->ref.last_pps_ns : 0;
     uint64_t elapsed = p->holdover_ns / NS;
@@ -497,6 +507,7 @@ static void service(void *unused) {
             timeline.count = 0;
             memset(&election.peers, 0, sizeof(election.peers));
             memset(&map, 0, sizeof(map));
+            p.anchor_applied_ns = 0;
             config_gen = cfg;
             network_gen = net;
             next_sync = next_announce = next_map = 0;
@@ -914,8 +925,8 @@ static esp_err_t status_get(httpd_req_t *req) {
     if (end && json[end - 1] == '}') {
         char delta[24];
         snprintf(json + end - 1, sizeof(json) - end + 1,
-            ",\"pps_anchor_shadow_delta_ns\":%s}",
-            num(delta, p.shadow_delta_ns, p.map_valid && p.shadow_valid));
+            ",\"pps_anchor_shadow_delta_ns\":%s,\"pps_anchor_applied_ns\":%" PRId32 "}",
+            num(delta, p.shadow_delta_ns, p.map_valid && p.shadow_valid), p.anchor_applied_ns);
     }
 #endif
     return json_response(req, json);

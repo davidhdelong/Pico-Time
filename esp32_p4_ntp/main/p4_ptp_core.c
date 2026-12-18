@@ -329,6 +329,17 @@ p4_ptp_state_t p4_ptp_select(bool valid, bool locked, bool rtc, bool had_lock,
     return had_lock ? REACQUIRING : ACQUIRING;
 }
 
+int32_t p4_ptp_anchor_step(int32_t applied, int64_t candidate, bool valid)
+{
+    const int32_t max_anchor_ns = 500;
+    const int32_t max_step_ns = 25;
+    int32_t target = valid && candidate >= -max_anchor_ns && candidate <= max_anchor_ns
+        ? (int32_t)candidate : 0;
+    if (target - applied > max_step_ns) return applied + max_step_ns;
+    if (applied - target > max_step_ns) return applied - max_step_ns;
+    return target;
+}
+
 uint8_t p4_ptp_accuracy(p4_ptp_state_t state, uint64_t uncertainty) {
     /* Always round upward. Use a 1 ms floor until PHY and cabling have been
      * characterized, and withdraw the accuracy claim during holdover. */

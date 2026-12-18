@@ -24,7 +24,7 @@ typedef int esp_err_t;
 typedef struct { uint32_t seconds,nanoseconds; } eth_mac_time_t;
 typedef struct {p4_clock_view_t view; bool calendar_conflict;} p4_ptp_reference_t;
 typedef struct {unsigned sync,follow,delay_resp,hw_tx,hw_rx,missing,association,tx_errors; unsigned rx_rejected[STAMP_RESULT_COUNT],tx_rejected[STAMP_RESULT_COUNT];uint64_t tx_wait_max_ns,rx_processing_max_ns;} stats_t;
-typedef struct {p4_ptp_reference_t ref; int offset; stats_t stats;} public_t;
+typedef struct {p4_ptp_reference_t ref; int offset, anchor_applied_ns; stats_t stats;} public_t;
 typedef struct {uint64_t mac_ns;} packet_t;
 static p4_ptp_reference_t reference;
 static bool network_valid = true, driver_error, map_failed;
@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
     cfg.utc_offset=37;cfg.utc_valid_until=2000000000;
     p4_ptp_identity(ptp.local,ptp.id);
     p4_clock_map_t map={0};
-    public_t p={.offset=37};
+    public_t p={.offset=37,.anchor_applied_ns=75};
     p4_ptp_timeline_t timeline={0};
     p.ref.view=(p4_clock_view_t){.now_ns=monotonic,.generation=3,.utc_rate=1,
         .sample.time={.valid=true,.quality=SNTP_QUALITY_PPS,.unix_sec=1796400000}};
@@ -87,7 +87,7 @@ int main(int argc, char **argv) {
     memcpy(&follow,last_frame+14,sizeof(follow));
     assert(p4_ptp_get16(follow.header.sequenceid)==65535 && follow.header.messagetype==8);
     assert(follow.header.version==wire_version && follow.header.controlfield==(cfg.minor_version ? 0 : 2));
-    uint8_t expected[10];p4_ptp_encode_stamp(expected,(p4_ptp_stamp_t){1796400037,500});
+    uint8_t expected[10];p4_ptp_encode_stamp(expected,(p4_ptp_stamp_t){1796400037,575});
     assert(memcmp(expected,follow.origintimestamp,10)==0);
 
     tx_stamp=0;sync_frame(&p,&cfg,&leap,&map,&timeline,65535,1,2);
@@ -125,7 +125,7 @@ int main(int argc, char **argv) {
     newer.sample.time.fraction=85899; /* about 20 us: visibly different from the old projection */
     p4_ptp_publish_model(&timeline,&newer,37);
     delay_frame(&p,&cfg,&leap,&map,&timeline,&packet,&request,1,2);
-    p4_ptp_encode_stamp(expected,(p4_ptp_stamp_t){1796400037,10000});
+    p4_ptp_encode_stamp(expected,(p4_ptp_stamp_t){1796400037,10075});
     assert(general_tx==2 && p.stats.hw_rx==1 && p.stats.delay_resp==1);
     struct ptp_delay_resp_s response;
     memcpy(&response,last_frame+14,sizeof(response));
@@ -133,7 +133,7 @@ int main(int argc, char **argv) {
     assert(response.header.version==wire_version && response.header.controlfield==(cfg.minor_version ? 0 : 3));
     assert(response.reqidentity[0]==0xde && response.reqportindex[1]==2 && response.header.correction[4]==0xa5);
     assert(memcmp(expected,response.receivetimestamp,10)==0);
-    cfg.max_error_ns=10505; /* 500 ns map + 10 us PHY + 10 ns SDK tick. */
+    cfg.max_error_ns=10505; /* 500 ns map + 75 ns anchor + 10 us PHY + 10 ns SDK tick. */
     delay_frame(&p,&cfg,&leap,&map,&timeline,&packet,&request,1,2);
     assert(general_tx==2 && p.stats.association==3);
     cfg.max_error_ns=1000000;

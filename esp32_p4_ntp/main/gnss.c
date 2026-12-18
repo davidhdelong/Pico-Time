@@ -222,6 +222,21 @@ bool p4_gnss_config_ack(const ubx_frame_t *f, bool *accepted) {
 }
 
 bool p4_gnss_diagnostics_ubx(p4_gnss_diagnostics_t *d, const ubx_frame_t *f, uint64_t now) {
+    if (f->cls == 0x27 && f->id == 0x09) {
+        uint8_t flags;
+        if (f->len == 12 && f->payload[0] == 1) {
+            flags = f->payload[4];
+        } else if (f->len >= 4 && f->payload[0] == 2 &&
+                   f->len == 4u + 4u * f->payload[3]) {
+            flags = f->payload[1];
+        } else {
+            return false;
+        }
+        d->jamming_enabled = (flags & 1u) != 0;
+        d->jamming_state = (flags >> 1) & 3u;
+        d->sec_sig_ns = now;
+        return true;
+    }
     ubx_nav_sat_summary_t satellites;
     ubx_tim_tp_t pulse;
     ubx_nav_pvt_t p;

@@ -92,6 +92,8 @@ typedef enum {INITIALIZING, ACQUIRING, GNSS_LOCKED, HOLDOVER, REACQUIRING, DEGRA
 p4_ptp_state_t p4_ptp_select(bool valid, bool locked, bool rtc, bool had_lock,
     bool map_valid, bool date_conflict, bool frequency_warming_up, int offset, uint64_t bound_ns,
     uint32_t error_limit_ns, uint64_t holdover_age_ns, uint32_t holdover_s);
+/* A qualified PPS anchor can refine, but never replace, the packet map. */
+int32_t p4_ptp_anchor_step(int32_t applied, int64_t candidate, bool valid);
 uint8_t p4_ptp_accuracy(p4_ptp_state_t state, uint64_t uncertainty_ns);
 
 /* IEEE 1588-2008 portState values used by the local-only ordinary clock. */

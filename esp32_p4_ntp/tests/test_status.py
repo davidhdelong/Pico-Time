@@ -50,6 +50,7 @@ int main(void) {
  char body[8192];p4_clock_init(&clock_state,1000);
  gnss_state=(p4_gnss_t){.fix=true,.satellites=12,.position_valid=true,.latitude=30,.longitude=-93};
  navigation_ns=position_ns=fake_now-100000000;gnss_nmea_frames=10;
+ gnss_diagnostics.sec_sig_ns=fake_now-100000000;gnss_diagnostics.jamming_enabled=true;gnss_diagnostics.jamming_state=2;
  gnss_diagnostics.satellite_valid=true;gnss_diagnostics.satellite_ns=fake_now-100000000;
  gnss_diagnostics.satellites=(ubx_nav_sat_summary_t){.total=24,.used=12,.gps_total=8,.gps_used=4};
  gnss_diagnostics.pulse_valid=true;gnss_diagnostics.pulse_ns=fake_now-100000000;
@@ -134,6 +135,8 @@ with tempfile.TemporaryDirectory(prefix='p4-status-') as folder:
     assert stale['pps_qerr_state']=='NO_DATA'
     assert unavailable['rtc_counter_irq_priority']==3
     assert unavailable['rtc_counter_bound_rejections']==0
+    assert nav['gnss_jamming_status']=='warning'
+    assert locked['gnss_jamming_status']=='unavailable'
     assert nav['version']=='0.11.0'
     assert nav['pps_qerr_active'] is False and nav['pps_qerr_applied']==0
     assert nav['ntp_map_samples']==0

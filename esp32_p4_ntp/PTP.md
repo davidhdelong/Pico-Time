@@ -326,5 +326,10 @@ The status API's `pps_anchor_shadow_delta_ns` is the signed phase shift that
 would result from anchoring the existing mapping rate to the paired hardware
 PPS captures. The current map identifies the MAC integer second, and the
 firmware rejects stale or ambiguous pairing. A null value means no qualified
-comparison. The comparison does not change packet timestamps or the
-advertised clock quality.
+comparison. On the live-anchor build, `pps_anchor_applied_ns` reports the
+correction applied to both PTP event timestamp directions. Candidates outside
+±500 ns are rejected, and the correction moves at most 25 ns per 250 ms
+toward the accepted candidate or zero if qualification is lost. The base
+map still validates event timestamps and supplies their rate and epoch. The
+uncertainty budget includes the magnitude of the applied correction. Hardware
+NTP and the EMAC frequency servo retain their existing timing paths.

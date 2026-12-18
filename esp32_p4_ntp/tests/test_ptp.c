@@ -288,6 +288,11 @@ static void event_models(void) {
 }
 
 int main(void) {
+    assert(p4_ptp_anchor_step(0, 120, true) == 25);
+    assert(p4_ptp_anchor_step(100, 120, true) == 120);
+    assert(p4_ptp_anchor_step(120, 0, false) == 95);
+    assert(p4_ptp_anchor_step(25, 501, true) == 0);
+    assert(p4_ptp_anchor_step(0, -120, true) == -25);
     utc_tai();
     leap_metadata();
     frames_and_bmca();

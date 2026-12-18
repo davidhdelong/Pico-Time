@@ -600,7 +600,7 @@ static void gnss_task(void *arg) {
     uart_batch_t batch = {0};
     uint64_t last_pvt_utc_ns = 0;
 #if P4_GNSS_UBX
-    uint64_t last_config=now_ns(), last_leap_poll=0, verify_after=0;
+    uint64_t last_config=now_ns(), last_leap_poll=0, last_sec_poll=0, verify_after=0;
     enum { CONFIG_PROBE, CONFIG_ACK, CONFIG_VERIFY, CONFIG_READY } config_phase = CONFIG_PROBE;
     unsigned mask = __atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE);
 #endif
@@ -659,6 +659,12 @@ static void gnss_task(void *arg) {
             static const uint8_t poll[] = {0xb5,0x62,0x01,0x26,0,0,0x27,0x76};
             uart_write_bytes(UART_NUM_1,poll,sizeof(poll));
             last_leap_poll=tick;
+        }
+        if (config_phase == CONFIG_READY &&
+            (!last_sec_poll || tick - last_sec_poll >= P4_SEC_SIG_POLL_NS)) {
+            static const uint8_t poll[] = {0xb5,0x62,0x27,0x09,0,0,0x30,0xb7};
+            uart_write_bytes(UART_NUM_1,poll,sizeof(poll));
+            last_sec_poll=tick;
         }
         if (tick-last_config>=5000000000ULL) {
             last_config=tick;
@@ -1004,6 +1010,12 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
     bool constellation_valid=satellite_valid && (P4_GNSS_UBX ||
         !timing_edge_fresh(now,diagnostics.gsv[5].updated_ns,10000000000ULL));
     bool nav_pvt_fresh = P4_GNSS_UBX && timing_edge_fresh(now, diagnostics.nav_pvt_ns, 3000000000ULL);
+    const char *jamming = "unavailable";
+    if (!P4_GNSS_UBX) jamming = "unsupported";
+    else if (timing_edge_fresh(now, diagnostics.sec_sig_ns, P4_SEC_SIG_FRESH_NS)) {
+        static const char *const states[] = {"unknown", "clear", "warning", "critical"};
+        jamming = diagnostics.jamming_enabled ? states[diagnostics.jamming_state] : "disabled";
+    }
     char nav_pvt_fix_type[5] = "null";
     if (nav_pvt_fresh) snprintf(nav_pvt_fix_type, sizeof(nav_pvt_fix_type), "%u", (unsigned)diagnostics.nav_pvt_fix_type);
     bool dop_valid=diagnostics.dop_valid && timing_edge_fresh(now,diagnostics.dop_ns,3000000000ULL);
@@ -1149,7 +1161,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         "\"satellite_details_valid\":%s,\"satellite_used_valid\":%s,\"satellite_constellations_valid\":%s,\"satellites_visible\":%u,\"satellites_used\":%u,"
         "\"gps_visible\":%u,\"gps_used\":%u,\"galileo_visible\":%u,\"galileo_used\":%u,\"beidou_visible\":%u,\"beidou_used\":%u,"
         "\"glonass_visible\":%u,\"glonass_used\":%u,\"qzss_visible\":%u,\"qzss_used\":%u,\"sbas_visible\":%u,\"sbas_used\":%u,"
-        "\"nav_pvt_fix_type\":%s,\"nav_pvt_fix_ok\":%s,"
+        "\"nav_pvt_fix_type\":%s,\"nav_pvt_fix_ok\":%s,\"gnss_jamming_status\":\"%s\","
         "\"ubx_nav_sat_messages\":%u,\"ubx_tim_tp_messages\":%u,\"nmea_gsa_messages\":%u,\"nmea_gsv_messages\":%u,"
         "\"tim_tp_valid\":%s,\"tim_tp_tow_ms\":%u,\"tim_tp_week\":%u,\"tim_tp_qerr_ps\":%ld,\"tim_tp_flags\":%u,\"tim_tp_ref_info\":%u,"
         "\"rtc_phase_qualified\":%s,\"rtc_phase_offset_ns\":%lld,\"rtc_phase_jitter_ns\":%llu,\"rtc_phase_rejected\":%u,"
@@ -1170,7 +1182,7 @@ static int build_health_body_unlocked(char *body,size_t capacity) {
         satellite_valid?"true":"false",satellite_used_valid?"true":"false",constellation_valid?"true":"false",satellites.total,satellites.used,
         satellites.gps_total,satellites.gps_used,satellites.galileo_total,satellites.galileo_used,satellites.beidou_total,satellites.beidou_used,
         satellites.glonass_total,satellites.glonass_used,satellites.qzss_total,satellites.qzss_used,satellites.sbas_total,satellites.sbas_used,
-        nav_pvt_fix_type, nav_pvt_fresh ? (diagnostics.nav_pvt_fix_ok ? "true" : "false") : "null",
+        nav_pvt_fix_type, nav_pvt_fresh ? (diagnostics.nav_pvt_fix_ok ? "true" : "false") : "null", jamming,
         (unsigned)diagnostics.nav_sat_messages,(unsigned)diagnostics.tim_tp_messages,(unsigned)diagnostics.gsa_messages,(unsigned)diagnostics.gsv_messages,
         pulse_valid?"true":"false",(unsigned)diagnostics.pulse.tow_ms,diagnostics.pulse.week,(long)diagnostics.pulse.q_err,diagnostics.pulse.flags,diagnostics.pulse.ref_info,
         "false",0LL,(unsigned long long)rtc.phase_jitter,(unsigned)rtc.phase_rejected,
