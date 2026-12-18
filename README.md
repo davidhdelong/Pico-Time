@@ -43,10 +43,11 @@ for Wi-Fi, pin overrides, holdover, and verification.
   dashboard. The EEPROM stores the selection, and automatic aging writes
   stay off while the type is **Unknown**.
 - **WWVB client** learns the Pico timer's frequency from NTP and slews small
-  corrections. The dashboard shows the live clock and transmit state, NTP
-  discipline statistics, and EEPROM-backed Wi-Fi, timezone, NTP server, and
-  broadcast settings. The DS3231 provides holdover. The MEMS/crystal
-  calibration selector applies to the separate L76K GNSS build.
+  corrections. The dashboard shows the live clock, device uptime, transmit
+  state, NTP discipline statistics, and detection of both RTC signals.
+  Its EEPROM-backed RTC selector uses 32.768 kHz for the crystal DS3231SN or
+  1 Hz SQW for the MEMS DS3231M during qualified holdover. Wi-Fi, timezone,
+  NTP server, and broadcast settings also persist in EEPROM.
 - Pico timezone data is offline and used for presentation and WWVB scheduling.
   The broadcast itself encodes UTC and the US daylight saving flags.
 
@@ -93,15 +94,15 @@ power, pull-ups, antenna wiring, PCB details, and configurable pins.
 | GNSS RX ← host TX | GP0 | GPIO4 |
 | GNSS PPS | GP16 | GPIO14 |
 | RTC I²C SDA / SCL | GP4 / GP5 | GPIO7 / GPIO8 |
-| RTC 1 Hz SQW | GP17 for Pico GNSS builds | Unconnected |
-| RTC 32.768 kHz | GP22 for Pico crystal measurement | GPIO2 |
+| RTC 1 Hz SQW | GP17 on Pico | Unconnected |
+| RTC 32.768 kHz | GP22 on Pico | GPIO2 |
 | TM1637 CLK / DIO | GP14 / GP15 | No physical display |
 | WWVB antenna drive | GP20 / GP21 on WWVB builds | — |
 | Optional timing output | GP18 PPS trigger when enabled at build time | GPIO15 with `--gpsdo` |
 
 The GPS-free WWVB client uses the same RTC I²C, display, and antenna pins.
-It follows DS3231 calendar rollovers. SQW and 32 kHz inputs are unused in
-that build. The AT24C32 on the RTC module stores its runtime settings.
+It uses the selected RTC timing input for holdover and reads the RTC calendar
+over I²C. The AT24C32 on the RTC module stores its runtime settings.
 The DS3231 calendar is at I²C address `0x68`. The RTC module's AT24C32
 settings EEPROM uses `0x57` by default. Power the RTC module at 3.3 V and
 use 3.3 V signal levels and a shared ground for GNSS UART, PPS, and I²C.

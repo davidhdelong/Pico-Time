@@ -26,8 +26,8 @@ The IPv4 default is the P4 at `10.251.0.11`. The default DHCP hostname is
 `pico-wwvb`. The image is `build/rust-pico-time/pico-time-rust-wwvb-client.uf2`.
 The build-time settings provide first-boot defaults. On firmware 0.3.10 or
 newer, the dashboard's **Device settings** form changes Wi-Fi, timezone and
-the prioritized NTP server list. The timezone menu groups US zones and shows the active
-display time separately from UTC. All three settings are stored together in alternating
+the prioritized NTP server list, and the RTC holdover input. The timezone menu groups US zones and shows the active
+display time separately from UTC. These settings are stored together in alternating
 AT24C32 records and applied after EEPROM readback. Settings are restored at
 boot. The password field stays blank on load. Leave it blank to retain the
 password for the same SSID and security mode. A Wi-Fi change reconnects the
@@ -41,9 +41,14 @@ and can change the Wi-Fi connection. It preserves the DS3231 calendar and
 EEPROM records for other firmware variants.
 The existing pin overrides still apply.
 The default pins are GP4/GP5 for RTC I²C, GP14/GP15 for the display and
-GP20/GP21 for the antenna. The RTC SQW and 32 kHz pins stay electrically
-unused in this variant. Holdover follows observed DS3231 calendar rollovers,
-and no GPS-based aging trim runs.
+GP20/GP21 for the antenna. RTC INT/SQW connects to GP17 and 32 kHz to GP22
+by default. Select DS3231SN to use its compensated 32.768 kHz output or DS3231M
+to use its compensated 1 Hz SQW output. Existing settings default to SQW.
+The dashboard shows detection of each input and qualification of the selected
+reference. Holdover requires three consecutive observations agreeing with
+fresh NTP and the calendar. A missing or unqualified selected input leaves
+valid RTC calendar time available for the display. This variant has no
+GPS-based aging trim.
 
 Display and schedule default to UTC because the board has no GPS position.
 Set `PICO_TIMEZONE_MODE=MANUAL` and `PICO_TIMEZONE_MANUAL_NAME` to the desired
@@ -64,11 +69,16 @@ An isolated large time jump is rejected. A higher-delay reply that agrees with
 the running clock can keep the reference fresh without altering the fit. The
 dashboard reports the frequency
 correction, phase correction queued at the last update, round-trip delay,
-sample count, filtered replies, and age of the last accepted sample. The
+sample count, filtered replies, and age of the last accepted sample. The live
+clock card shows uptime since boot (`uptime_s` in `/api/health`) independently
+of NTP synchronization. The
 displayed frequency correction applies to the Pico timer while NTP is active.
-RTC holdover still uses the DS3231 calendar with no learned aging correction.
+The SQW path uses captured edges at calendar rollovers. For the 32 kHz path
+PIO counts 32,768 cycles per report, and fresh NTP supplies phase at the report
+edge. During holdover, each consecutive report advances the phase anchor by
+one second. The RTC calendar provides an independent sanity check.
 NTP is unauthenticated and intended for a trusted LAN. After 60 seconds
-without a usable reply, a recently verified RTC may feed WWVB for up to
+without a usable reply, the qualified selected RTC signal may feed WWVB for up to
 24 hours from the last accepted NTP sample if holdover is enabled. A valid RTC
 can display time after a cold offline boot. Transmission waits for NTP
 qualification in that boot because the age of the RTC reference is unknown.

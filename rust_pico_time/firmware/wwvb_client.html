@@ -62,6 +62,7 @@
       <time id="clock" class="digits">--:--:--</time>
       <p id="utc"></p>
       <p id="source" role="status">Connecting</p>
+      <p class="detail">Device uptime <span id="uptime">—</span></p>
     </section>
     <section class="card" id="transmitter" data-state="off" aria-labelledby="tx-title">
       <h1 id="tx-title">WWVB transmitter</h1>
@@ -80,6 +81,14 @@
       <div><dt>Samples in fit window</dt><dd id="ntp-samples">—</dd></div>
       <div><dt>Filtered replies</dt><dd id="ntp-filtered">—</dd></div>
       <div><dt>Last accepted reply</dt><dd id="ntp-age">—</dd></div>
+    </dl>
+  </section>
+  <section class="card">
+    <h2>RTC holdover</h2>
+    <dl class="metrics">
+      <div><dt>1 Hz SQW</dt><dd id="rtc-sqw">—</dd></div>
+      <div><dt>32.768 kHz</dt><dd id="rtc-32k">—</dd></div>
+      <div><dt>Selected reference</dt><dd id="rtc-status">—</dd></div>
     </dl>
   </section>
   <div class="controls">
@@ -109,6 +118,10 @@
   <label>Timezone <select id="zone" required><!-- timezone options --></select></label>
   <label>NTP servers <input id="server" required maxlength="53" placeholder="10.251.0.11, 10.251.0.9"></label>
   <p class="hint">Enter up to three IPv4 addresses separated by commas, in priority order.</p>
+  <label>RTC holdover input <select id="rtc-input">
+    <option value="32k">DS3231SN crystal · 32.768 kHz</option>
+    <option value="sqw">DS3231M MEMS · 1 Hz SQW</option>
+  </select></label>
   <button id="save-device" disabled>Save device settings</button>
 </form>
 <output id="device-result" aria-live="polite"></output>
@@ -133,6 +146,13 @@ let anchor = null;
 let lastHealth = null;
 const time = minutes => [Math.floor(minutes / 60), minutes % 60]
   .map(value => String(value).padStart(2, '0')).join(':');
+function formatUptime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '—';
+  const days = Math.floor(seconds / 86400);
+  const clock = [Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(value => String(Math.floor(value)).padStart(2, '0')).join(':');
+  return days ? days + 'd ' + clock : clock;
+}
 function tx(state, label, detail) {
   el('transmitter').dataset.state = state;
   if (el('carrier').textContent !== label) el('carrier').textContent = label;
@@ -157,6 +177,11 @@ function renderClock() {
 }
 function renderDiscipline(state) {
   const metric = (value, digits, unit) => Number.isFinite(value) ? value.toFixed(digits) + unit : '—';
+  const signal = value => value === true ? 'Detected' : value === false ? 'Not detected' : 'Unavailable';
+  el('rtc-sqw').textContent = signal(state.rtc_sqw_detected);
+  el('rtc-32k').textContent = signal(state.rtc_32khz_detected);
+  const reference = state.rtc_input === '32k' ? '32.768 kHz' : '1 Hz SQW';
+  el('rtc-status').textContent = reference + (state.rtc_reference_qualified ? ' · qualified' : ' · unqualified');
   el('ntp-server').textContent = state.ntp_server || '—';
   el('ntp-rate').textContent = state.ntp_frequency_ppb === null && state.ntp_samples > 0
     ? 'Learning' : metric(state.ntp_frequency_ppb, 0, ' ppb');
@@ -178,6 +203,7 @@ async function refresh() {
       ? {unix:state.unix_ms, offset:state.display_offset_seconds, sampled:(started + received) / 2, received}
       : null;
     el('source').textContent = state.clock_state;
+    el('uptime').textContent = formatUptime(state.uptime_s);
     el('display-time').textContent = state.timezone || 'Local time';
     tx(...(states[state.wwvb_status] || ['off', 'Unknown', 'The firmware did not report a transmitter state.']));
     renderClock();
@@ -193,6 +219,7 @@ async function refresh() {
   } catch {
     anchor = null;
     el('source').textContent = 'Device unavailable';
+    el('uptime').textContent = '—';
     renderDiscipline({});
     tx('off', 'Status unavailable', 'The Pico did not respond.');
     renderClock();
@@ -215,8 +242,8 @@ async function loadSettings() {
     const response = await fetch('/api/settings', {cache:'no-store', signal:AbortSignal.timeout(5000)});
     if (!response.ok) throw Error();
     const values = (await response.text()).split('\n');
-    if (values.length !== 4) throw Error();
-    ['ssid', 'auth', 'zone', 'server'].forEach((id, index) => { el(id).value = values[index]; });
+    if (values.length !== 5) throw Error();
+    ['ssid', 'auth', 'zone', 'server', 'rtc-input'].forEach((id, index) => { el(id).value = values[index]; });
     el('save-device').disabled = false;
     el('reset-device').disabled = false;
     el('device-result').textContent = '';
@@ -229,7 +256,7 @@ el('device').addEventListener('submit', async event => {
   event.preventDefault();
   el('save-device').disabled = true;
   try {
-    const values = ['ssid', 'auth', 'password', 'zone', 'server'].map(id => el(id).value);
+    const values = ['ssid', 'auth', 'password', 'zone', 'server', 'rtc-input'].map(id => el(id).value);
     if (values[1] === 'OPEN') values[2] = '';
     const response = await fetch('/api/settings', {
       method:'POST', headers:{'Content-Type':'application/octet-stream'},
@@ -241,7 +268,7 @@ el('device').addEventListener('submit', async event => {
   finally { el('save-device').disabled = false; }
 });
 el('reset-device').addEventListener('click', async () => {
-  if (!confirm('Erase saved Wi-Fi, timezone, NTP and WWVB schedule settings? Broadcasting will stop and the Pico may reconnect on a different network.')) return;
+  if (!confirm('Erase saved Wi-Fi, timezone, NTP, RTC input and WWVB schedule settings? Broadcasting will stop and the Pico may reconnect on a different network.')) return;
   el('reset-device').disabled = true;
   el('save-device').disabled = true;
   try {

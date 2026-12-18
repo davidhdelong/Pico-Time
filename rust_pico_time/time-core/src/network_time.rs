@@ -214,11 +214,62 @@ impl Discipline {
     }
 }
 
+/// Consecutive calendar rollovers matched to captured SQW edges.
+#[derive(Default)]
+pub struct RtcSqw {
+    anchor: Option<Anchor>,
+    consecutive: u8,
+}
+
+impl RtcSqw {
+    pub const fn new() -> Self {
+        Self { anchor: None, consecutive: 0 }
+    }
+
+    pub fn observe(&mut self, anchor: Anchor, ntp_utc: Option<i64>) {
+        let continuous = self.anchor.is_some_and(|last| {
+            anchor.utc_ns.abs_diff(last.utc_ns + NS) <= 5_000_000
+                && (995_000_000..=1_005_000_000)
+                    .contains(&anchor.mono_ns.saturating_sub(last.mono_ns))
+        });
+        self.consecutive = match ntp_utc {
+            Some(utc) if utc.abs_diff(anchor.utc_ns) <= 150_000_000 => {
+                if continuous { self.consecutive.saturating_add(1) } else { 1 }
+            }
+            None if continuous && self.consecutive >= 3 => self.consecutive,
+            _ => 0,
+        };
+        self.anchor = Some(anchor);
+    }
+
+    /// Each hardware report represents another 32,768 oscillator cycles.
+    pub fn observe_32k(&mut self, at: u64, ntp: Option<i64>, calendar: Option<i64>) {
+        let utc = ntp.or_else(|| self.anchor.map(|last| last.utc_ns + NS));
+        if let Some((utc_ns, calendar)) = utc.zip(calendar) {
+            if calendar.abs_diff(utc_ns) <= 150_000_000 {
+                self.observe(Anchor { mono_ns: at, utc_ns }, ntp);
+                if self.consecutive != 0 {
+                    return;
+                }
+            }
+        }
+        *self = Self::new();
+    }
+
+    pub fn at(&self, now: u64) -> Option<i64> {
+        let anchor = self.anchor?;
+        (self.consecutive >= 3 && now.saturating_sub(anchor.mono_ns) < 1_500_000_000)
+            .then(|| anchor.at(now))
+            .flatten()
+    }
+}
+
 #[derive(Default)]
 pub struct Clock {
     pub ntp: Option<Model>,
     pub rtc: Option<Anchor>,
-    pub rtc_verified: bool,
+    pub rtc_sqw: RtcSqw,
+    pub rtc_32k: RtcSqw,
 }
 
 impl Clock {
@@ -229,26 +280,27 @@ impl Clock {
     }
 
     pub fn select(&self, now: u64) -> (Source, Option<i64>) {
+        self.select_input(now, crate::wwvb_settings::RtcInput::Sqw)
+    }
+
+    pub fn select_input(&self, now: u64, input: crate::wwvb_settings::RtcInput) -> (Source, Option<i64>) {
         if let Some(utc) = self.ntp_at(now) {
             return (Source::Ntp, Some(utc));
         }
-        if let Some(utc) = self
-            .rtc
+        if self.ntp.is_some_and(|a| now.saturating_sub(a.last_valid_ns) < HOLDOVER_NS) {
+            let reference = match input {
+                crate::wwvb_settings::RtcInput::Sqw => &self.rtc_sqw,
+                crate::wwvb_settings::RtcInput::Clock32k => &self.rtc_32k,
+            };
+            if let Some(utc) = reference.at(now) {
+                return (Source::Holdover, Some(utc));
+            }
+        }
+        if let Some(utc) = self.rtc
             .filter(|a| now.saturating_sub(a.mono_ns) < 2 * NS as u64)
             .and_then(|a| a.at(now))
         {
-            let qualified = self.rtc_verified
-                && self
-                    .ntp
-                    .is_some_and(|a| now.saturating_sub(a.last_valid_ns) < HOLDOVER_NS);
-            return (
-                if qualified {
-                    Source::Holdover
-                } else {
-                    Source::RtcOnly
-                },
-                Some(utc),
-            );
+            return (Source::RtcOnly, Some(utc));
         }
         (Source::Unavailable, None)
     }

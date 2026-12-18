@@ -3,7 +3,8 @@ use crate::timezone;
 use core::{fmt::Write, net::Ipv4Addr};
 use heapless::String;
 
-pub const BODY_LIMIT: usize = 208;
+pub const BODY_LIMIT: usize = 216;
+const RTC_OFFSET: usize = SERVER_OFFSET - 1;
 pub const MAX_SERVERS: usize = 3;
 const SERVER_OFFSET: usize = RECORD - 4 - MAX_SERVERS * 4;
 pub type Servers = heapless::Vec<Ipv4Addr, MAX_SERVERS>;
@@ -16,11 +17,28 @@ pub struct Wifi {
     pub auth: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RtcInput {
+    #[default]
+    Sqw,
+    Clock32k,
+}
+
+impl RtcInput {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Sqw => "sqw",
+            Self::Clock32k => "32k",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Settings {
     pub wifi: Wifi,
     pub zone: u16,
     pub servers: Servers,
+    pub rtc_input: RtcInput,
 }
 
 impl Settings {
@@ -56,6 +74,12 @@ impl Settings {
             }
             servers.push(server).ok()?;
         }
+        let rtc_input = match fields.next() {
+            Some("sqw") => RtcInput::Sqw,
+            Some("32k") => RtcInput::Clock32k,
+            None => existing.map_or_else(RtcInput::default, |settings| settings.rtc_input),
+            _ => return None,
+        };
         if fields.next().is_some()
             || ssid.is_empty()
             || ssid.chars().any(char::is_control)
@@ -76,6 +100,7 @@ impl Settings {
             },
             zone,
             servers,
+            rtc_input,
         })
     }
 
@@ -93,7 +118,7 @@ impl Settings {
             }
             write!(out, "{server}")?;
         }
-        Ok(())
+        write!(out, "\n{}", self.rtc_input.name())
     }
 }
 
@@ -120,10 +145,11 @@ pub fn encode(sequence: u32, value: &Settings) -> Option<[u8; RECORD]> {
         timezone::name(value.zone)
     )
     .ok()?;
-    if body.len() > SERVER_OFFSET - 9 || value.servers.is_empty() {
+    if body.len() > RTC_OFFSET - 9 || value.servers.is_empty() {
         return None;
     }
-    bytes[..4].copy_from_slice(b"WWC2");
+    bytes[..4].copy_from_slice(b"WWC3");
+    bytes[RTC_OFFSET] = u8::from(value.rtc_input == RtcInput::Clock32k);
     bytes[4..8].copy_from_slice(&sequence.to_le_bytes());
     bytes[8] = body.len() as u8;
     bytes[9..9 + body.len()].copy_from_slice(body.as_bytes());
@@ -145,7 +171,7 @@ pub fn decode(bytes: &[u8; RECORD]) -> Option<(u32, Settings)> {
     let end = 9 + usize::from(bytes[8]);
     let settings = match &bytes[..4] {
         b"WWC1" if end <= RECORD - 4 => Settings::parse(&bytes[9..end], None)?,
-        b"WWC2" if end <= SERVER_OFFSET => {
+        b"WWC2" | b"WWC3" if end <= SERVER_OFFSET => {
             let mut body =
                 String::<BODY_LIMIT>::try_from(core::str::from_utf8(&bytes[9..end]).ok()?).ok()?;
             for (index, entry) in bytes[SERVER_OFFSET..RECORD - 4]
@@ -159,7 +185,15 @@ pub fn decode(bytes: &[u8; RECORD]) -> Option<(u32, Settings)> {
                 let address = Ipv4Addr::from(<[u8; 4]>::try_from(entry).ok()?);
                 write!(body, "{address}").ok()?;
             }
-            Settings::parse(body.as_bytes(), None)?
+            let mut settings = Settings::parse(body.as_bytes(), None)?;
+            if &bytes[..4] == b"WWC3" {
+                settings.rtc_input = match bytes[RTC_OFFSET] {
+                    0 if end <= RTC_OFFSET => RtcInput::Sqw,
+                    1 if end <= RTC_OFFSET => RtcInput::Clock32k,
+                    _ => return None,
+                };
+            }
+            settings
         }
         _ => return None,
     };

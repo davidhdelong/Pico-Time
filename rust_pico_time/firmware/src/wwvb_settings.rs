@@ -12,7 +12,7 @@ use embassy_time::{with_timeout, Timer};
 use embedded_hal_async::i2c::I2c;
 use pico_time_core::timezone_policy;
 
-use pico_time_core::wwvb_settings::{decode, encode, Settings, RECORD};
+use pico_time_core::wwvb_settings::{decode, encode, RtcInput, Settings, RECORD};
 pub use pico_time_core::wwvb_settings::{Wifi, BODY_LIMIT};
 
 // Two independent page-aligned records. The CRC is written with the final page.
@@ -32,6 +32,7 @@ fn defaults() -> Settings {
         zone: timezone_policy::Policy::new(crate::TIMEZONE_CONFIG)
             .view()
             .zone,
+        rtc_input: RtcInput::default(),
         servers: heapless::Vec::from_slice(&[crate::wwvb_client::DEFAULT_SERVER.into()]).unwrap(),
     }
 }
@@ -46,6 +47,10 @@ static RESPONSE: Signal<CriticalSectionRawMutex, bool> = Signal::new();
 
 pub fn settings() -> Settings {
     ACTIVE.lock(|s| s.borrow().clone()).unwrap_or_else(defaults)
+}
+
+pub fn rtc_input() -> RtcInput {
+    ACTIVE.lock(|s| s.borrow().as_ref().map_or_else(RtcInput::default, |s| s.rtc_input))
 }
 
 pub fn zone() -> u16 {

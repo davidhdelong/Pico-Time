@@ -18,7 +18,7 @@ fn verified_record_preserves_all_fields_and_rejects_torn_writes() {
     restored.public(&mut public).unwrap();
     assert_eq!(
         public,
-        "Bench network\nWPA2_AES\nAmerica/Chicago\n10.251.0.11"
+        "Bench network\nWPA2_AES\nAmerica/Chicago\n10.251.0.11\nsqw"
     );
 }
 
@@ -65,4 +65,16 @@ fn prioritized_servers_round_trip_and_single_server_records_migrate() {
         None
     )
     .is_none());
+}
+
+
+#[test]
+fn rtc_input_round_trips_and_older_settings_keep_the_current_selection() {
+    use pico_time_core::wwvb_settings::RtcInput;
+    let body = b"Bench\nOPEN\n\nAmerica/Chicago\n10.251.0.11";
+    let settings = Settings::parse(b"Bench\nOPEN\n\nAmerica/Chicago\n10.251.0.11\n32k", None).unwrap();
+    let (_, restored) = decode(&encode(12, &settings).unwrap()).unwrap();
+    assert_eq!(restored.rtc_input, RtcInput::Clock32k);
+    assert_eq!(Settings::parse(body, Some(&restored)).unwrap().rtc_input, RtcInput::Clock32k);
+    assert_eq!(Settings::parse(body, None).unwrap().rtc_input, RtcInput::Sqw);
 }

@@ -11,26 +11,30 @@ use embassy_sync::blocking_mutex::{raw::CriticalSectionRawMutex, Mutex};
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use pico_time_core::{
     indicators::{Indicators, Mode},
-    network_time::{self, Anchor, Clock, Discipline, Model, Sample, Source},
-    rtc, NS,
+    network_time::{self, Anchor, Clock, Discipline, Model, RtcSqw, Sample, Source},
+    rtc, sqw_capture::Edge, NS,
 };
 
 pub const DEFAULT_SERVER: [u8; 4] = include!(concat!(env!("OUT_DIR"), "/ntp_server.rs"));
 static CLOCK: Mutex<CriticalSectionRawMutex, RefCell<Clock>> = Mutex::new(RefCell::new(Clock {
     ntp: None,
     rtc: None,
-    rtc_verified: false,
+    rtc_sqw: RtcSqw::new(),
+    rtc_32k: RtcSqw::new(),
 }));
 
 pub fn reset_ntp() {
     CLOCK.lock(|clock| {
-        clock.borrow_mut().ntp = None;
+        let mut clock = clock.borrow_mut();
+        clock.ntp = None;
+        clock.rtc_sqw = RtcSqw::new();
+        clock.rtc_32k = RtcSqw::new();
         ACTIVE_SERVER.store(0, Ordering::Relaxed);
     });
 }
 
 pub fn time(now: u64) -> (Source, Option<i64>) {
-    CLOCK.lock(|clock| clock.borrow().select(now))
+    CLOCK.lock(|clock| clock.borrow().select_input(now, crate::wwvb_settings::rtc_input()))
 }
 
 static FILTERED: AtomicU32 = AtomicU32::new(0);
@@ -140,6 +144,103 @@ pub async fn ntp_task(stack: Stack<'static>) {
     }
 }
 
+static CLOCK32_PRESENT: Mutex<CriticalSectionRawMutex, RefCell<Option<u64>>> =
+    Mutex::new(RefCell::new(None));
+
+pub fn rtc_diagnostics(now: u64) -> (bool, Option<bool>, bool) {
+    let sqw = SQW_PERIOD.lock(|last| last.borrow().is_some_and(|at| now.saturating_sub(at) < 1_500_000_000));
+    let clock32 = crate::RTC_32K_ENABLE.then(|| {
+        CLOCK32_PRESENT.lock(|last| last.borrow().is_some_and(|at| now.saturating_sub(at) < 1_500_000_000))
+    });
+    let qualified = CLOCK.lock(|clock| {
+        let clock = clock.borrow();
+        match crate::wwvb_settings::rtc_input() {
+            pico_time_core::wwvb_settings::RtcInput::Sqw => clock.rtc_sqw.at(now).is_some(),
+            pico_time_core::wwvb_settings::RtcInput::Clock32k => clock.rtc_32k.at(now).is_some(),
+        }
+    });
+    (sqw, clock32, qualified)
+}
+
+#[embassy_executor::task]
+pub async fn clock32_task(mut sm: embassy_rp::pio::StateMachine<'static, embassy_rp::peripherals::PIO1, 2>) {
+    sm.tx().push(32767);
+    sm.set_enable(true);
+    let mut previous: Option<(u32, u64)> = None;
+    loop {
+        let mut empty_at = None;
+        if let Some((_, received)) = previous {
+            Timer::at(Instant::from_micros(received / 1000 + 990_000)).await;
+            while crate::now_ns() < received + 1_020_000_000 {
+                let before = crate::now_ns();
+                if !sm.rx().empty() {
+                    break;
+                }
+                empty_at = Some(before);
+                Timer::after_micros(64).await;
+            }
+        }
+        let mut sequence = !sm.rx().wait_pull().await;
+        let received = crate::now_ns();
+        let backlog = !sm.rx().empty() || sm.rx().stalled();
+        while !sm.rx().empty() {
+            sequence = !sm.rx().pull();
+        }
+        let regular = !backlog && previous.is_some_and(|(seq, at)| {
+            sequence == seq.wrapping_add(1)
+                && (995_000_000..=1_005_000_000).contains(&received.saturating_sub(at))
+        });
+        previous = Some((sequence, received));
+        CLOCK32_PRESENT.lock(|last| *last.borrow_mut() = regular.then_some(received));
+        let captured = empty_at.filter(|at| regular && received - at <= 1_000_000)
+            .map(|at| at + (received - at) / 2);
+        CLOCK.lock(|clock| {
+            let mut clock = clock.borrow_mut();
+            if let Some(at) = captured {
+                let ntp = clock.ntp_at(received)
+                    .and_then(|utc| utc.checked_sub((received - at) as i64));
+                // The poll task may have published a rollover after this edge.
+                let calendar = clock.rtc
+                    .filter(|anchor| received.abs_diff(anchor.mono_ns) < 1_500_000_000)
+                    .map(|anchor| anchor.utc_ns + (at as i64 - anchor.mono_ns as i64));
+                clock.rtc_32k.observe_32k(at, ntp, calendar);
+            } else {
+                clock.rtc_32k = RtcSqw::new();
+            }
+        });
+    }
+}
+
+static SQW_PERIOD: Mutex<CriticalSectionRawMutex, RefCell<Option<u64>>> =
+    Mutex::new(RefCell::new(None));
+static SQW_EDGE: Mutex<CriticalSectionRawMutex, RefCell<Option<Edge>>> =
+    Mutex::new(RefCell::new(None));
+
+#[embassy_executor::task]
+pub async fn sqw_task(mut capture: crate::sqw_irq::Capture) {
+    let mut rising: Option<u64> = None;
+    loop {
+        let (edge, _) = capture.next().await;
+        if let Ok(edge) = edge {
+            if edge.high {
+                let regular = rising.is_some_and(|last| {
+                    (995_000_000..=1_005_000_000).contains(&edge.at_ns.saturating_sub(last))
+                });
+                rising = Some(edge.at_ns);
+                SQW_PERIOD.lock(|last| *last.borrow_mut() = regular.then_some(edge.at_ns));
+            }
+        } else {
+            rising = None;
+            SQW_PERIOD.lock(|last| *last.borrow_mut() = None);
+        }
+        let fault = edge.is_err();
+        SQW_EDGE.lock(|latest| *latest.borrow_mut() = edge.ok());
+        if fault {
+            CLOCK.lock(|clock| clock.borrow_mut().rtc_sqw = RtcSqw::new());
+        }
+    }
+}
+
 #[embassy_executor::task]
 pub async fn rtc_task(bus: &'static crate::SharedRtcBus) {
     let mut previous: Option<(i64, u64)> = None;
@@ -166,22 +267,42 @@ pub async fn rtc_task(bus: &'static crate::SharedRtcBus) {
             });
         CLOCK.lock(|clock| {
             let mut clock = clock.borrow_mut();
+            if read && bytes[14] & 0x9c != 0 {
+                clock.rtc_sqw = RtcSqw::new();
+            }
             if calendar.is_none()
                 || calendar
                     .zip(previous)
                     .is_some_and(|(current, (old, _))| current < old || current > old + 1)
             {
                 clock.rtc = None;
-                clock.rtc_verified = false;
+                clock.rtc_32k = RtcSqw::new();
+                clock.rtc_sqw = RtcSqw::new();
             }
             if let Some(anchor) = rtc_anchor {
                 clock.rtc = Some(anchor);
-                if let Some(utc) = clock.ntp_at(anchor.mono_ns) {
-                    clock.rtc_verified = utc.abs_diff(anchor.utc_ns) <= 150_000_000;
+                let edge = SQW_EDGE.lock(|latest| *latest.borrow());
+                if let Some(edge) = edge.filter(|edge| {
+                    read && bytes[14] & 0x9c == 0
+                        && edge.at_ns.abs_diff(anchor.mono_ns) <= 100_000_000
+                }) {
+                    let anchor = Anchor { mono_ns: edge.at_ns, ..anchor };
+                    let utc = clock.ntp_at(after).and_then(|utc| {
+                        utc.checked_sub(i64::try_from(after.checked_sub(edge.at_ns)?).ok()?)
+                    });
+                    clock.rtc_sqw.observe(anchor, utc);
+                } else {
+                    clock.rtc_sqw = RtcSqw::new();
                 }
             }
         });
         previous = calendar.map(|epoch| (epoch, before));
+        if read && crate::RTC_32K_ENABLE && bytes[15] & 0x88 == 0 {
+            let _ = crate::rtc_write(bus, &[15, bytes[15] | 0x08]).await;
+        }
+        if read && bytes[14] & 0x9c != 0 {
+            let _ = crate::rtc_write(bus, &[14, bytes[14] & !0x9c]).await;
+        }
 
         let write_due = CLOCK.lock(|clock| {
             let clock = clock.borrow();
@@ -209,7 +330,8 @@ pub async fn rtc_task(bus: &'static crate::SharedRtcBus) {
                 CLOCK.lock(|clock| {
                     let mut clock = clock.borrow_mut();
                     clock.rtc = None;
-                    clock.rtc_verified = false;
+                    clock.rtc_32k = RtcSqw::new();
+                    clock.rtc_sqw = RtcSqw::new();
                 });
                 previous = None;
                 next_write = now + 10 * NS as u64;

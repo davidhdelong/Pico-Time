@@ -49,8 +49,17 @@ fn only_a_fresh_verified_rtc_can_supply_holdover() {
         utc_ns: utc - 70 * NS,
     }));
     assert!(matches!(clock.select(at), (Source::RtcOnly, Some(_))));
-    clock.rtc_verified = true;
+    for seconds_ago in (0..3).rev() {
+        clock.rtc_sqw.observe(Anchor {
+            mono_ns: at - seconds_ago * NS as u64,
+            utc_ns: utc - seconds_ago as i64 * NS,
+        }, Some(utc - seconds_ago as i64 * NS));
+        if seconds_ago > 0 {
+            assert!(matches!(clock.select(at), (Source::RtcOnly, Some(_))));
+        }
+    }
     assert!(matches!(clock.select(at), (Source::Holdover, Some(_))));
+    assert!(matches!(clock.select(at + 1_500_000_000), (Source::RtcOnly, Some(_))));
     assert!(matches!(
         clock.select(at + 3 * NS as u64),
         (Source::Unavailable, None)
@@ -149,4 +158,25 @@ fn delayed_consistent_replies_do_not_restart_the_fit_or_force_holdover() {
         clock.select(125 * NS as u64),
         (Source::Unavailable, None)
     ));
+}
+
+
+#[test]
+fn clock32_requires_ntp_and_calendar_agreement_then_counts_through_outage() {
+    use pico_time_core::network_time::RtcSqw;
+    let mut clock = RtcSqw::new();
+    let epoch = 1_800_000_000 * NS + 250_000_000;
+    for second in 1..=3 {
+        let mono = second * NS as u64;
+        let utc = epoch + second as i64 * NS;
+        clock.observe_32k(mono, Some(utc), Some(utc + 10_000_000));
+        assert_eq!(clock.at(mono), (second == 3).then_some(utc));
+    }
+    let mono = 4 * NS as u64;
+    let utc = epoch + 4 * NS;
+    clock.observe_32k(mono, None, Some(utc));
+    assert_eq!(clock.at(mono + 100), Some(utc + 100));
+    assert_eq!(clock.at(mono + 1_500_000_000), None);
+    clock.observe_32k(6 * NS as u64, None, Some(epoch + 6 * NS));
+    assert_eq!(clock.at(6 * NS as u64), None);
 }

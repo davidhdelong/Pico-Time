@@ -917,11 +917,43 @@ async fn main(spawner: Spawner) {
     let bus = i2c::I2c::new_async(controller, scl, sda, Irqs, i2c_config);
     static RTC_BUS: StaticCell<SharedRtcBus> = StaticCell::new();
     let bus: &'static SharedRtcBus = RTC_BUS.init(SharedRtcBus::new(bus));
+    let (pps_pin, sqw_pin, clock32_pin) = signal_pins!(p);
+    let mut timing = Pio::new(p.PIO1, Irqs);
+    if let Some(clock32_pin) = clock32_pin {
+        let prog32 = pio_asm!(
+            "pull block",
+            "mov x, ~null",
+            ".wrap_target",
+            "mov y, osr",
+            "count:",
+            "wait 0 pin 0",
+            "wait 1 pin 0",
+            "jmp y--, count",
+            "mov isr, x",
+            "push noblock",
+            "nop",
+            "jmp x--, done",
+            "done:",
+            "nop",
+            ".wrap"
+        );
+        let loaded32 = timing.common.load_program(&prog32.program);
+        let mut pin32 = timing.common.make_pio_pin(clock32_pin);
+        pin32.set_pull(Pull::Up);
+        let mut cfg32 = PioConfig::default();
+        cfg32.use_program(&loaded32, &[]);
+        cfg32.set_in_pins(&[&pin32]);
+        timing.sm2.set_config(&cfg32);
+        if cfg!(feature = "wwvb-client") {
+            #[cfg(feature = "wwvb-client")]
+            spawner.spawn(wwvb_client::clock32_task(timing.sm2).unwrap());
+        } else {
+            spawner.spawn(signal_task(timing.sm2).unwrap());
+        }
+    }
     if !cfg!(feature = "wwvb-client") {
-        let mut timing = Pio::new(p.PIO1, Irqs);
         let prog = pps_program::program();
         let loaded = timing.common.load_program(&prog);
-        let (pps_pin, sqw_pin, clock32_pin) = signal_pins!(p);
         // SAFETY: both owners are strictly input-only. Input supplies pad sampling
         // and the GPIO level IRQ; PIO supplies JMP-PIN capture. Configure Input
         // first, then PIO's mux once. Neither task reconfigures direction/mux and
@@ -956,33 +988,6 @@ async fn main(spawner: Spawner) {
         static PPS_RING: StaticCell<pps_dma::Ring> = StaticCell::new();
         let capture = pps_dma::Capture::new(p.DMA_CH1, PPS_RING.init(pps_dma::Ring::new()));
         spawner.spawn(pps_task(timing.sm0, cfg, timing.irq1, capture).unwrap());
-        if let Some(clock32_pin) = clock32_pin {
-            let prog32 = pio_asm!(
-                "pull block",
-                "mov x, ~null",
-                ".wrap_target",
-                "mov y, osr",
-                "count:",
-                "wait 0 pin 0",
-                "wait 1 pin 0",
-                "jmp y--, count",
-                "mov isr, x",
-                "push noblock",
-                "nop",
-                "jmp x--, done",
-                "done:",
-                "nop",
-                ".wrap"
-            );
-            let loaded32 = timing.common.load_program(&prog32.program);
-            let mut pin32 = timing.common.make_pio_pin(clock32_pin);
-            pin32.set_pull(Pull::Up);
-            let mut cfg32 = PioConfig::default();
-            cfg32.use_program(&loaded32, &[]);
-            cfg32.set_in_pins(&[&pin32]);
-            timing.sm2.set_config(&cfg32);
-            spawner.spawn(signal_task(timing.sm2).unwrap());
-        }
         spawner.spawn(sqw_task(sqw_irq::Capture::new(sqw_pin)).unwrap());
         let mut uc = UartConfig::default();
         uc.baudrate = GPS_START_BAUD;
@@ -993,12 +998,14 @@ async fn main(spawner: Spawner) {
         if let Some((pio, output, config)) = pps_trigger {
             spawner.spawn(trigger_control::task(pio, output, config, bus).unwrap());
         }
-    }
-    #[cfg(feature = "wwvb-client")]
-    {
-        wwvb_settings::restore(bus).await;
-        spawner.spawn(wwvb_settings::task(bus).unwrap());
-        spawner.spawn(wwvb_client::rtc_task(bus).unwrap());
+    } else {
+        #[cfg(feature = "wwvb-client")]
+        {
+            wwvb_settings::restore(bus).await;
+            spawner.spawn(wwvb_settings::task(bus).unwrap());
+            spawner.spawn(wwvb_client::sqw_task(sqw_irq::Capture::new(sqw_pin)).unwrap());
+            spawner.spawn(wwvb_client::rtc_task(bus).unwrap());
+        }
     }
     spawner.spawn(timezone_task().unwrap());
     #[cfg(feature = "wwvb")]

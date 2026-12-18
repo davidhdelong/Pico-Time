@@ -346,7 +346,8 @@ async fn http_task(stack: Stack<'static>) {
         } else if route == Route::Health && cfg!(feature = "wwvb-client") {
             #[cfg(feature = "wwvb-client")]
             {
-                let (source, utc) = crate::wwvb_client::time(now_ns());
+                let now = now_ns();
+                let (source, utc) = crate::wwvb_client::time(now);
                 let result = write!(json, "{{\"version\":\"{}\",\"clock_state\":\"{}\",\"unix\":",
                                     env!("CARGO_PKG_VERSION"), source.name())
                     .and_then(|()| match utc {
@@ -356,6 +357,7 @@ async fn http_task(stack: Stack<'static>) {
                     .and_then(|()| {
                         use pico_time_core::{civil, timezone, NS};
                         let zone = crate::wwvb_settings::zone();
+                        write!(json, ",\"uptime_s\":{}", now / NS as u64)?;
                         write!(json, ",\"settings_saved\":{}", crate::wwvb_settings::has_saved_settings())?;
                         write!(json, ",\"timezone\":\"{}\",\"unix_ms\":", timezone::name(zone))?;
                         match utc {
@@ -371,6 +373,13 @@ async fn http_task(stack: Stack<'static>) {
                         }
                     })
                     .and_then(|()| {
+                        let (sqw, clock32, qualified) = crate::wwvb_client::rtc_diagnostics(now_ns());
+                        write!(json, ",\"rtc_input\":\"{}\",\"rtc_sqw_detected\":{sqw},\"rtc_reference_qualified\":{qualified},\"rtc_32khz_detected\":",
+                            crate::wwvb_settings::rtc_input().name())?;
+                        match clock32 {
+                            Some(detected) => write!(json, "{detected}")?,
+                            None => json.push_str("null").map_err(|_| core::fmt::Error)?,
+                        }
                         let (model, filtered, server) = crate::wwvb_client::ntp_diagnostics();
                         if model.is_some() {
                             write!(json, ",\"ntp_server\":\"{server}\"")?;
