@@ -13,7 +13,7 @@ idf_component_register(SRCS ${loopback_source} ${gpsdo_source} "main.c" "p4_cloc
     "${ROOT}/rtc_32k.c" "${ROOT}/ubx.c" "${ROOT}/rtc_holdover.c" "${ROOT}/ntp_uncertainty.c"
     EMBED_TXTFILES ${gpsdo_page} "dashboard.html" "ptp.html" "gnss.html"
     INCLUDE_DIRS "."
-    PRIV_REQUIRES esp_psram esp_driver_i2s esp_driver_mcpwm
+    PRIV_REQUIRES esp_psram esp_driver_i2s esp_driver_mcpwm esp_hal_emac
     REQUIRES esp_eth esp_netif esp_event esp_http_server esp_driver_gpio
              esp_driver_gptimer esp_driver_uart esp_driver_i2c esp_driver_pcnt esp_timer esp_system esp_hw_support app_update nvs_flash bootloader_support esp_app_format)
 if(NOT DEFINED P4_GNSS_UBX)
@@ -28,7 +28,7 @@ endif()
 if(NOT P4_NTP_BROADCAST MATCHES "^[01]$")
     message(FATAL_ERROR "P4_NTP_BROADCAST must be 0 (off) or 1 (on)")
 endif()
-target_compile_definitions(${COMPONENT_LIB} PRIVATE P4_EMAC_STEER=$<BOOL:${P4_EMAC_STEER}> P4_PPS_LOOPBACK=$<BOOL:${P4_PPS_LOOPBACK}> P4_GPSDO=$<BOOL:${P4_GPSDO}> P4_NTP_BROADCAST=${P4_NTP_BROADCAST} P4_GNSS_UBX=${P4_GNSS_UBX} RTC_32K_HOST_TEST=1 RTC_32KHZ_GPIO=2)
+target_compile_definitions(${COMPONENT_LIB} PRIVATE P4_FAST_MAP=$<BOOL:${P4_FAST_MAP}> P4_EMAC_STEER=$<BOOL:${P4_EMAC_STEER}> P4_PPS_LOOPBACK=$<BOOL:${P4_PPS_LOOPBACK}> P4_GPSDO=$<BOOL:${P4_GPSDO}> P4_NTP_BROADCAST=${P4_NTP_BROADCAST} P4_GNSS_UBX=${P4_GNSS_UBX} RTC_32K_HOST_TEST=1 RTC_32KHZ_GPIO=2)
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Werror)
 
 # Keep the fixed-offset receiver/layout identity in every application image.

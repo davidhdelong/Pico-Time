@@ -313,3 +313,18 @@ On the deployed rev3 steering build, 24 readings showed a 1,200 ns read
 bracket and a 53–69 ns fit residual. The anchor uncertainty was 1,685–1,702 ns.
 These are on-device estimates. Client-side synchronization and absolute UTC
 accuracy require separate measurements.
+
+### Faster cross-clock reads and PPS anchor comparison
+
+Build the rev3 steering image with `--fast-map` on ESP-IDF 6.1.1. This enables
+the steering build and brackets the EMAC subsecond register read with
+GPTimer reads. The seconds register is checked on both sides to reject a
+rollover. Both PTP and hardware NTP use the resulting clock observations
+through their existing conversion logic.
+
+The status API's `pps_anchor_shadow_delta_ns` is the signed phase shift that
+would result from anchoring the existing mapping rate to the paired hardware
+PPS captures. The current map identifies the MAC integer second, and the
+firmware rejects stale or ambiguous pairing. A null value means no qualified
+comparison. The comparison does not change packet timestamps or the
+advertised clock quality.

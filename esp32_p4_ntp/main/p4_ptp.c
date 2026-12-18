@@ -71,6 +71,10 @@ typedef struct {
     uint64_t bound, uncertainty, holdover_ns, last_election;
     uint64_t map_age_ns, map_bracket_ns, map_residual_ns;
     unsigned map_samples;
+#if P4_FAST_MAP
+    int64_t shadow_delta_ns;
+    bool shadow_valid;
+#endif
     int64_t phase_min, phase_max;
     unsigned phase_rms, seconds_remaining, stack_bytes, free_heap;
     int32_t mac_frequency_ppb;
@@ -335,6 +339,36 @@ static void delay_frame(public_t *p, const p4_ptp_config_t *cfg, const p4_ptp_le
     p->stats.delay_resp += transmit(&reply, sizeof(reply), p4_ptp_multicast, false, &p->stats) != 0;
 }
 
+#if P4_FAST_MAP
+static void compare_pps_anchor(public_t *p, const p4_clock_map_t *map, uint64_t now)
+{
+    p->shadow_valid = false;
+    if (!p->map_valid || !p->ref.view.sample.locked || !p->ref.phase_valid ||
+        !p->ref.last_pps_ns || now < p->ref.last_pps_ns) return;
+    p4_pps_loopback_t loop = p4_pps_loopback_snapshot();
+    if (!loop.phase_valid || !loop.steering || llabs(loop.phase_ns) > 5000) return;
+    uint64_t gps_age = now - p->ref.last_pps_ns;
+    if (gps_age > NS || llabs((int64_t)gps_age - loop.gps_capture_age_us * 1000LL) > 10000000)
+        return;
+    /* Hardware phase ties this MAC edge to the trusted GPS capture. The
+     * existing map supplies the integer MAC second label only. Reject an
+     * ambiguous label or an anchor outside the map's valid time window. */
+    int64_t system_edge = (int64_t)p->ref.last_pps_ns + loop.phase_ns;
+    double mac_delta = ((double)(system_edge - (int64_t)map->b.system_ns) -
+                        map->intercept_ns) / map->rate;
+    int64_t estimate = (int64_t)map->b.mac_ns + llround(mac_delta);
+    if (estimate <= 0) return;
+    uint64_t mac_edge = ((uint64_t)estimate + NS / 2) / NS * NS;
+    if (llabs(estimate - (int64_t)mac_edge) > 100000) return;
+    uint64_t mapped, bound;
+    if (!p4_clock_map_convert(map, mac_edge, now, &mapped, &bound)) return;
+    /* Keeping the same rate makes this phase shift the difference for
+     * every packet converted with this snapshot. It is diagnostic only. */
+    p->shadow_delta_ns = system_edge - (int64_t)mapped;
+    p->shadow_valid = true;
+}
+#endif
+
 static void clock_quality(public_t *p, const p4_ptp_config_t *c, const p4_ptp_leap_t *ls,
                           const p4_clock_map_t *map, uint64_t now, bool had_lock) {
     uint64_t value;
@@ -345,6 +379,9 @@ static void clock_quality(public_t *p, const p4_ptp_config_t *c, const p4_ptp_le
         p->map_residual_ns = (uint64_t)ceil(map->residual_ns);
         p->map_samples = map->count;
     }
+#if P4_FAST_MAP
+    compare_pps_anchor(p, map, now);
+#endif
     p->mac_frequency_ppb = p->map_valid ?
         (int32_t)llround((map->rate * p->ref.view.utc_rate - 1.0) * NS) : 0;
     int64_t utc = p->ref.view.sample.time.unix_sec;
@@ -819,7 +856,7 @@ static esp_err_t status_get(httpd_req_t *req) {
     char gm[17], local[17], cross[24], error[24], offset[24], accuracy[24], expiry[24], resolution[24];
     identity_text(p.grandmaster, 8, gm);
     identity_text(ptp.id, 8, local);
-    char json[2100], mapping[4][24];
+    char json[2200], mapping[4][24];
 #if P4_PPS_LOOPBACK
     p4_pps_loopback_t loop = p4_pps_loopback_snapshot();
     bool steered = loop.adjustments != 0;
@@ -870,6 +907,15 @@ static esp_err_t status_get(httpd_req_t *req) {
             boolean(loop.active), loop.resolution_hz, loop.gps_edges, loop.emac_edges,
             num(phase, loop.phase_ns, loop.phase_valid),
             boolean(loop.steering), boolean(loop.startup_aligned), loop.adjustments, loop.adjustment_errors);
+    }
+#endif
+#if P4_FAST_MAP
+    size_t end = strlen(json);
+    if (end && json[end - 1] == '}') {
+        char delta[24];
+        snprintf(json + end - 1, sizeof(json) - end + 1,
+            ",\"pps_anchor_shadow_delta_ns\":%s}",
+            num(delta, p.shadow_delta_ns, p.map_valid && p.shadow_valid));
     }
 #endif
     return json_response(req, json);

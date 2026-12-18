@@ -142,6 +142,7 @@ p4_pps_loopback_t p4_pps_loopback_snapshot(void)
         if (ticks > (int64_t)e.period / 2) ticks -= e.period;
         else if (ticks < -(int64_t)g.period / 2) ticks += g.period;
         result.rate_error_ppb = (int32_t)(((int64_t)e.period - g.period) * 1000000000LL / g.period);
+        result.gps_capture_age_us = (uint32_t)(now - g.received_us);
         result.phase_valid = true;
         result.phase_ns = ticks * 1000000000LL / hz;
     }

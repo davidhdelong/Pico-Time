@@ -16,12 +16,14 @@ broadcast=0
 gpsdo=0
 loopback=0
 steer=0
+fast_map=0
 for option in "${@:3}"; do
     case "$option" in
         --ntp-broadcast) broadcast=1 ;;
         --gpsdo) gpsdo=1 ;;
         --pps-loopback) loopback=1 ;;
         --emac-steer) loopback=1; steer=1 ;;
+        --fast-map) loopback=1; steer=1; fast_map=1 ;;
         *) echo "Unknown build option: $option" >&2; exit 2 ;;
     esac
 done
@@ -35,6 +37,13 @@ if ((loopback)); then
     build_dir="$build_dir-pps-loopback"
 fi
 if ((steer)); then build_dir="$build_dir-steer"; fi
+if ((fast_map)); then
+    if [[ "$sdk_version" != 6.1.1 ]]; then
+        echo 'Fast mapping is validated for ESP-IDF 6.1.1' >&2
+        exit 2
+    fi
+    build_dir="$build_dir-fast-map"
+fi
 mkdir -p "$build_dir"
 # Required on existing build trees as well: SDK defaults do not override a
 # cached disabled value. Flash erase/OTA confirmation must not mask UART RX.
@@ -57,6 +66,6 @@ if p.exists():
     p.write_text("\n".join(lines + [key + "=y" for key in sorted(required)]) + "\n")
 PY
 idf.py -C "$project_root/esp32_p4_ntp" -B "$build_dir" \
-    -DIDF_TARGET=esp32p4 -DP4_PPS_LOOPBACK="$loopback" -DP4_EMAC_STEER="$steer" -DP4_GPSDO="$gpsdo" -DP4_NTP_BROADCAST="$broadcast" -DP4_GNSS_UBX="$protocol" -DSDKCONFIG="$build_dir/sdkconfig.hwntp" \
+    -DIDF_TARGET=esp32p4 -DP4_PPS_LOOPBACK="$loopback" -DP4_EMAC_STEER="$steer" -DP4_FAST_MAP="$fast_map" -DP4_GPSDO="$gpsdo" -DP4_NTP_BROADCAST="$broadcast" -DP4_GNSS_UBX="$protocol" -DSDKCONFIG="$build_dir/sdkconfig.hwntp" \
     "-DSDKCONFIG_DEFAULTS=$project_root/esp32_p4_ntp/sdkconfig.defaults;$project_root/esp32_p4_ntp/sdkconfig.$silicon" build
 python "$project_root/esp32_p4_ntp/tools/package.py" "$build_dir"

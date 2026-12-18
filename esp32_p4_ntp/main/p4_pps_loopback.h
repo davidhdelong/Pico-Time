@@ -10,6 +10,7 @@ typedef struct {
     uint32_t gps_edges;
     uint32_t emac_edges;
     int64_t phase_ns;
+    uint32_t gps_capture_age_us;
     int32_t rate_error_ppb;
     int32_t applied_ppb;
     uint32_t adjustments;
