@@ -5,6 +5,7 @@
 #define P4_GPS_RX 5
 #define P4_GPS_TX 4
 #define P4_GPS_PPS 14
+#define P4_GPS_RESET 54
 /* Unused output on the Waveshare P4 Ethernet header. */
 #define P4_GPSDO_GPIO 15
 #define P4_UBX_BAUD 38400

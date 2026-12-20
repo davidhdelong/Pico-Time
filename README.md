@@ -59,14 +59,13 @@ Activate **ESP-IDF 6.1.1**, then run:
 . /path/to/esp-idf/export.sh
 bash esp32_p4_ntp/tools/build.sh ubx rev3
 bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --gpsdo
-# Jumper-free timing experiments on rev3 silicon.
-bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --pps-loopback
-bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --emac-steer
+# Use the conventional timing path on a rev3 UBX board.
+bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --standard
 ```
 
 Substitute `l76k` for the Quectel receiver. Choose `rev1` for ESP32-P4 silicon
 0.x/1.x or `rev3` for 3.x. The deployed Waveshare board uses rev 3.2 and a
-u-blox NEO-F10N. Both build flags are optional and can be used independently:
+u-blox NEO-F10N. Available build options include the following.
 
 - `--ntp-broadcast` adds configurable NTPv4 broadcasts over Ethernet.
 - `--gpsdo` adds the GPIO15 **2–20 MHz** frequency output. The default build
@@ -80,11 +79,11 @@ display UTC. Use the application BIN for authenticated Ethernet OTA and the
 factory BIN for a wired installation as described in the
 [P4 flash guide](esp32_p4_ntp/README.md#flash-and-verify).
 
-The rev3 loopback test compares GPS PPS on GPIO14 with the EMAC PPS on
-GPIO15 using one hardware capture timer. Leave GPIO15 unconnected. The
-steering test uses the same capture to align the EMAC to GPS PPS. Both test
-options share GPIO15 with GPSDO. Packet timestamps still use the existing
-clock mapping. See the [PPS loopback and steering notes](esp32_p4_ntp/PTP.md#same-pad-pps-loopback-test).
+The rev3 UBX build on ESP-IDF 6.1.1 defaults to PPS-disciplined Ethernet
+timestamping. Leave GPIO15 unconnected so the firmware can compare the
+EMAC PPS with GPS PPS on GPIO14. Use `--standard` for the conventional
+free-running EMAC path. GPSDO also selects that path because it uses GPIO15.
+See [PPS-disciplined Ethernet timestamping](esp32_p4_ntp/PTP.md#pps-disciplined-ethernet-timestamping).
 
 ### ESP32-C6 PPS monitor
 

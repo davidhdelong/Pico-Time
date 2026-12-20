@@ -22,7 +22,7 @@ static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static capture_t gps, emac;
 static uint32_t resolution_hz;
 static bool active;
-#if P4_EMAC_STEER
+#if P4_PRECISION_PTP
 static p4_pps_loopback_t discipline;
 static bool (*reference_trusted)(void);
 #endif
@@ -123,7 +123,7 @@ p4_pps_loopback_t p4_pps_loopback_snapshot(void)
     capture_t g = gps, e = emac;
     p4_pps_loopback_t result = {.active = active, .resolution_hz = resolution_hz,
         .gps_edges = g.count, .emac_edges = e.count};
-#if P4_EMAC_STEER
+#if P4_PRECISION_PTP
     result.applied_ppb = discipline.applied_ppb;
     result.adjustments = discipline.adjustments;
     result.adjustment_errors = discipline.adjustment_errors;
@@ -149,7 +149,7 @@ p4_pps_loopback_t p4_pps_loopback_snapshot(void)
     return result;
 }
 
-#if P4_EMAC_STEER
+#if P4_PRECISION_PTP
 #define FREQ_LIMIT_PPB 100000
 #define SLEW_LIMIT_PPB 400
 #define MAX_TRACK_PHASE_NS 5000000

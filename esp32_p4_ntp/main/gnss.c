@@ -125,9 +125,9 @@ static const struct {uint32_t key, value; unsigned size;} settings[] = {
         {0x30210001,1000,2}, {0x30210002,1,2}, /* 1 Hz navigation */
         {0x20110021,2,1}, /* Stationary */
         {0x2011001c,3,1}, /* UTC(USNO) */
-        {0x20910066,1,1}, /* NAV-CLOCK */
+        {0x20910066,0,1}, /* Disable unused NAV-CLOCK UART1 output. */
         {0x2091005c,1,1}, /* NAV-TIMEUTC */
-        {0x20910048,1,1}, /* NAV-TIMEGPS */
+        {0x20910048,0,1}, /* Disable unused NAV-TIMEGPS UART1 output. */
         {0x20050023,0,1}, {0x20050030,1,1}, /* period and length units */
         {0x40050002,1000000,4}, {0x40050003,1000000,4},
         {0x40050004,0,4}, {0x40050005,100000,4},

@@ -20,7 +20,7 @@ typedef struct {
 } p4_pps_loopback_t;
 
 void p4_pps_loopback_start(esp_eth_mac_t *mac);
-#if P4_EMAC_STEER
+#if P4_PRECISION_PTP
 void p4_pps_steer_start(esp_eth_mac_t *mac, bool (*trusted)(void));
 #endif
 p4_pps_loopback_t p4_pps_loopback_snapshot(void);

@@ -7,7 +7,7 @@
 #include "freertos/queue.h"
 #include "esp_eth_mac_esp.h"
 #include "soc/soc_caps.h"
-#if P4_FAST_MAP
+#if P4_PRECISION_PTP
 #include "hal/emac_ll.h"
 #endif
 
@@ -77,7 +77,7 @@ uint64_t p4_hwntp_cross_observe(p4_clock_map_t *map){
     if(!enabled)return 0;
     uint64_t best=UINT64_MAX,before=0,after=0,mac=0;
     for (unsigned i = 0; i < 8; ++i) {
-#if P4_FAST_MAP
+#if P4_PRECISION_PTP
         /* Digital rollover is selected at initialization. Bracket the
          * subsecond register alone and validate its epoch on both sides. */
         uint32_t seconds = emac_ll_get_ts_seconds_val(&EMAC_PTP);

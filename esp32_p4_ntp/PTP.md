@@ -175,10 +175,9 @@ storage require no writes.
 The profile uses 1 Hz navigation, a UTC-aligned 1 Hz rising-edge pulse with a
 100 ms locked pulse width and zero unlocked pulse width, the stationary
 navigation model, and USNO UTC. NAV-PVT and TIM-TP remain enabled at 1 Hz.
-NAV-DOP runs every five epochs, NAV-SAT keeps its existing rate, and NAV-CLOCK,
-NAV-TIMEUTC, and NAV-TIMEGPS are requested at 1 Hz. The extra messages are
-available on UBX UART and are groundwork for decoded telemetry. Validated
-NAV-PVT remains the epoch authority and the existing TIMELS handling controls
+NAV-DOP runs every five epochs, and NAV-SAT and NAV-TIMEUTC run at 1 Hz.
+The receiver profile disables unused NAV-CLOCK and NAV-TIMEGPS UART output.
+Validated NAV-PVT remains the primary epoch authority and the existing TIMELS handling controls
 leap metadata. Electrical verification of unlocked pulse suppression and
 comparison against an independent UTC reference are pending.
 
@@ -255,47 +254,21 @@ phase. APLL retunes can interrupt the output. Output amplitude, jitter,
 frequency error, and retune continuity require bench measurement.
 
 
-## Same-pad PPS loopback test
+## PPS-disciplined Ethernet timestamping
 
-Build the rev3 UBX test image with `bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --pps-loopback`
-after activating ESP-IDF 6.1.1. Leave GPIO15 unconnected. The EMAC drives
-its 1 PPS output on GPIO15, and the GPIO matrix feeds the same pad to one
-MCPWM capture channel. A second channel on the same timer captures the
-existing GNSS PPS on GPIO14. GPSDO and this build option share GPIO15.
+Build the production rev3 UBX image with
+`bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast` on ESP-IDF 6.1.1.
+Keep GPS PPS on GPIO14 and leave GPIO15 unconnected. A shared MCPWM capture
+timer measures GPS PPS on one channel and the EMAC PPS on GPIO15 through
+same-pad loopback on the other. The PTP statistics card and status API show
+both edge counts and the valid phase difference.
 
-The PTP statistics card and `/api/ptp/status` show whether capture
-initialized, the capture timer frequency, both edge counts and the
-signed EMAC-minus-GNSS phase modulo one second. Phase is unavailable until
-both channels report recent, regular pulses. The free-running EMAC phase
-will drift. This diagnostic does not associate UTC seconds, steer the MAC
-or feed the existing PTP and NTP timestamp conversion paths.
-
-On hardware, confirm both edge counts increase about once per second
-without an external connection to GPIO15. Check capture stability under
-normal network load before using these observations for a servo.
-
-### Experimental EMAC steering
-
-Use `bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --emac-steer`
-for the opt-in steering image. It uses the same jumper-free GPIO15 loopback.
-When both PPS signals and the GNSS reference qualify within a bounded boot
-window, the firmware coarsely aligns the MAC phase before Ethernet starts.
-The MAC counter keeps its local epoch. The existing PTP and NTP conversions
-still supply TAI and UTC respectively and observe the actual MAC rate.
-
-After startup, the controller applies bounded absolute frequency corrections
-through ESP-IDF. It never steps the MAC while serving traffic. Loss of a
-qualified PPS reference freezes the last applied correction. The status and
-clock APIs report capture phase, startup alignment, servo activity, applied
-ppb and hardware adjustment failures. A PTP client comparison against the
-monitor-only build is needed to establish any precision gain.
-
-On the UBX rev3.02 appliance, the steering image booted, passed OTA
-verification, and resumed serving PTP and Stratum 1 NTP. Nine consecutive
-live phase samples ranged from −25 ns to +6 ns with 13 ns RMS. This is
-on-board loopback alignment. The packet cross-clock mapping still reported
-about 1.68 µs estimated uncertainty, and downstream PTP accuracy was
-outside the scope of this test.
+The firmware can align the EMAC phase before Ethernet starts, then uses
+bounded frequency corrections to maintain alignment. A loss of qualified
+PPS freezes the last correction. The EMAC keeps its local epoch, which the
+packet timestamp maps convert to UTC for NTP and TAI for PTP. Use
+`--standard` to build with the free-running EMAC path. GPSDO uses that path
+because its frequency output shares GPIO15.
 
 ### Packet timestamp mapping diagnostics
 
@@ -314,10 +287,9 @@ bracket and a 53–69 ns fit residual. The anchor uncertainty was 1,685–1,702 
 These are on-device estimates. Client-side synchronization and absolute UTC
 accuracy require separate measurements.
 
-### Faster cross-clock reads and PPS anchor comparison
+### Cross-clock reads and PPS anchoring
 
-Build the rev3 steering image with `--fast-map` on ESP-IDF 6.1.1. This enables
-the steering build and brackets the EMAC subsecond register read with
+The PPS-disciplined profile brackets the EMAC subsecond register read with
 GPTimer reads. The seconds register is checked on both sides to reject a
 rollover. Both PTP and hardware NTP use the resulting clock observations
 through their existing conversion logic.
@@ -326,7 +298,7 @@ The status API's `pps_anchor_shadow_delta_ns` is the signed phase shift that
 would result from anchoring the existing mapping rate to the paired hardware
 PPS captures. The current map identifies the MAC integer second, and the
 firmware rejects stale or ambiguous pairing. A null value means no qualified
-comparison. On the live-anchor build, `pps_anchor_applied_ns` reports the
+comparison. On the PPS-disciplined build, `pps_anchor_applied_ns` reports the
 correction applied to both PTP event timestamp directions. Candidates outside
 ±500 ns are rejected, and the correction moves at most 25 ns per 250 ms
 toward the accepted candidate or zero if qualification is lost. The base

@@ -23,6 +23,13 @@ label{display:block;margin:.75rem 0}button,input{font:inherit}button{padding:.4r
 </fieldset>
 </form>
 <p id="status" role="status">Loading receiver settings</p>
+<h2>Restart receiver</h2>
+<p>A cold reset clears receiver backup data and interrupts GNSS timing while it reacquires.</p>
+<form id="reset">
+<label>Update key <input id="reset-key" type="password" autocomplete="off" required></label>
+<button id="reset-button">Cold reset receiver</button>
+</form>
+<p id="reset-status" role="status"></p>
 <script>
 const options = document.querySelector('#options');
 const statusLine = document.querySelector('#status');
@@ -50,6 +57,21 @@ document.querySelector('#settings').addEventListener('submit', async event => {
     if (reply.ok) setTimeout(() => load().catch(error => {statusLine.textContent = error.message;}), 2000);
   } catch (error) { statusLine.textContent = error.message; }
   finally { options.disabled = false; }
+});
+document.querySelector('#reset').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!confirm('Cold reset the GNSS receiver?')) return;
+  const key = document.querySelector('#reset-key');
+  const button = document.querySelector('#reset-button');
+  const status = document.querySelector('#reset-status');
+  button.disabled = true;
+  try {
+    const headers = {'X-Update-Key':key.value.trim()};
+    key.value = '';
+    const reply = await fetch('/api/gnss/reset', {method:'POST', headers});
+    status.textContent = await reply.text();
+  } catch (error) { status.textContent = error.message; }
+  finally { button.disabled = false; }
 });
 load().catch(error => {statusLine.textContent = error.message;});
 </script>

@@ -266,13 +266,20 @@ receiver already at 115200 can accept the subsequent configuration there.
 UBX startup expects **UART1 at 38400 baud**, matching the current Pico UBX
 appliance, and sends a RAM-only UBX-CFG-VALSET:
 NAV-PVT, NAV-SAT and TIM-TP at 1 Hz, UART1 UBX output, and a positive 1 Hz / 100 ms TIMEPULSE on
-the UTC grid. It does not overwrite flash configuration or antenna/user delay
+the UTC grid. NAV-CLOCK and NAV-TIMEGPS UART1 output is explicitly disabled. It does not overwrite flash configuration or antenna/user delay
 calibration. Older receivers that lack VALSET need separate configuration.
 The UBX build requires the receiver's matching configuration ACK before
 accepting UTC; a NACK or absent ACK leaves it unqualified and is reported as
 `receiver_configured: false`. Incompatible settings or absent UTC messages
 leave the server unqualified.
 The keys follow [SparkFun's receiver library](https://github.com/sparkfun/SparkFun_u-blox_GNSS_v3/blob/main/src/u-blox_config_keys.h).
+
+On the UBX build, the GNSS settings page offers a manual **Cold reset
+receiver** action. Connect the NEO-F10N RESET_N to GPIO54 on the P4 with a
+shared ground. The firmware releases the open-drain output at boot and
+pulls it low only on request. The button uses the existing OTA update key.
+A cold reset clears receiver backup data. The P4 reapplies its EEPROM
+constellation selection and waits for GNSS timing to reacquire.
 
 ## Serial diagnostics without Ethernet
 
@@ -324,17 +331,15 @@ bash esp32_p4_ntp/tools/build.sh l76k rev3
 bash esp32_p4_ntp/tools/build.sh ubx rev3
 # Optional features can be combined or used independently.
 bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --gpsdo
-bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --pps-loopback
-bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --emac-steer
+bash esp32_p4_ntp/tools/build.sh ubx rev3 --ntp-broadcast --standard
 ```
 
 `--ntp-broadcast` adds NTPv4 broadcast support as described below.
 `--gpsdo` adds the [GPIO15 frequency output](PTP.md#gps-disciplined-frequency-output).
-`--pps-loopback` measures the GPS-to-EMAC PPS phase on rev3 silicon.
-`--emac-steer` adds experimental phase and frequency discipline using that
-measurement. Both use GPIO15 and are mutually exclusive with `--gpsdo`.
-The build directory suffix identifies the selected options.
-See [PPS loopback and steering](PTP.md#same-pad-pps-loopback-test).
+The rev3 UBX build on ESP-IDF 6.1.1 defaults to the PPS-disciplined profile
+(`-precision` build directory suffix). `--standard` selects the conventional
+free-running clock path. GPSDO, L76K, rev1, and newer SDK builds use the
+conventional path. See [PPS-disciplined Ethernet timestamping](PTP.md#pps-disciplined-ethernet-timestamping).
 The dashboard and health API use UTC.
 
 `rev1` covers **silicon 0.x/1.x**; `rev3` covers **silicon 3.x**. These are

@@ -42,7 +42,7 @@
 #include "p4_history.h"
 #include "p4_capture.h"
 #include "p4_ota.h"
-#if P4_PPS_LOOPBACK
+#if P4_PRECISION_PTP
 #include "p4_pps_loopback.h"
 #endif
 #include "p4_hwntp.h"
@@ -72,12 +72,13 @@ static uint64_t position_ns, navigation_ns;
 static uint32_t queue_drops, ntp_requests, ntp_bad, ntp_limited, ntp_errors, http_requests, http_errors, uart_errors;
 static uint32_t uart_fifo_overflows,uart_buffer_overflows,uart_frame_errors,uart_parity_errors;
 static uint32_t pps_probe_active;
-enum { BRIDGE_NORMAL, BRIDGE_ENTER, BRIDGE_ACTIVE, BRIDGE_EXIT };
+enum { BRIDGE_NORMAL, BRIDGE_ENTER, BRIDGE_ACTIVE, BRIDGE_EXIT, GNSS_RESET };
 static unsigned gnss_bridge;
 static i2c_master_dev_handle_t settings_eeprom;
 static SemaphoreHandle_t settings_eeprom_mutex;
 #if P4_GNSS_UBX
 static unsigned constellation_mask, verified_constellation_mask;
+static uint32_t gnss_resets, gnss_reset_errors;
 static uint32_t gnss_settings_sequence;
 static unsigned gnss_settings_slot;
 #endif
@@ -429,7 +430,7 @@ static p4_ptp_reference_t ptp_reference(void) {
     xSemaphoreGive(state_mutex);
     return p;
 }
-#if P4_EMAC_STEER
+#if P4_PRECISION_PTP
 static bool pps_steer_reference_trusted(void) {
     p4_ptp_reference_t ref = ptp_reference();
     return ref.view.sample.locked && !ref.calendar_conflict;
@@ -476,7 +477,7 @@ static void start_ethernet(void) {
     ESP_ERROR_CHECK(esp_netif_attach(netif, esp_eth_new_netif_glue(eth)));
     esp_err_t timestamping=p4_hwntp_init(eth,mac,netif,now_ns);
     if(timestamping!=ESP_OK)ESP_LOGW(TAG,"MAC timestamping unavailable (%s); using socket timestamps",esp_err_to_name(timestamping));
-#if P4_EMAC_STEER
+#if P4_PRECISION_PTP
     /* The only phase step occurs before the Ethernet driver can serve or
      * queue packets, so the NTP and PTP maps start in the new epoch. */
     if (timestamping == ESP_OK) {
@@ -486,9 +487,6 @@ static void start_ethernet(void) {
 #endif
     p4_ptp_init(eth,timestamping == ESP_OK,now_ns,ptp_reference);
     ESP_ERROR_CHECK(esp_eth_start(eth));
-#if P4_PPS_LOOPBACK && !P4_EMAC_STEER
-    if (timestamping == ESP_OK) p4_pps_loopback_start(mac);
-#endif
 }
 static void accept_gnss(p4_gnss_t msg, uint64_t first_ns) {
     if (msg.time_valid) __atomic_add_fetch(&gnss_utc_messages,1,__ATOMIC_RELAXED);
@@ -618,6 +616,31 @@ static void gnss_task(void *arg) {
             ESP_ERROR_CHECK(uart_wait_tx_done(UART_NUM_1,pdMS_TO_TICKS(500)));
             reset_uart_rx();
             __atomic_store_n(&gnss_bridge, BRIDGE_ACTIVE, __ATOMIC_RELEASE);
+        }
+        if (bridge == GNSS_RESET) {
+            xSemaphoreTake(state_mutex, portMAX_DELAY);
+            receiver_configured = false;
+            gnss_state = (p4_gnss_t){0};
+            gnss_diagnostics = (p4_gnss_diagnostics_t){0};
+            position_ns = navigation_ns = 0;
+            p4_clock_fault(&clock_state);
+            xQueueReset(pps_queue);
+            xSemaphoreGive(state_mutex);
+            last_pvt_utc_ns = 0;
+            last_leap_poll = 0;
+            (void)uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(100));
+            esp_err_t low = gpio_set_level(P4_GPS_RESET, 0);
+            vTaskDelay(pdMS_TO_TICKS(20) + 1);
+            bool asserted = low == ESP_OK && gpio_get_level(P4_GPS_RESET) == 0;
+            esp_err_t released = gpio_set_level(P4_GPS_RESET, 1);
+            vTaskDelay(pdMS_TO_TICKS(200));
+            if (asserted && released == ESP_OK && gpio_get_level(P4_GPS_RESET))
+                __atomic_add_fetch(&gnss_resets, 1, __ATOMIC_RELAXED);
+            else
+                __atomic_add_fetch(&gnss_reset_errors, 1, __ATOMIC_RELAXED);
+            /* Reuse maintenance exit to flush UART capture and restore the
+             * saved RAM profile without altering the receiver's flash. */
+            bridge = BRIDGE_EXIT;
         }
         if (bridge == BRIDGE_EXIT) {
             ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_1, P4_UBX_BAUD));
@@ -786,6 +809,13 @@ static void gnss_task(void *arg) {
     }
 }
 static void start_gnss(void) {
+#if P4_GNSS_UBX
+    /* Preload the released state before enabling the open-drain driver. */
+    ESP_ERROR_CHECK(gpio_set_level(P4_GPS_RESET, 1));
+    gpio_config_t reset_pin = {.pin_bit_mask = 1ULL << P4_GPS_RESET,
+        .mode = GPIO_MODE_INPUT_OUTPUT_OD};
+    ESP_ERROR_CHECK(gpio_config(&reset_pin));
+#endif
     uart_config_t cfg = {.baud_rate = P4_GNSS_UBX ? P4_UBX_BAUD : 9600,
         .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE, .stop_bits = UART_STOP_BITS_1,
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, .source_clk = UART_SCLK_DEFAULT};
@@ -1429,7 +1459,14 @@ static void serial_status_task(void *arg) {
                 continue;
             }
             if (!overflow && !strcmp(command, "gnss-bridge")) {
-                __atomic_store_n(&gnss_bridge, BRIDGE_ENTER, __ATOMIC_RELEASE);
+                unsigned idle = BRIDGE_NORMAL;
+                if (!__atomic_compare_exchange_n(&gnss_bridge, &idle, BRIDGE_ENTER, false,
+                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    puts("GNSS-BRIDGE BUSY");
+                    fflush(stdout);
+                    used=0;
+                    continue;
+                }
                 while (__atomic_load_n(&gnss_bridge, __ATOMIC_ACQUIRE) == BRIDGE_ENTER)
                     vTaskDelay(1);
                 puts("GNSS-BRIDGE OK");
@@ -1486,15 +1523,33 @@ static esp_err_t gnss_settings_page(httpd_req_t *req) {
 }
 
 static esp_err_t gnss_settings_get(httpd_req_t *req) {
-    char response[128];
+    char response[192];
     xSemaphoreTake(state_mutex, portMAX_DELAY);
     unsigned mask = __atomic_load_n(&constellation_mask, __ATOMIC_ACQUIRE);
     bool ready = receiver_configured && verified_constellation_mask == mask;
     xSemaphoreGive(state_mutex);
-    snprintf(response, sizeof(response), "{\"mask\":%u,\"eeprom\":%s,\"verified\":%s}",
-             mask, settings_eeprom ? "true" : "false", ready ? "true" : "false");
+    snprintf(response, sizeof(response), "{\"mask\":%u,\"eeprom\":%s,\"verified\":%s,"
+             "\"reset_count\":%u,\"reset_errors\":%u}",
+             mask, settings_eeprom ? "true" : "false", ready ? "true" : "false",
+             (unsigned)__atomic_load_n(&gnss_resets,__ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&gnss_reset_errors,__ATOMIC_RELAXED));
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, response);
+}
+
+static esp_err_t gnss_reset_post(httpd_req_t *req) {
+    if (!p4_ota_authenticated(req)) {
+        httpd_resp_set_status(req, "401 Unauthorized");
+        return httpd_resp_sendstr(req, "Invalid update key");
+    }
+    unsigned idle = BRIDGE_NORMAL;
+    if (!__atomic_compare_exchange_n(&gnss_bridge, &idle, GNSS_RESET, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return httpd_resp_sendstr(req, "GNSS maintenance or reset in progress");
+    }
+    httpd_resp_set_status(req, "202 Accepted");
+    return httpd_resp_sendstr(req, "Receiver cold reset queued. GNSS timing must reacquire.");
 }
 
 static esp_err_t gnss_settings_save(httpd_req_t *req) {
@@ -1571,6 +1626,7 @@ void app_main(void) {
         {.uri="/gnss", .method=HTTP_GET, .handler=gnss_settings_page},
         {.uri="/api/gnss/config", .method=HTTP_GET, .handler=gnss_settings_get},
         {.uri="/api/gnss/config", .method=HTTP_POST, .handler=gnss_settings_save},
+        {.uri="/api/gnss/reset", .method=HTTP_POST, .handler=gnss_reset_post},
     };
     for (size_t i=0; i<sizeof(gnss_routes)/sizeof(gnss_routes[0]); ++i)
         ESP_ERROR_CHECK(httpd_register_uri_handler(http, &gnss_routes[i]));

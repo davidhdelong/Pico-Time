@@ -16,7 +16,7 @@
 #include "nvs.h"
 #include "soc/soc_caps.h"
 #include "p4_hwntp.h"
-#if P4_PPS_LOOPBACK
+#if P4_PRECISION_PTP
 #include "p4_pps_loopback.h"
 #endif
 #include "p4_ota.h"
@@ -71,7 +71,7 @@ typedef struct {
     uint64_t bound, uncertainty, holdover_ns, last_election;
     uint64_t map_age_ns, map_bracket_ns, map_residual_ns;
     unsigned map_samples;
-#if P4_FAST_MAP
+#if P4_PRECISION_PTP
     int64_t shadow_delta_ns;
     uint64_t next_anchor_update;
     bool shadow_valid;
@@ -342,7 +342,7 @@ static void delay_frame(public_t *p, const p4_ptp_config_t *cfg, const p4_ptp_le
     p->stats.delay_resp += transmit(&reply, sizeof(reply), p4_ptp_multicast, false, &p->stats) != 0;
 }
 
-#if P4_FAST_MAP
+#if P4_PRECISION_PTP
 static void compare_pps_anchor(public_t *p, const p4_clock_map_t *map, uint64_t now)
 {
     p->shadow_valid = false;
@@ -383,7 +383,7 @@ static void clock_quality(public_t *p, const p4_ptp_config_t *c, const p4_ptp_le
         p->map_residual_ns = (uint64_t)ceil(map->residual_ns);
         p->map_samples = map->count;
     }
-#if P4_FAST_MAP
+#if P4_PRECISION_PTP
     compare_pps_anchor(p, map, now);
     if (now >= p->next_anchor_update) {
         p->anchor_applied_ns = p4_ptp_anchor_step(p->anchor_applied_ns, p->shadow_delta_ns,
@@ -868,7 +868,7 @@ static esp_err_t status_get(httpd_req_t *req) {
     identity_text(p.grandmaster, 8, gm);
     identity_text(ptp.id, 8, local);
     char json[2200], mapping[4][24];
-#if P4_PPS_LOOPBACK
+#if P4_PRECISION_PTP
     p4_pps_loopback_t loop = p4_pps_loopback_snapshot();
     bool steered = loop.adjustments != 0;
 #else
@@ -905,7 +905,7 @@ static esp_err_t status_get(httpd_req_t *req) {
         num(mapping[0],p.map_bracket_ns,p.map_valid), num(mapping[1],p.map_residual_ns,p.map_valid),
         num(mapping[2],p.map_age_ns,p.map_valid), num(mapping[3],p.map_samples,p.map_valid),
         p.holdover_ns / NS, p.seconds_remaining);
-#if P4_PPS_LOOPBACK
+#if P4_PRECISION_PTP
     size_t length = strlen(json);
     if (length && json[length - 1] == '}') {
         char phase[24];
@@ -920,7 +920,7 @@ static esp_err_t status_get(httpd_req_t *req) {
             boolean(loop.steering), boolean(loop.startup_aligned), loop.adjustments, loop.adjustment_errors);
     }
 #endif
-#if P4_FAST_MAP
+#if P4_PRECISION_PTP
     size_t end = strlen(json);
     if (end && json[end - 1] == '}') {
         char delta[24];
@@ -935,7 +935,7 @@ static esp_err_t status_get(httpd_req_t *req) {
 static esp_err_t clock_get(httpd_req_t *req) {
     public_t p = snapshot();
     char json[1250], value[15][24];
-#if P4_PPS_LOOPBACK
+#if P4_PRECISION_PTP
     int32_t applied_ppb = p4_pps_loopback_snapshot().applied_ppb;
 #else
     int32_t applied_ppb = 0;
