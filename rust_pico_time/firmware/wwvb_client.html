@@ -230,8 +230,8 @@ el('schedule').addEventListener('submit', async event => {
   event.preventDefault();
   el('save').disabled = true;
   try {
-    const path = [Number(el('enabled').checked), el('start').value.replace(':', ''),
-                  el('stop').value.replace(':', ''), Number(el('holdover').checked)].join('/');
+    const path = [Number(el('enabled').checked), el('start').value,
+                  el('stop').value, Number(el('holdover').checked)].join('/');
     const response = await fetch('/api/wwvb/' + path, {method:'PUT', signal:AbortSignal.timeout(5000)});
     el('result').textContent = await response.text();
   } catch { el('result').textContent = 'Could not save the schedule'; }

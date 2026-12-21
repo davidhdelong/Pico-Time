@@ -41,6 +41,8 @@ fn schedule_and_streamed_put_match_the_dashboard() {
         stop: 360,
     };
     let line = b"PUT /api/wwvb/1/22:00/06:00/1 HTTP/1.1\r\nHost: pico\r\n\r\n";
+    let compact = b"PUT /api/wwvb/1/2200/0600/1 HTTP/1.1\r\nHost: pico\r\n\r\n";
+    assert_eq!(Decoder::with_wwvb(true).feed(compact), Some(Route::Wwvb(schedule)));
     for size in 1..=line.len() {
         let mut decoder = Decoder::with_wwvb(true);
         let route = line.chunks(size).find_map(|c| decoder.feed(c));

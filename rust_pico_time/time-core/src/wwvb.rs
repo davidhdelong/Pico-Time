@@ -39,8 +39,9 @@ impl Schedule {
 
     pub fn parse_request(line: &[u8]) -> Option<Self> {
         fn minute(time: &[u8]) -> Option<u16> {
-            let &[h1, h2, b':', m1, m2] = time else {
-                return None;
+            let (h1, h2, m1, m2) = match time {
+                &[h1, h2, b':', m1, m2] | &[h1, h2, m1, m2] => (h1, h2, m1, m2),
+                _ => return None,
             };
             if ![h1, h2, m1, m2].iter().all(u8::is_ascii_digit) {
                 return None;

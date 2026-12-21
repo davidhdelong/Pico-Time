@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "pico-time-rust"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
